@@ -57,10 +57,16 @@ class ProfileScreenshots : ScreenshotRegistry() {
             case("unknown-name") { Screen(of(fixtures.unknownName, ProfileContent.Failed(DataError.UnknownUser))) },
             case("open-profile") { Screen(me().copy(openProfile = OpenProfile("", emptyList()))) },
             case("open-profile-recent") { Screen(me().copy(openProfile = OpenProfile("", fixtures.recent))) },
+            case("open-profile-keyboard", keyboard = true) {
+                Screen(me().copy(openProfile = OpenProfile("", listOf("sample_viewer"))))
+            },
             case("open-profile-other-link") {
                 Screen(me().copy(openProfile = OpenProfile(OTHER_LINK, fixtures.recent)))
             },
             case("open-profile-landscape", window = WindowSize(widthDp = 891, heightDp = 411)) {
+                Screen(me().copy(openProfile = OpenProfile(fixtures.otherName, fixtures.recent)))
+            },
+            case("open-profile-landscape-keyboard", window = WindowSize(widthDp = 891, heightDp = 411), keyboard = true) {
                 Screen(me().copy(openProfile = OpenProfile(fixtures.otherName, fixtures.recent)))
             },
             case("open-profile-typed") {

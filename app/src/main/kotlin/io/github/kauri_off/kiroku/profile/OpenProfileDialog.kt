@@ -1,13 +1,18 @@
 package io.github.kauri_off.kiroku.profile
 
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -29,12 +34,17 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -51,7 +61,6 @@ import io.github.kauri_off.kiroku.design.component.WindowWithoutAutofill
 import io.github.kauri_off.kiroku.design.component.withoutAutofill
 import io.github.kauri_off.kiroku.design.theme.Spacing
 
-// Asks for a user name, with the names opened last as chips that open their profile at once.
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun OpenProfileDialog(
@@ -64,10 +73,9 @@ internal fun OpenProfileDialog(
     val title = @Composable { Text(stringResource(R.string.profile_open_another)) }
     val confirm = @Composable { TextButton(onClick = { open() }, enabled = name != null) { Text(stringResource(R.string.profile_open)) } }
     val cancel = @Composable { TextButton(onClick = dismiss) { Text(stringResource(R.string.profile_cancel)) } }
-    // At the window's side margin, as the edit sheet's dialogs are, and above the keyboard: an edge-to-edge dialog
-    // window is not resized for it.
-    val properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
-    val modifier = Modifier.safeDrawingPadding().padding(horizontal = Spacing.xl)
+    val properties =
+        DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false, dismissOnClickOutside = false)
+    val modifier = profileDialogViewport(dismiss)
     val short = !currentWindowAdaptiveInfoV2().windowSizeClass.isHeightAtLeastBreakpoint(HEIGHT_DP_MEDIUM_LOWER_BOUND)
     if (!short) {
         // The fields scroll between the title and the buttons when the keyboard leaves them too little room.
@@ -102,6 +110,31 @@ internal fun OpenProfileDialog(
             }
         }
     }
+}
+
+@Composable
+private fun profileDialogViewport(onDismiss: () -> Unit): Modifier {
+    val dismiss by rememberUpdatedState(onDismiss)
+    var panelBounds by remember { mutableStateOf(Rect.Zero) }
+    // Keep the Android window full-size while the IME resizes the space around the panel.
+    return Modifier
+        .fillMaxSize()
+        .pointerInput(Unit) {
+            awaitEachGesture {
+                val down = awaitFirstDown()
+                if (down.position !in panelBounds) {
+                    down.consume()
+                    val up = waitForUpOrCancellation()
+                    if (up != null && up.position !in panelBounds) {
+                        up.consume()
+                        dismiss()
+                    }
+                }
+            }
+        }.safeDrawingPadding()
+        .padding(horizontal = Spacing.xl)
+        .wrapContentSize()
+        .onPlaced { panelBounds = it.boundsInRoot() }
 }
 
 @OptIn(ExperimentalLayoutApi::class)

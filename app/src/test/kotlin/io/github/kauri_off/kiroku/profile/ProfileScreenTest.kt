@@ -1,26 +1,40 @@
 package io.github.kauri_off.kiroku.profile
 
+import android.graphics.Insets
+import android.view.WindowInsets
+import android.view.WindowManager
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextRange
+import com.github.takahirom.roborazzi.ExperimentalRoborazziApi
+import com.github.takahirom.roborazzi.InternalRoborazziApi
+import com.github.takahirom.roborazzi.fetchRobolectricWindowRoots
 import io.github.kauri_off.kiroku.core.error.DataError
 import io.github.kauri_off.kiroku.core.fixtures.Fixtures
 import io.github.kauri_off.kiroku.core.statistics.statisticsOf
@@ -307,6 +321,53 @@ class ProfileScreenTest {
         show(fixtures.me().copy(openProfile = OpenProfile("", fixtures.recent)))
         compose.onNode(hasScrollAction() and hasAnyDescendant(hasText("Recent"))).assertExists()
         compose.onNode(hasScrollAction() and hasAnyDescendant(hasText("Cancel"))).assertDoesNotExist()
+    }
+
+    @Test
+    @OptIn(ExperimentalRoborazziApi::class, InternalRoborazziApi::class)
+    fun theDialogKeepsItsWindowAndFocusAsImeInsetsChange() {
+        show(fixtures.me().copy(openProfile = OpenProfile(fixtures.otherName, listOf("sample_viewer"))))
+        val field = compose.onNodeWithTag(ProfileTags.nameField)
+        val cancel = compose.onNodeWithText("Cancel")
+        val decor = fetchRobolectricWindowRoots().last().decorView
+        val ime = WindowInsets.Type.ime()
+        val startBottom = cancel.fetchSemanticsNode().boundsInWindow.bottom
+        val screenHeight = compose.activity.window.decorView.height
+        val selection = TextRange(0, fixtures.otherName.length)
+
+        var previousBottom = startBottom
+        for (height in listOf(0, 180, 360, 540)) {
+            compose.runOnIdle {
+                assertEquals(WindowManager.LayoutParams.MATCH_PARENT, decor.layoutParams.height)
+                assertEquals(screenHeight, decor.height)
+                decor.dispatchApplyWindowInsets(
+                    WindowInsets
+                        .Builder(checkNotNull(decor.rootWindowInsets))
+                        .setInsets(ime, Insets.of(0, 0, 0, height))
+                        .setVisible(ime, height != 0)
+                        .build(),
+                )
+            }
+            val bottom =
+                cancel
+                    .assertIsDisplayed()
+                    .fetchSemanticsNode()
+                    .boundsInWindow.bottom
+            assertTrue("Footer bottom $bottom, previous $previousBottom, IME height $height", bottom <= previousBottom)
+            assertTrue("Footer bottom $bottom, IME top ${screenHeight - height}", bottom <= screenHeight - height)
+            previousBottom = bottom
+            assertEquals(selection, field.assertIsFocused().fetchSemanticsNode().config[SemanticsProperties.TextSelectionRange])
+        }
+        assertTrue(previousBottom < startBottom)
+        field.performImeAction()
+        assertEquals(listOf(ProfileEvent.OpenProfile(fixtures.otherName)), events)
+    }
+
+    @Test
+    fun touchingTheBackdropDismissesTheDialog() {
+        show(fixtures.me().copy(openProfile = OpenProfile("", emptyList())))
+        compose.onNode(isDialog()).performTouchInput { click(Offset(4f, 4f)) }
+        assertEquals(listOf(ProfileEvent.DismissOpenProfile), events)
     }
 
     @Test
