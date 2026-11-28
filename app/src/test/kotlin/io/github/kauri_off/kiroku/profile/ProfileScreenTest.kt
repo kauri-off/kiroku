@@ -1,6 +1,7 @@
 package io.github.kauri_off.kiroku.profile
 
 import android.graphics.Insets
+import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import androidx.compose.material3.SnackbarHostState
@@ -28,7 +29,9 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
@@ -45,6 +48,7 @@ import io.github.kauri_off.kiroku.design.theme.Spacing
 import io.github.kauri_off.kiroku.title.roundedHalfUp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -317,20 +321,12 @@ class ProfileScreenTest {
     }
 
     @Test
-    fun theDialogScrollsBetweenItsTitleAndItsButtons() {
-        show(fixtures.me().copy(openProfile = OpenProfile("", fixtures.recent)))
-        compose.onNode(hasScrollAction() and hasAnyDescendant(hasText("Recent"))).assertExists()
-        compose.onNode(hasScrollAction() and hasAnyDescendant(hasText("Cancel"))).assertDoesNotExist()
-    }
-
-    @Test
     @OptIn(ExperimentalRoborazziApi::class, InternalRoborazziApi::class)
     fun theDialogKeepsItsWindowAndFocusAsImeInsetsChange() {
         show(fixtures.me().copy(openProfile = OpenProfile(fixtures.otherName, listOf("sample_viewer"))))
         val field = compose.onNodeWithTag(ProfileTags.nameField)
         val cancel = compose.onNodeWithText("Cancel")
         val decor = fetchRobolectricWindowRoots().last().decorView
-        val ime = WindowInsets.Type.ime()
         val startBottom = cancel.fetchSemanticsNode().boundsInWindow.bottom
         val screenHeight = compose.activity.window.decorView.height
         val selection = TextRange(0, fixtures.otherName.length)
@@ -340,13 +336,7 @@ class ProfileScreenTest {
             compose.runOnIdle {
                 assertEquals(WindowManager.LayoutParams.MATCH_PARENT, decor.layoutParams.height)
                 assertEquals(screenHeight, decor.height)
-                decor.dispatchApplyWindowInsets(
-                    WindowInsets
-                        .Builder(checkNotNull(decor.rootWindowInsets))
-                        .setInsets(ime, Insets.of(0, 0, 0, height))
-                        .setVisible(ime, height != 0)
-                        .build(),
-                )
+                decor.applyImeInsets(height)
             }
             val bottom =
                 cancel
@@ -361,6 +351,60 @@ class ProfileScreenTest {
         assertTrue(previousBottom < startBottom)
         field.performImeAction()
         assertEquals(listOf(ProfileEvent.OpenProfile(fixtures.otherName)), events)
+    }
+
+    @Test
+    @Config(qualifiers = "en-w411dp-h480dp-xhdpi")
+    @OptIn(ExperimentalRoborazziApi::class, InternalRoborazziApi::class)
+    fun aMediumWindowWithATallImeKeepsTheFieldAndActionsReachable() {
+        show(fixtures.me().copy(openProfile = OpenProfile(fixtures.otherName, fixtures.recent)))
+        val decor = fetchRobolectricWindowRoots().last().decorView
+        val field = compose.onNodeWithTag(ProfileTags.nameField)
+        val fieldId = field.assertIsFocused().fetchSemanticsNode().id
+        val selection = TextRange(1, 4)
+        field.performSemanticsAction(SemanticsActions.SetSelection) { it(selection.start, selection.end, false) }
+        events.clear()
+        val density = compose.activity.resources.displayMetrics.density
+        val status = (24 * density).toInt()
+        val imeHeight = (300 * density).toInt()
+        for (height in listOf(imeHeight / 2, imeHeight)) {
+            compose.runOnIdle { decor.applyImeInsets(height, status) }
+            assertSame(decor, fetchRobolectricWindowRoots().last().decorView)
+            assertEquals(WindowManager.LayoutParams.MATCH_PARENT, decor.layoutParams.height)
+            val node = field.assertIsFocused().fetchSemanticsNode()
+            assertEquals(fieldId, node.id)
+            assertEquals(selection, node.config[SemanticsProperties.TextSelectionRange])
+        }
+
+        val safeBottom = decor.height - imeHeight
+        for (control in listOf(field, compose.onNodeWithText("Cancel"), compose.onNodeWithText("Open"), field)) {
+            val node = control.performScrollTo().assertIsDisplayed().fetchSemanticsNode()
+            assertEquals(node.size.height.toFloat(), node.boundsInWindow.height, 1f)
+            assertTrue(node.boundsInWindow.top >= status)
+            assertTrue(node.boundsInWindow.bottom <= safeBottom)
+        }
+        val focused = field.assertIsFocused().fetchSemanticsNode()
+        assertEquals(fieldId, focused.id)
+        assertEquals(selection, focused.config[SemanticsProperties.TextSelectionRange])
+        field.performImeAction()
+        assertEquals(listOf(ProfileEvent.OpenProfile(fixtures.otherName)), events)
+    }
+
+    private fun View.applyImeInsets(
+        height: Int,
+        status: Int = 0,
+    ) {
+        val ime = WindowInsets.Type.ime()
+        val builder =
+            WindowInsets
+                .Builder(checkNotNull(rootWindowInsets))
+                .setInsets(ime, Insets.of(0, 0, 0, height))
+                .setVisible(ime, height != 0)
+        if (status > 0) {
+            val bars = WindowInsets.Type.statusBars()
+            builder.setInsets(bars, Insets.of(0, status, 0, 0)).setVisible(bars, true)
+        }
+        dispatchApplyWindowInsets(builder.build())
     }
 
     @Test

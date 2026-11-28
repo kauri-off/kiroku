@@ -60,6 +60,9 @@ class ProfileScreenshots : ScreenshotRegistry() {
             case("open-profile-keyboard", keyboard = true) {
                 Screen(me().copy(openProfile = OpenProfile("", listOf("sample_viewer"))))
             },
+            case("open-profile-medium-keyboard", window = WindowSize(widthDp = 411, heightDp = 480), keyboard = true) {
+                Screen(me().copy(openProfile = OpenProfile("", fixtures.recent)))
+            },
             case("open-profile-other-link") {
                 Screen(me().copy(openProfile = OpenProfile(OTHER_LINK, fixtures.recent)))
             },
