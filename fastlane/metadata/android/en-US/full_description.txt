@@ -1,0 +1,5 @@
+Kiroku is an unofficial MyAnimeList client for Android. Sign in to sync your anime and manga lists, update statuses and scores, and log episodes watched and chapters and volumes read.
+
+See how many episodes have aired, how many you have left to watch, and when the next one is due. Get notified about new episodes of shows you're watching.
+
+Search for anime and manga, browse seasons and rankings, and open other users' public lists without signing in. The interface is available in English and Russian.
