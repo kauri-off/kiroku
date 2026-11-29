@@ -683,15 +683,35 @@ private fun Rows(
             emptyList()
         }
     val shownIds = rememberUpdatedState(ids)
+    val activeScroll = rememberUpdatedState(scroll)
+    val pressedScroll = remember { mutableStateOf<LazyListState?>(null) }
+
+    fun pressIsCurrent() = pressedScroll.value.let { it == null || it === activeScroll.value }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-        LazyColumn(Modifier.widthIn(max = Sizes.contentMaxWidth).fillMaxSize(), state = scroll, contentPadding = padding) {
+        LazyColumn(
+            Modifier.widthIn(max = Sizes.contentMaxWidth).fillMaxSize().pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    pressedScroll.value = activeScroll.value
+                    try {
+                        do {
+                            val event = awaitPointerEvent(PointerEventPass.Final)
+                        } while (event.changes.any { it.pressed })
+                    } finally {
+                        pressedScroll.value = null
+                    }
+                }
+            },
+            state = scroll,
+            contentPadding = padding,
+        ) {
             // Reusing a row for another form crashes the screenshot render (RectList), so rows are reused by form.
             items(rows, key = { it.id.value }, contentType = { Triple(it.line3 != null, it.line3 is Line3.ToWatch, it.plusOne) }) { row ->
                 AnimeRow(
                     title = row.title,
                     posterUrl = row.posterUrl,
                     posterRetryKey = scroll,
-                    onClick = { onEvent(ListEvent.Open(row.id)) },
+                    onClick = { if (pressIsCurrent()) onEvent(ListEvent.Open(row.id)) },
                     overline = if (showStatus) statusName(row.status) else null,
                     lines =
                         listOfNotNull(
@@ -701,12 +721,17 @@ private fun Rows(
                     trailing =
                         if (row.plusOne && guard != null) {
                             RowTrailing.PlusOne(prominent = row.line3 is Line3.ToWatch) {
-                                if (guard.accept(row.id, shownIds.value, SystemClock.uptimeMillis())) onEvent(ListEvent.PlusOne(row.id))
+                                if (pressIsCurrent() && guard.accept(row.id, shownIds.value, SystemClock.uptimeMillis())) {
+                                    onEvent(ListEvent.PlusOne(row.id))
+                                }
                             }
                         } else {
                             null
                         },
-                    longPress = RowLongPress(edit) { onEvent(ListEvent.Edit(row.id)) }.takeIf { owner == ListOwner.Me },
+                    longPress =
+                        RowLongPress(
+                            edit,
+                        ) { if (pressIsCurrent()) onEvent(ListEvent.Edit(row.id)) }.takeIf { owner == ListOwner.Me },
                     modifier =
                         Modifier.animateItem(
                             fadeInSpec = motionScheme.defaultEffectsSpec(),

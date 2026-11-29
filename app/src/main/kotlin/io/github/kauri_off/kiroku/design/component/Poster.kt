@@ -4,7 +4,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -20,10 +21,14 @@ import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
+import coil3.Extras
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
+import coil3.annotation.ExperimentalCoilApi
 import coil3.compose.AsyncImage
+import coil3.compose.AsyncImageModelEqualityDelegate
 import coil3.compose.AsyncImagePainter
+import coil3.compose.LocalAsyncImageModelEqualityDelegate
 import coil3.compose.LocalPlatformContext
 import coil3.memory.MemoryCache
 import coil3.request.ImageRequest
@@ -75,38 +80,87 @@ fun Poster(
             .clip(MaterialTheme.shapes.medium)
             .background(surface)
     val loader = routeImageLoader()
-    val retry = retryKey?.let { rememberPosterRetry(loader, url, large, it) }
-    key(loader, retry?.generation) {
-        PosterImage(url, large, drawn, loader, retry)
-    }
-}
-
-private class PosterRetry {
-    var generation by mutableIntStateOf(0)
-    var failed = false
-}
-
-@Composable
-private fun rememberPosterRetry(
-    loader: ImageLoader,
-    url: String?,
-    large: String?,
-    retryKey: Any,
-): PosterRetry {
-    val retry = remember(loader, url, large) { PosterRetry() }
-    LaunchedEffect(retryKey) {
-        if (retry.failed) {
-            retry.failed = false
-            retry.generation++
+    key(loader, url, large) {
+        val retry = if (retryKey != null && (url != null || large != null)) remember { PosterRetry(retryKey) } else null
+        if (retry != null) SideEffect { retry.refresh(retryKey) }
+        if (large == null) {
+            key(retry?.generation) { MediumPoster(url, drawn, loader, retry) }
+        } else {
+            LargePoster(url, large, drawn, loader, retry)
         }
     }
-    return retry
+}
+
+private class PosterRetry(
+    private var refreshKey: Any?,
+) {
+    var generation by mutableIntStateOf(0)
+        private set
+    private var preferredFailed: Boolean? = null
+    private var pending = false
+
+    fun refresh(next: Any?) {
+        if (next == refreshKey) return
+        refreshKey = next
+        pending = preferredFailed != false
+        retryFailed()
+    }
+
+    fun started() {
+        preferredFailed = null
+    }
+
+    fun finished(preferredFailed: Boolean) {
+        this.preferredFailed = preferredFailed
+        if (!preferredFailed) pending = false
+        retryFailed()
+    }
+
+    private fun retryFailed() {
+        if (!pending || preferredFailed != true) return
+        pending = false
+        preferredFailed = null
+        Snapshot.withMutableSnapshot { generation++ }
+    }
 }
 
 @Composable
-private fun PosterImage(
+private fun MediumPoster(
     url: String?,
-    large: String?,
+    modifier: Modifier,
+    loader: ImageLoader,
+    retry: PosterRetry?,
+) {
+    val surface = MaterialTheme.colorScheme.surfaceContainerHighest
+    val scope = rememberCoroutineScope()
+    val motionScheme = MaterialTheme.motionScheme
+    val fade = remember(surface, motionScheme, scope) { PosterFade(ColorPainter(surface), motionScheme, scope) }
+    AsyncImage(
+        url,
+        null,
+        loader,
+        modifier,
+        transform = fade,
+        onState =
+            retry?.let { attempt ->
+                { state ->
+                    when (state) {
+                        is AsyncImagePainter.State.Loading -> attempt.started()
+                        is AsyncImagePainter.State.Success -> attempt.finished(preferredFailed = false)
+                        is AsyncImagePainter.State.Error -> attempt.finished(preferredFailed = true)
+                        AsyncImagePainter.State.Empty -> Unit
+                    }
+                }
+            },
+        contentScale = ContentScale.Crop,
+    )
+}
+
+@OptIn(ExperimentalCoilApi::class)
+@Composable
+private fun LargePoster(
+    url: String?,
+    large: String,
     modifier: Modifier,
     loader: ImageLoader,
     retry: PosterRetry?,
@@ -114,35 +168,27 @@ private fun PosterImage(
     val context = LocalPlatformContext.current
     val scope = rememberCoroutineScope()
     val motionScheme = MaterialTheme.motionScheme
-    if (large == null) {
-        val surface = MaterialTheme.colorScheme.surfaceContainerHighest
-        val fade = remember(surface, motionScheme, scope) { PosterFade(ColorPainter(surface), motionScheme, scope) }
-        AsyncImage(
-            url,
-            null,
-            loader,
-            modifier,
-            transform = fade,
-            onState = retry?.let { { state -> it.failed = state is AsyncImagePainter.State.Error } },
-            contentScale = ContentScale.Crop,
-        )
-    } else {
-        // With nothing of [url] in memory, a failed large picture gives way to [url]'s.
-        var fellBack by remember(url, large) { mutableStateOf(false) }
-        val model =
-            remember(context, loader, url, large, fellBack) {
-                if (fellBack) {
-                    url
-                } else {
-                    ImageRequest
-                        .Builder(context)
-                        .data(large)
-                        .placeholderMemoryCacheKey(url)
-                        .error { url?.let { loader.memoryCache?.get(MemoryCache.Key(it))?.image } }
-                        .build()
-                }
+    val generation = retry?.generation ?: 0
+    val fallback = remember(generation) { mutableStateOf(false) }
+    val useMedium = fallback.value
+    val model =
+        remember(context, loader, url, large, generation, useMedium) {
+            if (useMedium) {
+                url
+            } else {
+                ImageRequest
+                    .Builder(context)
+                    .data(large)
+                    .placeholderMemoryCacheKey(url)
+                    .error { url?.let { loader.memoryCache?.get(MemoryCache.Key(it))?.image } }
+                    .apply { extras[posterRequestAttempt] = generation }
+                    .build()
             }
-        val fade = remember(motionScheme, scope) { PosterFade(null, motionScheme, scope) }
+        }
+    val fade = remember(motionScheme, scope, retry) { PosterFade(null, motionScheme, scope) { (retry?.generation ?: 0) > 0 } }
+    // Coil's default equality ignores the request extra that distinguishes retry attempts.
+    val equality = if (retry != null) AsyncImageModelEqualityDelegate.AllProperties else AsyncImageModelEqualityDelegate.Default
+    CompositionLocalProvider(LocalAsyncImageModelEqualityDelegate provides equality) {
         AsyncImage(
             model,
             null,
@@ -150,11 +196,21 @@ private fun PosterImage(
             modifier,
             transform = fade,
             onState = { state ->
-                val missing = state is AsyncImagePainter.State.Error && state.painter == null
-                retry?.failed = missing && (fellBack || url == null)
-                if (missing && !fellBack && url != null) Snapshot.withMutableSnapshot { fellBack = true }
+                when (state) {
+                    is AsyncImagePainter.State.Loading -> retry?.started()
+                    is AsyncImagePainter.State.Success -> retry?.finished(preferredFailed = useMedium)
+                    is AsyncImagePainter.State.Error ->
+                        if (!useMedium && state.painter == null && url != null) {
+                            Snapshot.withMutableSnapshot { fallback.value = true }
+                        } else {
+                            retry?.finished(preferredFailed = true)
+                        }
+                    AsyncImagePainter.State.Empty -> Unit
+                }
             },
             contentScale = ContentScale.Crop,
         )
     }
 }
+
+private val posterRequestAttempt = Extras.Key(0)

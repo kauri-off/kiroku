@@ -20,8 +20,10 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
 import coil3.decode.DataSource
 import coil3.request.ErrorResult
+import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import io.github.kauri_off.kiroku.R
+import io.github.kauri_off.kiroku.design.MotionBounds
 import io.github.kauri_off.kiroku.design.composeRule
 import io.github.kauri_off.kiroku.design.registered
 import io.github.kauri_off.kiroku.design.theme.KirokuTheme
@@ -39,6 +41,7 @@ import io.github.kauri_off.kiroku.manga.mangaFixture
 import io.github.kauri_off.kiroku.shell.rememberHostShowing
 import io.github.kauri_off.kiroku.wiring.Pictures.Companion.BLUE
 import io.github.kauri_off.kiroku.wiring.Pictures.Companion.RED
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -190,6 +193,111 @@ class PosterRefreshTest {
         load(changed)
         assertEquals(BLUE, coverCentre())
         assertEquals(2, requests(url).size)
+    }
+
+    @Test
+    fun `a refresh while the large cover is in flight leaves one retry if it fails`() {
+        val large = pictures.failing("/large.png", held = true)
+        val manga = mangaFixture.copy(posterUrl = null, largePosterUrl = large)
+        var content by mutableStateOf(MangaTitleContent.Shown(manga, manga.titles.romaji, detailsRead = true))
+        showManga({ content }) { content = content.copy(refreshing = true) }
+
+        awaitRequest(large, 1)
+        pull()
+        assertTrue(content.refreshing)
+        compose.runOnIdle { content = content.copy(refreshing = false, coverAttempt = 1) }
+        compose.waitForIdle()
+        assertEquals(1, pictures.asked.count { it.first == large })
+
+        pictures.release()
+        pictures.await(compose) { requests(large).size >= 2 }
+        compose.waitForIdle()
+        assertEquals(2, pictures.asked.count { it.first == large })
+        assertEquals(2, requests(large).count { it.second is ErrorResult })
+    }
+
+    @Test
+    fun `a refresh while the large cover is in flight leaves the successful request alone`() {
+        val large = pictures.picture("/large.png", RED, held = true)
+        val manga = mangaFixture.copy(posterUrl = null, largePosterUrl = large)
+        var content by mutableStateOf(MangaTitleContent.Shown(manga, manga.titles.romaji, detailsRead = true))
+        showManga({ content }) { content = content.copy(refreshing = true) }
+
+        awaitRequest(large, 1)
+        pull()
+        assertTrue(content.refreshing)
+        compose.runOnIdle { content = content.copy(refreshing = false, coverAttempt = 1) }
+        pictures.release()
+
+        load(large)
+        assertEquals(RED, coverCentre())
+        assertEquals(1, pictures.asked.count { it.first == large })
+    }
+
+    @Test
+    fun `a prewarmed fallback stays visible while a refreshed large cover recovers`() = assertLargeRecovery(prewarm = true)
+
+    @Test
+    fun `a loaded fallback stays visible while a refreshed large cover recovers`() = assertLargeRecovery(prewarm = false)
+
+    @Test
+    fun `a changed medium source updates the cached fallback of the same failing large cover`() {
+        val medium = pictures.picture("/medium.png", RED)
+        warm(medium)
+        val large = pictures.failing("/large.png")
+        val manga = mangaFixture.copy(posterUrl = medium, largePosterUrl = large)
+        var content by mutableStateOf(MangaTitleContent.Shown(manga, manga.titles.romaji, detailsRead = true))
+        showManga({ content }) {}
+
+        pictures.await(compose, large)
+        assertEquals(RED, coverCentre())
+        val changed = pictures.picture("/new-medium.png", BLUE)
+        compose.runOnIdle { content = content.copy(details = manga.copy(posterUrl = changed)) }
+
+        load(changed)
+        assertEquals(BLUE, coverCentre())
+        assertEquals(1, requests(medium).size)
+        assertEquals(2, requests(large).size)
+    }
+
+    private fun assertLargeRecovery(prewarm: Boolean) {
+        val medium = pictures.picture("/medium.png", RED)
+        if (prewarm) warm(medium)
+        val path = "/large.png"
+        val large = pictures.failing(path)
+        val manga = mangaFixture.copy(posterUrl = medium, largePosterUrl = large)
+        var content by mutableStateOf(MangaTitleContent.Shown(manga, manga.titles.romaji, detailsRead = true))
+        showManga({ content }) { content = content.copy(refreshing = true) }
+
+        pictures.await(compose, large)
+        pictures.await(compose, medium)
+        assertEquals(RED, coverCentre())
+        compose.runOnUiThread { pictures.loader.memoryCache!!.clear() }
+        pictures.picture(path, BLUE, held = true)
+        pull()
+        assertTrue(content.refreshing)
+        assertContinuous(::coverCentre) { content = content.copy(refreshing = false, coverAttempt = 1) }
+        awaitRequest(large, 2)
+        assertEquals(RED, coverCentre())
+
+        pictures.release()
+        pictures.await(compose) { requests(large).size == 2 }
+        assertEquals(RED, coverCentre())
+        compose.mainClock.advanceTimeBy(MotionBounds.CHANGE)
+        assertEquals(BLUE, coverCentre())
+        assertEquals(1, requests(medium).size)
+    }
+
+    private fun warm(url: String) {
+        runBlocking { pictures.loader.execute(ImageRequest.Builder(pictures.context).data(url).build()) }
+        assertEquals(DataSource.NETWORK, (requests(url).single().second as SuccessResult).dataSource)
+    }
+
+    private fun awaitRequest(
+        url: String,
+        count: Int,
+    ) {
+        compose.waitUntil(5_000) { pictures.received.count { it.url.toString() == url } >= count }
     }
 
     private fun ListState.withPage(page: ListPage): ListState {

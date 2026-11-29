@@ -1,6 +1,7 @@
 package io.github.kauri_off.kiroku.list
 
 import android.os.SystemClock
+import android.view.ViewConfiguration
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
@@ -738,10 +739,13 @@ class ListMotionTest {
 
     private fun top(title: String): Dp = compose.onNodeWithText(title).getUnclippedBoundsInRoot().top
 
-    private fun showAndSettle(start: ListState = ListFixtureStates.watching) {
+    private fun showAndSettle(
+        start: ListState = ListFixtureStates.watching,
+        onEvent: (ListEvent) -> Unit = {},
+    ) {
         state = start
         compose.mainClock.autoAdvance = false
-        compose.setContent { KirokuTheme(dark = false, dynamicColor = false) { FixtureListScreen(state) } }
+        compose.setContent { KirokuTheme(dark = false, dynamicColor = false) { FixtureListScreen(state, onEvent = onEvent) } }
         compose.mainClock.advanceTimeBy(SETTLED)
     }
 
@@ -1010,6 +1014,49 @@ class ListMotionTest {
         val page = watching.page!!
         val reordered = page.copy(rows = page.rows.reversed(), ordering = page.ordering + 1)
         assertInstant(watching, watching.copy(content = ListFixtureStates.tabs(override = mapOf(ListStatus.Watching to reordered))))
+    }
+
+    @Test
+    fun `a held plus one is discarded by a reorder and a fresh tap still works`() {
+        val watching = ListFixtureStates.watching
+        val page = watching.page!!
+        val first = page.rows.first { it.plusOne }
+        val reordered = page.copy(rows = page.rows.reversed(), ordering = page.ordering + 1)
+        val events = mutableListOf<ListEvent>()
+        showAndSettle(watching, events::add)
+        val held = plusOneOf(first.title)
+        compose.onRoot().performTouchInput { down(held) }
+        set(watching.copy(content = ListFixtureStates.tabs(override = mapOf(ListStatus.Watching to reordered))))
+        compose.mainClock.advanceTimeByFrame()
+        val moved = plusOneOf(first.title)
+        assertTrue(held != moved)
+        compose.onRoot().performTouchInput { up() }
+        assertTrue(events.toString(), events.isEmpty())
+
+        compose.onRoot().performTouchInput { click(moved) }
+        assertEquals(listOf(ListEvent.PlusOne(first.id)), events)
+    }
+
+    @Test
+    fun `a row held across a reorder cannot open or edit a title`() {
+        val watching = ListFixtureStates.watching
+        val page = watching.page!!
+        val first = page.rows.first()
+        val reordered = page.copy(rows = page.rows.reversed(), ordering = page.ordering + 1)
+        val events = mutableListOf<ListEvent>()
+        showAndSettle(watching, events::add)
+        val row = compose.onNode(hasText(first.title) and hasClickAction())
+        val held = row.fetchSemanticsNode().boundsInRoot.center
+        compose.onRoot().performTouchInput { down(held) }
+        set(watching.copy(content = ListFixtureStates.tabs(override = mapOf(ListStatus.Watching to reordered))))
+        compose.mainClock.advanceTimeBy(ViewConfiguration.getLongPressTimeout().toLong() + SETTLED)
+        assertTrue(held != row.fetchSemanticsNode().boundsInRoot.center)
+        compose.onRoot().performTouchInput { up() }
+        assertTrue(events.toString(), events.isEmpty())
+
+        row.performTouchInput { click() }
+        row.performTouchInput { longClick() }
+        assertEquals(listOf(ListEvent.Open(first.id), ListEvent.Edit(first.id)), events)
     }
 
     @Test
