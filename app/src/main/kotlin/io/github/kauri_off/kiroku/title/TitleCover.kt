@@ -73,12 +73,14 @@ internal fun TitleCover(
     large: String?,
     onOpen: () -> Unit,
     modifier: Modifier = Modifier,
+    retryAttempt: Int? = null,
 ) {
     val label = stringResource(R.string.title_cover_open)
     Poster(
         url = url?.takeUnless(String::isBlank),
         large = large?.takeUnless { it.isBlank() || it == url },
         size = PosterSize.Hero,
+        retryKey = retryAttempt,
         modifier =
             modifier
                 .clip(MaterialTheme.shapes.medium)

@@ -4,7 +4,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -62,6 +65,7 @@ fun Poster(
     size: PosterSize,
     modifier: Modifier = Modifier,
     large: String? = null,
+    retryKey: Any? = null,
 ) {
     val scale = size.scale()
     val surface = MaterialTheme.colorScheme.surfaceContainerHighest
@@ -70,13 +74,58 @@ fun Poster(
             .size(size.width * scale, size.height * scale)
             .clip(MaterialTheme.shapes.medium)
             .background(surface)
-    val context = LocalPlatformContext.current
     val loader = routeImageLoader()
+    val retry = retryKey?.let { rememberPosterRetry(loader, url, large, it) }
+    key(loader, retry?.generation) {
+        PosterImage(url, large, drawn, loader, retry)
+    }
+}
+
+private class PosterRetry {
+    var generation by mutableIntStateOf(0)
+    var failed = false
+}
+
+@Composable
+private fun rememberPosterRetry(
+    loader: ImageLoader,
+    url: String?,
+    large: String?,
+    retryKey: Any,
+): PosterRetry {
+    val retry = remember(loader, url, large) { PosterRetry() }
+    LaunchedEffect(retryKey) {
+        if (retry.failed) {
+            retry.failed = false
+            retry.generation++
+        }
+    }
+    return retry
+}
+
+@Composable
+private fun PosterImage(
+    url: String?,
+    large: String?,
+    modifier: Modifier,
+    loader: ImageLoader,
+    retry: PosterRetry?,
+) {
+    val context = LocalPlatformContext.current
     val scope = rememberCoroutineScope()
     val motionScheme = MaterialTheme.motionScheme
     if (large == null) {
+        val surface = MaterialTheme.colorScheme.surfaceContainerHighest
         val fade = remember(surface, motionScheme, scope) { PosterFade(ColorPainter(surface), motionScheme, scope) }
-        AsyncImage(url, null, loader, drawn, transform = fade, contentScale = ContentScale.Crop)
+        AsyncImage(
+            url,
+            null,
+            loader,
+            modifier,
+            transform = fade,
+            onState = retry?.let { { state -> it.failed = state is AsyncImagePainter.State.Error } },
+            contentScale = ContentScale.Crop,
+        )
     } else {
         // With nothing of [url] in memory, a failed large picture gives way to [url]'s.
         var fellBack by remember(url, large) { mutableStateOf(false) }
@@ -98,9 +147,13 @@ fun Poster(
             model,
             null,
             loader,
-            drawn,
+            modifier,
             transform = fade,
-            onState = { if (it is AsyncImagePainter.State.Error && it.painter == null) Snapshot.withMutableSnapshot { fellBack = true } },
+            onState = { state ->
+                val missing = state is AsyncImagePainter.State.Error && state.painter == null
+                retry?.failed = missing && (fellBack || url == null)
+                if (missing && !fellBack && url != null) Snapshot.withMutableSnapshot { fellBack = true }
+            },
             contentScale = ContentScale.Crop,
         )
     }

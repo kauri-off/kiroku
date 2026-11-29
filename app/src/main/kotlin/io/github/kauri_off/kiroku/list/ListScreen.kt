@@ -416,14 +416,13 @@ private fun Page(
     padding: PaddingValues,
     onEvent: (ListEvent) -> Unit,
 ) {
-    key(page.sort, page.ordering) {
-        if (page.rows.isEmpty()) {
-            val search = StateAction(stringResource(R.string.list_empty_action)) { onEvent(ListEvent.Search) }
-            val empty = ScreenState.Empty(stringResource(R.string.list_empty, statusName(status)), search.takeIf { owner == ListOwner.Me })
-            EmptyRows(empty)
-        } else {
-            Rows(page.rows, owner, now, padding, onEvent)
-        }
+    if (page.rows.isEmpty()) {
+        val search = StateAction(stringResource(R.string.list_empty_action)) { onEvent(ListEvent.Search) }
+        val empty = ScreenState.Empty(stringResource(R.string.list_empty, statusName(status)), search.takeIf { owner == ListOwner.Me })
+        EmptyRows(empty)
+    } else {
+        val scroll = key(page.sort, page.ordering) { rememberRowScroll(page.rows) }
+        Rows(page.rows, owner, now, padding, onEvent, scroll = scroll)
     }
 }
 
@@ -657,6 +656,7 @@ private fun Rows(
     padding: PaddingValues,
     onEvent: (ListEvent) -> Unit,
     showStatus: Boolean = false,
+    scroll: LazyListState = rememberRowScroll(rows),
 ) {
     val context = LocalContext.current
     val text = remember(context, now) { ListText(context, now) }
@@ -668,7 +668,7 @@ private fun Rows(
             LocalWindowInfo.current.containerSize.height
                 .toFloat(),
         )
-    val guard = if (owner == ListOwner.Me) remember { PlusOneGuard(moveMillis) } else null
+    val guard = if (owner == ListOwner.Me) remember(scroll) { PlusOneGuard(moveMillis) } else null
     val ids =
         if (guard != null) {
             remember(rows) { rows.map { it.id } }.also { ids ->
@@ -683,7 +683,6 @@ private fun Rows(
             emptyList()
         }
     val shownIds = rememberUpdatedState(ids)
-    val scroll = rememberSaveable(saver = rowScrollSaver(rows)) { LazyListState() }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         LazyColumn(Modifier.widthIn(max = Sizes.contentMaxWidth).fillMaxSize(), state = scroll, contentPadding = padding) {
             // Reusing a row for another form crashes the screenshot render (RectList), so rows are reused by form.
@@ -691,6 +690,7 @@ private fun Rows(
                 AnimeRow(
                     title = row.title,
                     posterUrl = row.posterUrl,
+                    posterRetryKey = scroll,
                     onClick = { onEvent(ListEvent.Open(row.id)) },
                     overline = if (showStatus) statusName(row.status) else null,
                     lines =
@@ -719,7 +719,9 @@ private fun Rows(
     }
 }
 
-private fun rowScrollSaver(rows: List<ListRow>) = listScrollSaver(rows.lastIndex) { id -> rows.indexOfFirst { it.id.value == id } }
+@Composable
+private fun rememberRowScroll(rows: List<ListRow>) =
+    rememberSaveable(saver = listScrollSaver(rows.lastIndex) { id -> rows.indexOfFirst { it.id.value == id } }) { LazyListState() }
 
 internal fun listScrollSaver(
     lastIndex: Int,
