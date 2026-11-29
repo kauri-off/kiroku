@@ -87,7 +87,10 @@ fun TitleRoute(
                 owner = owner,
             )
         }
-    val editor = editSheetViewModel(graph, messages)
+    val editor =
+        editSheetViewModel(graph, messages) { change ->
+            if (change.before?.values?.watchedEpisodes != change.after?.values?.watchedEpisodes) completionMessage(change) else null
+        }
     val context = LocalContext.current
     val state by title.state.collectAsScreenState()
     val recordableOwner = owner ?: key.opened?.session?.owner

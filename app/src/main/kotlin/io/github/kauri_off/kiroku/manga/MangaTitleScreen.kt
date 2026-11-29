@@ -37,7 +37,7 @@ import io.github.kauri_off.kiroku.title.PublicTitleStats
 import io.github.kauri_off.kiroku.title.TitleAddButton
 import io.github.kauri_off.kiroku.title.TitleCover
 import io.github.kauri_off.kiroku.title.TitleCoverDialog
-import io.github.kauri_off.kiroku.title.TitleStatusButton
+import io.github.kauri_off.kiroku.title.TitleListStatus
 import io.github.kauri_off.kiroku.title.countText
 import io.github.kauri_off.kiroku.title.hasTitleCover
 import io.github.kauri_off.kiroku.title.message
@@ -226,22 +226,14 @@ private fun MangaOnList(
     entry: MangaListEntry,
     onEdit: () -> Unit,
 ) {
-    Column(
-        Modifier.fillMaxWidth().padding(start = Spacing.l, end = Spacing.l, top = Spacing.xl),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(Spacing.m),
-    ) {
-        TitleStatusButton(entry.status.displayName(), onEdit, Modifier.fillMaxWidth())
-        val progress = entry.progressParts()
-        val shown = if (entry.explicitlyUnrated) progress + stringResource(R.string.edit_score_0) else progress
-        if (shown.isNotEmpty()) {
-            Text(
-                shown.joinToString(stringResource(R.string.common_separator)),
-                style = MaterialTheme.typography.bodyMedium,
-                textAlign = TextAlign.Center,
-            )
-        }
-    }
+    val progress = entry.progressParts()
+    val summary = if (entry.explicitlyUnrated) progress + stringResource(R.string.edit_score_0) else progress
+    TitleListStatus(
+        label = entry.status.displayName(),
+        summary = summary,
+        onEdit = onEdit,
+        modifier = Modifier.fillMaxWidth().padding(start = Spacing.l, end = Spacing.l, top = Spacing.xl),
+    )
 }
 
 @Composable

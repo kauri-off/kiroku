@@ -12,6 +12,7 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.filter
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
@@ -37,15 +38,24 @@ import androidx.compose.ui.test.swipeUp
 import androidx.lifecycle.Lifecycle
 import androidx.navigation3.runtime.NavKey
 import io.github.kauri_off.kiroku.core.demo.Demo
+import io.github.kauri_off.kiroku.core.error.DataError
+import io.github.kauri_off.kiroku.core.error.Outcome
 import io.github.kauri_off.kiroku.core.fixtures.FixtureAnime
 import io.github.kauri_off.kiroku.core.fixtures.Fixtures
+import io.github.kauri_off.kiroku.core.list.RemoteList
+import io.github.kauri_off.kiroku.core.list.SentValues
+import io.github.kauri_off.kiroku.core.list.StoredEntry
+import io.github.kauri_off.kiroku.core.list.record
 import io.github.kauri_off.kiroku.core.model.Anime
 import io.github.kauri_off.kiroku.core.model.AnimeId
+import io.github.kauri_off.kiroku.core.model.ListEntry
+import io.github.kauri_off.kiroku.core.model.ListField
 import io.github.kauri_off.kiroku.core.model.ListStatus
 import io.github.kauri_off.kiroku.core.model.ListValues
 import io.github.kauri_off.kiroku.core.model.Session
 import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.repository.BrowseList
+import io.github.kauri_off.kiroku.core.repository.ListWrite
 import io.github.kauri_off.kiroku.core.repository.SessionRepository
 import io.github.kauri_off.kiroku.design.component.LocalSnackbarUptime
 import io.github.kauri_off.kiroku.design.composeRule
@@ -67,6 +77,7 @@ import io.github.kauri_off.kiroku.titlesub.DetailsKey
 import io.github.kauri_off.kiroku.titlesub.RecommendationsKey
 import io.github.kauri_off.kiroku.wiring.AppGraph
 import io.github.kauri_off.kiroku.wiring.TestGraph
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -177,8 +188,10 @@ class AppRouteTest {
     private fun scrollTo(text: String) =
         compose
             .onAllNodes(hasScrollAction() and hasScrollToNode())
-            .filter(hasAnyDescendant(hasContentDescription("Episodes watched")) or hasAnyDescendant(hasText("Related")))[0]
+            .filter(hasAnyDescendant(hasTestTag(TitleTags.list)) or hasAnyDescendant(hasText("Related")))[0]
             .performScrollToNode(hasText(text))
+
+    private val titleProgress get() = hasText("Watched ", substring = true) and hasAnyAncestor(hasTestTag(TitleTags.list))
 
     private fun hasScrollToNode() = SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex)
 
@@ -219,7 +232,7 @@ class AppRouteTest {
     fun `a row opens its title page and Back returns to the list`() {
         app()
         openKagerou()
-        compose.onNodeWithContentDescription("Episodes watched").assertExists()
+        compose.onNode(titleProgress).assertExists()
         hides("My list")
         back()
         shows("My list")
@@ -235,16 +248,16 @@ class AppRouteTest {
         val page = {
             compose
                 .onAllNodes(
-                    hasContentDescription("Episodes watched") or hasContentDescription("Loading"),
+                    titleProgress or hasContentDescription("Loading"),
                 ).fetchSemanticsNodes()
                 .isNotEmpty()
         }
         repeat(FRAMES) { if (!page()) compose.mainClock.advanceTimeByFrame() }
         compose.onAllNodesWithContentDescription("Loading").assertCountEquals(0)
-        compose.onNodeWithContentDescription("Episodes watched").assertExists()
+        compose.onNode(titleProgress).assertExists()
         compose.mainClock.autoAdvance = true
         compose.waitForIdle()
-        compose.onNodeWithContentDescription("Episodes watched").assertExists()
+        compose.onNode(titleProgress).assertExists()
         graph.readsHeld = false
     }
 
@@ -346,29 +359,21 @@ class AppRouteTest {
     }
 
     @Test
-    fun `the title page's status button opens the edit sheet, and a stepper change to the total says Moved to Completed`() {
+    fun `the title status editor saves episodes and score and refreshes the summary`() {
         app()
         openKagerou()
         click("Watching")
         shows("Save")
-        click("Completed")
+        compose.onNode(hasSetTextAction() and hasContentDescription("Episodes watched")).assertExists()
+        compose.onNodeWithContentDescription("Plus one episode").performClick()
+        compose.onNodeWithContentDescription("Score").performSemanticsAction(SemanticsActions.SetProgress) { it(9f) }
         click("Save")
         compose.waitForIdle()
-        assertEquals(ListStatus.Completed, values(kagerou)?.status)
+        compose.onNode(titleProgress and hasText("Watched 13\u00A0of\u00A024\u00A0· Your score:\u00A09")).assertIsDisplayed()
+        assertEquals(13, values(kagerou)?.watchedEpisodes)
+        assertEquals(9, values(kagerou)?.score)
+        assertEquals(ListStatus.Watching, values(kagerou)?.status)
         hides("Save")
-        click("Completed")
-        click("Watching")
-        click("Save")
-        compose.waitForIdle()
-        assertEquals(ListStatus.Watching, values(kagerou)?.status)
-        repeat(12) { compose.onNode(hasContentDescription("Plus one episode") and hasClickAction()).performClick() }
-        compose.waitForIdle()
-        shows("Moved to Completed")
-        assertEquals(24, values(kagerou)?.watchedEpisodes)
-        click("Undo")
-        compose.waitForIdle()
-        assertEquals(23, values(kagerou)?.watchedEpisodes)
-        assertEquals(ListStatus.Watching, values(kagerou)?.status)
     }
 
     @Test
@@ -441,7 +446,7 @@ class AppRouteTest {
         shows("Prequel")
         compose.onNodeWithText(FixtureAnime.prequel.titles.romaji).performClick()
         compose.waitForIdle()
-        compose.onNodeWithContentDescription("Episodes watched").assertExists()
+        compose.onNode(titleProgress).assertExists()
         back()
         back()
         scrollTo("Details")
@@ -571,8 +576,7 @@ class AppRouteTest {
         }
         compose.waitForIdle()
         openKagerou()
-        repeat(12) { plusOnTitlePage() }
-        compose.waitForIdle()
+        stepEpisodesInTitleEditor(12)
         shows("Moved to Completed")
         runBlocking { graph.session.signOut() }
         compose.waitForIdle()
@@ -785,11 +789,10 @@ class AppRouteTest {
     }
 
     @Test
-    fun `a completion's Undo waits under an edit sheet opened over it, and Undo takes the step back`() {
+    fun `a completion's Undo waits under an edit sheet opened over it and restores the last saved progress`() {
         app()
         openKagerou()
-        repeat(12) { plusOnTitlePage() }
-        compose.waitForIdle()
+        stepEpisodesInTitleEditor(12)
         shows("Moved to Completed")
         click("Completed")
         shows("Save")
@@ -799,8 +802,335 @@ class AppRouteTest {
         shows("Moved to Completed")
         click("Undo")
         compose.waitForIdle()
-        assertEquals(23, values(kagerou)?.watchedEpisodes)
+        assertEquals(12, values(kagerou)?.watchedEpisodes)
         assertEquals(ListStatus.Watching, values(kagerou)?.status)
+    }
+
+    @Test
+    fun `Undo restores progress after MAL caps a completing episode edit`() {
+        val confirm = openCappedCompletion()
+        compose.runOnUiThread { confirm.complete(Unit) }
+        awaitConfirmedProgress(24)
+        click("Undo")
+        assertCompletionUndone()
+    }
+
+    @Test
+    fun `Undo before a capped completion is confirmed still restores progress`() {
+        val confirm = openCappedCompletion()
+        click("Undo")
+        compose.onNode(titleProgress and hasText("Watched 23", substring = true)).assertExists()
+        compose.runOnUiThread { confirm.complete(Unit) }
+        assertCompletionUndone()
+    }
+
+    @Test
+    fun `Undo keeps an independent count equal to the cap saved while confirmation is pending`() {
+        val confirm = openCappedCompletion()
+        editIndependently(ListField.WatchedEpisodes) { copy(watchedEpisodes = 24) }
+        compose.onNode(titleProgress and hasText("Watched 24", substring = true)).assertExists()
+        compose.runOnUiThread { confirm.complete(Unit) }
+        awaitConfirmedProgress(24)
+        click("Undo")
+        compose.waitForIdle()
+        assertEquals(24, values(kagerou)?.watchedEpisodes)
+    }
+
+    @Test
+    fun `Undo of a capped completion restores progress and keeps a queued score edit`() {
+        val confirm = openCappedCompletion()
+        editIndependently(ListField.Score) { copy(score = 9) }
+        compose.runOnUiThread { confirm.complete(Unit) }
+        awaitConfirmedProgress(24)
+        click("Undo")
+        assertCompletionUndone()
+        assertEquals(9, values(kagerou)?.score)
+    }
+
+    @Test
+    fun `Undo after a capped completion keeps a later status`() {
+        val confirm = openCappedCompletion()
+        compose.runOnUiThread { confirm.complete(Unit) }
+        awaitConfirmedProgress(24)
+        editIndependently(ListField.Status) { copy(status = ListStatus.OnHold) }
+        awaitConfirmedProgress(24)
+        click("Undo")
+        compose.waitForIdle()
+        assertEquals(ListStatus.OnHold, values(kagerou)?.status)
+        assertEquals(24, values(kagerou)?.watchedEpisodes)
+    }
+
+    @Test
+    fun `Undo keeps progress independently changed away from the cap and back after confirmation`() {
+        val confirm = openCappedCompletion()
+        compose.runOnUiThread { confirm.complete(Unit) }
+        awaitConfirmedProgress(24)
+        editIndependently(ListField.WatchedEpisodes) { copy(watchedEpisodes = 22) }
+        awaitConfirmedProgress(22)
+        editIndependently(ListField.WatchedEpisodes) { copy(watchedEpisodes = 24) }
+        awaitConfirmedProgress(24)
+        click("Undo")
+        assertCompletionUndone(watched = 24)
+    }
+
+    @Test
+    fun `Undo keeps progress changed away and back while the cap is in flight`() {
+        val confirm = openCappedCompletion()
+        editIndependently(ListField.WatchedEpisodes) { copy(watchedEpisodes = 22) }
+        editIndependently(ListField.WatchedEpisodes) { copy(watchedEpisodes = 25) }
+        click("Undo")
+        compose.onNode(titleProgress and hasText("Watched 25", substring = true)).assertExists()
+        compose.runOnUiThread { confirm.complete(Unit) }
+        assertCompletionUndone(watched = 24)
+    }
+
+    @Test
+    fun `Undo keeps progress changed away from the cap and back by sync`() {
+        val confirm = openCappedCompletion()
+        compose.runOnUiThread { confirm.complete(Unit) }
+        awaitConfirmedProgress(24)
+        val completed = checkNotNull(values(kagerou))
+        for (watched in listOf(22, 24)) {
+            graph.demo.server.editOnWebsite(kagerou, completed.copy(watchedEpisodes = watched))
+            compose.runOnIdle { scope.launch { graph.list.sync() } }
+            awaitConfirmedProgress(watched)
+        }
+        click("Undo")
+        assertCompletionUndone(watched = 24)
+    }
+
+    @Test
+    fun `Undo keeps the cap count when an independent send rebases over changed remote progress`() {
+        val confirm = openCappedCompletion()
+        compose.runOnUiThread { confirm.complete(Unit) }
+        awaitConfirmedProgress(24)
+        val completed = checkNotNull(values(kagerou))
+        graph.demo.server.editOnWebsite(kagerou, completed.copy(watchedEpisodes = 22))
+        val sent = CompletableDeferred<Outcome<Unit>>()
+        compose.runOnIdle {
+            scope.launch { sent.complete(graph.list.send(ListWrite.Save(kagerou, completed, setOf(ListField.WatchedEpisodes)))) }
+        }
+        compose.waitForIdle()
+        assertTrue(sent.isCompleted)
+        assertEquals(Outcome.Success(Unit), runBlocking { sent.await() })
+        awaitConfirmedProgress(24)
+        click("Undo")
+        assertCompletionUndone(watched = 24)
+    }
+
+    @Test
+    fun `Undo restores progress when a later progress save is rejected`() {
+        val confirm = openCappedCompletion(reject = { it.watchedEpisodes == 22 })
+        compose.runOnUiThread { confirm.complete(Unit) }
+        awaitConfirmedProgress(24)
+        editIndependently(ListField.WatchedEpisodes) { copy(watchedEpisodes = 22) }
+        awaitConfirmedProgress(24)
+        val server = graph.demo.server
+        val rejected = server.requests.last()
+        assertEquals(22, rejected.values?.watchedEpisodes)
+        click("Undo")
+        assertCompletionUndone()
+    }
+
+    @Test
+    fun `Undo restores progress when a save queued before the cap is confirmed is rejected`() {
+        val confirm = openCappedCompletion(reject = { it.watchedEpisodes == 22 })
+        editIndependently(ListField.WatchedEpisodes) { copy(watchedEpisodes = 22) }
+        compose.onNode(titleProgress and hasText("Watched 22", substring = true)).assertExists()
+        compose.runOnUiThread { confirm.complete(Unit) }
+        awaitConfirmedProgress(24)
+        click("Undo")
+        assertCompletionUndone()
+    }
+
+    @Test
+    fun `Undo restores progress when a queued progress save is discarded after a rejected write`() {
+        val rejectScore = CompletableDeferred<Unit>()
+        val confirm =
+            openCappedCompletion(reject = {
+                if (ListField.Score in it.fields) {
+                    rejectScore.await()
+                    true
+                } else {
+                    false
+                }
+            })
+        compose.runOnUiThread { confirm.complete(Unit) }
+        awaitConfirmedProgress(24)
+        editIndependently(ListField.Score) { copy(score = 9) }
+        editIndependently(ListField.WatchedEpisodes) { copy(watchedEpisodes = 22) }
+        compose.onNode(titleProgress and hasText("Watched 22", substring = true)).assertExists()
+        compose.runOnUiThread { rejectScore.complete(Unit) }
+        awaitConfirmedProgress(24)
+        val server = graph.demo.server
+        assertTrue(server.requests.none { it.values?.watchedEpisodes == 22 })
+        click("Undo")
+        assertCompletionUndone()
+    }
+
+    @Test
+    fun `Undo restores progress before reconciliation of an ambiguous score write that discarded queued progress`() =
+        undoBeforeReconciliation(progressSent = false)
+
+    @Test
+    fun `Undo keeps possibly applied progress until reconciliation confirms what was written`() =
+        undoBeforeReconciliation(progressSent = true)
+
+    @Test
+    fun `Undo keeps possibly applied progress from a direct write before reconciliation`() =
+        undoBeforeReconciliation(progressSent = true, direct = true)
+
+    private fun undoBeforeReconciliation(
+        progressSent: Boolean,
+        direct: Boolean = false,
+    ) {
+        val server = graph.demo.server
+        val fail = CompletableDeferred<Unit>()
+        val failed = CompletableDeferred<Unit>()
+        val reconciling = CompletableDeferred<Unit>()
+        val reconcile = CompletableDeferred<Unit>()
+        val confirm =
+            openCappedCompletion(
+                ambiguousFailure = { values ->
+                    val target = if (progressSent) values.watchedEpisodes == 22 else ListField.Score in values.fields
+                    if (target) {
+                        fail.await()
+                        if (progressSent) server.applied(kagerou.id, values)
+                        failed.complete(Unit)
+                    }
+                    target
+                },
+                beforeFetch = {
+                    if (failed.isCompleted) {
+                        reconciling.complete(Unit)
+                        reconcile.await()
+                    }
+                },
+            )
+        compose.runOnUiThread { confirm.complete(Unit) }
+        awaitConfirmedProgress(24)
+        if (direct) {
+            val current = checkNotNull(values(kagerou))
+            val write = ListWrite.Save(kagerou, current.copy(watchedEpisodes = 22), setOf(ListField.WatchedEpisodes))
+            compose.runOnIdle { scope.launch { graph.list.send(write) } }
+            compose.waitForIdle()
+            assertEquals(1, server.writing.value)
+        } else {
+            if (!progressSent) editIndependently(ListField.Score) { copy(score = 9) }
+            editIndependently(ListField.WatchedEpisodes) { copy(watchedEpisodes = 22) }
+            compose.onNode(titleProgress and hasText("Watched 22", substring = true)).assertExists()
+        }
+        compose.runOnUiThread { fail.complete(Unit) }
+        compose.waitForIdle()
+        compose.waitUntil(5_000) { reconciling.isCompleted && !graph.demo.store.unconfirmed.value }
+        assertEquals(24, values(kagerou)?.watchedEpisodes)
+        val failedWrite = server.requests.last()
+        assertEquals(setOf(if (progressSent) ListField.WatchedEpisodes else ListField.Score), failedWrite.values?.fields)
+        click("Undo")
+        assertCompletionUndone(watched = if (progressSent) 22 else 23)
+        val undo = server.requests.last()
+        assertEquals(if (progressSent) null else 23, undo.values?.watchedEpisodes)
+        compose.runOnUiThread { reconcile.complete(Unit) }
+        compose.waitForIdle()
+    }
+
+    @Test
+    fun `a queued Undo stays available when MAL caps a completing edit`() {
+        val other = FixtureAnime.oneShortOfTotal
+        val confirm =
+            openCappedCompletion {
+                compose.runOnUiThread { navigator.open(TitleKey(other.id.value)) }
+                compose.waitForIdle()
+                stepEpisodesInTitleEditor()
+                back()
+            }
+        compose.runOnUiThread { confirm.complete(Unit) }
+        awaitConfirmedProgress(24)
+        click("Undo")
+        compose.waitForIdle()
+        assertEquals(ListStatus.Watching, values(other)?.status)
+        click("Undo")
+        assertCompletionUndone()
+    }
+
+    private fun assertCompletionUndone(watched: Int = 23) {
+        awaitConfirmedProgress(watched)
+        val restored = checkNotNull(values(kagerou))
+        assertEquals(ListStatus.Watching, restored.status)
+        assertNull(restored.finishDate)
+    }
+
+    private fun openCappedCompletion(
+        reject: suspend (SentValues) -> Boolean = { false },
+        ambiguousFailure: suspend (SentValues) -> Boolean = { false },
+        beforeFetch: suspend () -> Unit = {},
+        beforeOpening: () -> Unit = {},
+    ): CompletableDeferred<Unit> {
+        val server = graph.demo.server
+        val entry = checkNotNull(Fixtures.reference.entryFor(kagerou.id))
+        val watching = entry.copy(values = entry.values.copy(watchedEpisodes = 23, finishDate = null))
+        runBlocking { graph.demo.store.write(mapOf(kagerou.id to StoredEntry.settled(watching.record))) }
+        server.editOnWebsite(kagerou, watching.values)
+        val confirm = CompletableDeferred<Unit>()
+        server.reachedThrough =
+            object : RemoteList by server {
+                override suspend fun fetch(expectedOwner: SignInId?): Outcome<List<ListEntry>> {
+                    beforeFetch()
+                    return Outcome.Success(server.entries())
+                }
+
+                override suspend fun fetchEntry(
+                    id: AnimeId,
+                    expectedOwner: SignInId?,
+                ) = Outcome.Success(server.entry(id))
+
+                override suspend fun put(
+                    anime: Anime,
+                    values: SentValues?,
+                    expectedOwner: SignInId?,
+                ) = when {
+                    values != null && values.watchedEpisodes == 25 -> {
+                        confirm.await()
+                        val capped = values.over(server.entry(anime.id)?.values).copy(watchedEpisodes = 24)
+                        server.applied(anime.id, SentValues(capped, values.fields))
+                    }
+                    values != null && reject(values) -> Outcome.Failure(DataError.InvalidRequest)
+                    values != null && ambiguousFailure(values) -> Outcome.Failure(DataError.ServerError)
+                    else -> server.applied(anime.id, values)
+                }
+            }
+        app()
+        beforeOpening()
+        compose.runOnUiThread { navigator.open(TitleKey(kagerou.id.value)) }
+        compose.waitForIdle()
+        stepEpisodesInTitleEditor(2)
+        compose.onNode(titleProgress and hasText("Watched 25", substring = true)).assertExists()
+        shows("Moved to Completed")
+        val request = server.requests.single { it.id == kagerou.id }
+        val saved = server.entry(kagerou.id)?.values
+        assertEquals(25, request.values?.watchedEpisodes)
+        assertEquals(23, saved?.watchedEpisodes)
+        assertNotNull(values(kagerou)?.finishDate)
+        return confirm
+    }
+
+    private fun awaitConfirmedProgress(watched: Int) {
+        compose.waitForIdle()
+        compose.waitUntil(5_000) { !graph.demo.store.unconfirmed.value }
+        val server = graph.demo.server
+        val saved = server.entry(kagerou.id)?.values
+        assertEquals(watched, saved?.watchedEpisodes)
+        assertEquals(saved, values(kagerou))
+        compose.onNode(titleProgress and hasText("Watched $watched", substring = true)).assertExists()
+    }
+
+    private fun editIndependently(
+        field: ListField,
+        edit: ListValues.() -> ListValues,
+    ) {
+        val current = checkNotNull(values(kagerou))
+        compose.runOnIdle { scope.launch { graph.list.write(ListWrite.Save(kagerou, current.edit(), setOf(field))) } }
+        compose.waitForIdle()
     }
 
     // Section 7.2 offline: the failure is said by a message on the first screen and stays where the details would be.
@@ -809,7 +1139,7 @@ class AppRouteTest {
         app()
         graph.demo.server.offline.value = true
         openKagerou()
-        compose.onNodeWithContentDescription("Episodes watched").assertExists()
+        compose.onNode(titleProgress).assertExists()
         compose.onAllNodesWithText("No connection").assertCountEquals(2)
         compose.mainClock.advanceTimeBy(AWAY_MILLIS)
         compose.onAllNodesWithText("No connection").assertCountEquals(1)
@@ -865,7 +1195,13 @@ class AppRouteTest {
         compose.mainClock.autoAdvance = true
     }
 
-    private fun plusOnTitlePage() = compose.onNode(hasContentDescription("Plus one episode") and hasClickAction()).performClick()
+    private fun stepEpisodesInTitleEditor(steps: Int = 1) {
+        click("Watching")
+        compose.waitForIdle()
+        repeat(steps) { compose.onNodeWithContentDescription("Plus one episode").performClick() }
+        click("Save")
+        compose.waitForIdle()
+    }
 
     // ARCHITECTURE 6.2: the message outlives the List, and its Undo works from the title page.
     @Test
@@ -875,7 +1211,7 @@ class AppRouteTest {
         compose.waitForIdle()
         shows("Episode\u00A013 watched")
         openKagerou()
-        compose.onNodeWithContentDescription("Episodes watched").assertExists()
+        compose.onNode(titleProgress).assertExists()
         shows("Episode\u00A013 watched")
         click("Search")
         compose.waitForIdle()
@@ -885,15 +1221,14 @@ class AppRouteTest {
         assertEquals(12, values(kagerou)?.watchedEpisodes)
     }
 
-    // W3: Undo takes back its own episode only, not the steps made on the title page since.
+    // W3: Undo takes back its own episode only, preserving progress saved from the title editor.
     @Test
-    fun `the plus one Undo tapped after two steps on the title page takes back one episode`() {
+    fun `the plus one Undo tapped after a title editor save takes back one episode`() {
         app()
         plusOnFirstRow()
         compose.waitForIdle()
         openKagerou()
-        repeat(2) { plusOnTitlePage() }
-        compose.waitForIdle()
+        stepEpisodesInTitleEditor(2)
         assertEquals(15, values(kagerou)?.watchedEpisodes)
         click("Undo")
         compose.waitForIdle()
@@ -904,8 +1239,7 @@ class AppRouteTest {
     fun `Moved to Completed stays on Back and after a sub-screen, and Undo works from the List`() {
         app()
         openKagerou()
-        repeat(12) { plusOnTitlePage() }
-        compose.waitForIdle()
+        stepEpisodesInTitleEditor(12)
         shows("Moved to Completed")
         scrollTo("Details")
         click("Details")
@@ -918,7 +1252,7 @@ class AppRouteTest {
         shows("Moved to Completed")
         click("Undo")
         compose.waitForIdle()
-        assertEquals(23, values(kagerou)?.watchedEpisodes)
+        assertEquals(12, values(kagerou)?.watchedEpisodes)
         assertEquals(ListStatus.Watching, values(kagerou)?.status)
     }
 
@@ -1008,8 +1342,7 @@ class AppRouteTest {
                 }.first
         compose.onNodeWithText(opened).performClick()
         compose.waitForIdle()
-        plusOnTitlePage()
-        compose.waitForIdle()
+        stepEpisodesInTitleEditor()
         back()
         assertEquals(before, shownRows(titles))
     }
@@ -1024,8 +1357,7 @@ class AppRouteTest {
         val before = shownRows(titles)
         compose.onNodeWithText(completed).performClick()
         compose.waitForIdle()
-        plusOnTitlePage()
-        compose.waitForIdle()
+        stepEpisodesInTitleEditor()
         back()
         val after = shownRows(titles)
         hides(completed)

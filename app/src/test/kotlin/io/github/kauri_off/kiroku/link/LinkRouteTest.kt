@@ -9,7 +9,6 @@ import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.isHeading
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.longClick
-import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
@@ -93,7 +92,6 @@ class LinkRouteTest {
         compose.waitForIdle()
     }
 
-    // The title page of [anime] is on top: its header is shown, and only the page has the stepper's label.
     private fun onPageOf(anime: Anime) {
         compose.onAllNodes(isHeading() and hasText(anime.titles.romaji)).fetchSemanticsNodes().let { assertEquals(1, it.size) }
         hides("My list")
@@ -112,7 +110,7 @@ class LinkRouteTest {
         shows("My list")
         link(kagerou)
         onPageOf(kagerou)
-        compose.onNodeWithContentDescription("Episodes watched").assertExists()
+        compose.onNodeWithText("Watched 12\u00A0of\u00A024", substring = true).assertExists()
         assertTheListIsBeneath()
     }
 
@@ -196,7 +194,7 @@ class LinkRouteTest {
         shows("My list")
         recreate()
         shows("My list")
-        compose.onNodeWithContentDescription("Episodes watched").assertDoesNotExist()
+        compose.onNodeWithText("Your score:", substring = true).assertDoesNotExist()
     }
 
     @Test

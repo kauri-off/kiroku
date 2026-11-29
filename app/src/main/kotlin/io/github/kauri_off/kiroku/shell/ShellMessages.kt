@@ -205,13 +205,13 @@ class ShellMessages(
         if (failure != null && !failure.judged) return null
         val undone = ((action as? ShellMessage.Action.Undo)?.write as? ListWrite.Undo)?.change
         return scope.launch {
-            var start = undone?.let { Start(it.after?.values) }
+            var start: Start? = null
             var failures = 0
             while (true) {
                 try {
                     list.observeEntry(id).map { it?.values }.first { values ->
                         val from = start ?: Start(values).also { start = it }
-                        failure?.ends(from, values) ?: !values.sameAsWritten(from.values)
+                        failure?.ends(from, values) ?: !(undone?.matchesAfter(values) ?: values.sameAsWritten(from.values))
                     }
                     break
                 } catch (_: DataException) {

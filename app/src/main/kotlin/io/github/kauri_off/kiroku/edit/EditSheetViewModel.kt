@@ -12,9 +12,11 @@ import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.model.TitleLanguage
 import io.github.kauri_off.kiroku.core.repository.AiringRepository
 import io.github.kauri_off.kiroku.core.repository.AnimeRepository
+import io.github.kauri_off.kiroku.core.repository.ListChange
 import io.github.kauri_off.kiroku.core.repository.ListSource
 import io.github.kauri_off.kiroku.core.repository.ListWrite
 import io.github.kauri_off.kiroku.notShown
+import io.github.kauri_off.kiroku.shell.ShellMessage
 import io.github.kauri_off.kiroku.shell.ShellMessages
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
@@ -33,6 +35,7 @@ class EditSheetViewModel(
     private val saved: SavedStateHandle,
     private val messages: ShellMessages,
     private val owner: SignInId? = null,
+    private val onSaved: (ListChange) -> ShellMessage? = { null },
 ) : ViewModel() {
     private val shown = mutableStateOf<EditSheetState?>(null)
 
@@ -74,7 +77,7 @@ class EditSheetViewModel(
         when (event) {
             EditSheetEvent.SaveClicked ->
                 if (anime != null && after.closing && !before.closing && (after.hasChanges || after.isNew)) {
-                    messages.write(ListWrite.Save(anime, after.draft, after.set, madeIn = owner))
+                    messages.write(ListWrite.Save(anime, after.draft, after.set, madeIn = owner), onSaved)
                 }
             EditSheetEvent.RemoveConfirmed ->
                 if (anime != null &&

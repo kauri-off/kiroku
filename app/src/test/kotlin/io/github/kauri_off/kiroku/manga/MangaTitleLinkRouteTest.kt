@@ -245,7 +245,7 @@ class MangaTitleLinkRouteTest {
         val anime = FixtureAnime.exactToWatch
         app.links.opened(checkNotNull(readLink("https://myanimelist.net/anime/${anime.id.value}")))
         compose.onNode(isHeading() and hasText(anime.titles.romaji)).assertExists()
-        compose.onNodeWithContentDescription("Episodes watched").assertExists()
+        compose.onNodeWithText("Watched 12\u00A0of\u00A024", substring = true).assertExists()
 
         app.links.opened(checkNotNull(readLink("https://myanimelist.net/manga/${mangaFixture.id.value}")))
         showsManga()

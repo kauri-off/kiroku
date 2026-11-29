@@ -4,13 +4,11 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
-import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasClickAction
-import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelectable
@@ -85,9 +83,6 @@ class UserListRouteTest {
         compose.waitForIdle()
     }
 
-    private fun stepperShows(count: Int) =
-        compose.onNode(hasSetTextAction() and hasContentDescription("Episodes watched")).assert(hasText(count.toString()))
-
     @Test
     fun `opened after the profile, the list causes no request and asks AniList for nothing`() {
         profile()
@@ -108,10 +103,11 @@ class UserListRouteTest {
         graph.readsHeld = true
         compose.onNodeWithText(FixtureAnime.exactToWatch.titles.romaji).performClick()
         compose.waitForIdle()
-        stepperShows(12)
+        val progress = compose.onNodeWithText("Watched 12\u00A0of\u00A024", substring = true)
+        progress.assertExists()
         graph.readsHeld = false
         compose.waitForIdle()
-        stepperShows(12)
+        progress.assertExists()
     }
 
     // The demo's made-up titles have a page of their own, which offers to add them.

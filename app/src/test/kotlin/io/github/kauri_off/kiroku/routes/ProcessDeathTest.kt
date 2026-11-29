@@ -151,7 +151,7 @@ class ProcessDeathTest {
             assertTrue(composeValues.all { it == null })
             showApp = true
         }
-        compose.onNodeWithContentDescription("Episodes watched").assertExists()
+        compose.onNodeWithText("Watched 12\u00A0of\u00A024", substring = true).assertExists()
         val migrated = Bundle()
         activity.saveInstanceState(migrated)
         val recreated = Robolectric.buildActivity(ComponentActivity::class.java).create(migrated)
