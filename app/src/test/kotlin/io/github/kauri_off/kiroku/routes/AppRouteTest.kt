@@ -48,6 +48,7 @@ import io.github.kauri_off.kiroku.core.list.StoredEntry
 import io.github.kauri_off.kiroku.core.list.record
 import io.github.kauri_off.kiroku.core.model.Anime
 import io.github.kauri_off.kiroku.core.model.AnimeId
+import io.github.kauri_off.kiroku.core.model.ListEntry
 import io.github.kauri_off.kiroku.core.model.ListField
 import io.github.kauri_off.kiroku.core.model.ListStatus
 import io.github.kauri_off.kiroku.core.model.ListValues
@@ -968,6 +969,72 @@ class AppRouteTest {
     }
 
     @Test
+    fun `Undo restores progress before reconciliation of an ambiguous score write that discarded queued progress`() =
+        undoBeforeReconciliation(progressSent = false)
+
+    @Test
+    fun `Undo keeps possibly applied progress until reconciliation confirms what was written`() =
+        undoBeforeReconciliation(progressSent = true)
+
+    @Test
+    fun `Undo keeps possibly applied progress from a direct write before reconciliation`() =
+        undoBeforeReconciliation(progressSent = true, direct = true)
+
+    private fun undoBeforeReconciliation(
+        progressSent: Boolean,
+        direct: Boolean = false,
+    ) {
+        val server = graph.demo.server
+        val fail = CompletableDeferred<Unit>()
+        val failed = CompletableDeferred<Unit>()
+        val reconciling = CompletableDeferred<Unit>()
+        val reconcile = CompletableDeferred<Unit>()
+        val confirm =
+            openCappedCompletion(
+                ambiguousFailure = { values ->
+                    val target = if (progressSent) values.watchedEpisodes == 22 else ListField.Score in values.fields
+                    if (target) {
+                        fail.await()
+                        if (progressSent) server.applied(kagerou.id, values)
+                        failed.complete(Unit)
+                    }
+                    target
+                },
+                beforeFetch = {
+                    if (failed.isCompleted) {
+                        reconciling.complete(Unit)
+                        reconcile.await()
+                    }
+                },
+            )
+        compose.runOnUiThread { confirm.complete(Unit) }
+        awaitConfirmedProgress(24)
+        if (direct) {
+            val current = checkNotNull(values(kagerou))
+            val write = ListWrite.Save(kagerou, current.copy(watchedEpisodes = 22), setOf(ListField.WatchedEpisodes))
+            compose.runOnIdle { scope.launch { graph.list.send(write) } }
+            compose.waitForIdle()
+            assertEquals(1, server.writing.value)
+        } else {
+            if (!progressSent) editIndependently(ListField.Score) { copy(score = 9) }
+            editIndependently(ListField.WatchedEpisodes) { copy(watchedEpisodes = 22) }
+            compose.onNode(titleProgress and hasText("Watched 22", substring = true)).assertExists()
+        }
+        compose.runOnUiThread { fail.complete(Unit) }
+        compose.waitForIdle()
+        compose.waitUntil(5_000) { reconciling.isCompleted && !graph.demo.store.unconfirmed.value }
+        assertEquals(24, values(kagerou)?.watchedEpisodes)
+        val failedWrite = server.requests.last()
+        assertEquals(setOf(if (progressSent) ListField.WatchedEpisodes else ListField.Score), failedWrite.values?.fields)
+        click("Undo")
+        assertCompletionUndone(watched = if (progressSent) 22 else 23)
+        val undo = server.requests.last()
+        assertEquals(if (progressSent) null else 23, undo.values?.watchedEpisodes)
+        compose.runOnUiThread { reconcile.complete(Unit) }
+        compose.waitForIdle()
+    }
+
+    @Test
     fun `a queued Undo stays available when MAL caps a completing edit`() {
         val other = FixtureAnime.oneShortOfTotal
         val confirm =
@@ -995,6 +1062,8 @@ class AppRouteTest {
 
     private fun openCappedCompletion(
         reject: suspend (SentValues) -> Boolean = { false },
+        ambiguousFailure: suspend (SentValues) -> Boolean = { false },
+        beforeFetch: suspend () -> Unit = {},
         beforeOpening: () -> Unit = {},
     ): CompletableDeferred<Unit> {
         val server = graph.demo.server
@@ -1005,7 +1074,10 @@ class AppRouteTest {
         val confirm = CompletableDeferred<Unit>()
         server.reachedThrough =
             object : RemoteList by server {
-                override suspend fun fetch(expectedOwner: SignInId?) = Outcome.Success(server.entries())
+                override suspend fun fetch(expectedOwner: SignInId?): Outcome<List<ListEntry>> {
+                    beforeFetch()
+                    return Outcome.Success(server.entries())
+                }
 
                 override suspend fun fetchEntry(
                     id: AnimeId,
@@ -1023,6 +1095,7 @@ class AppRouteTest {
                         server.applied(anime.id, SentValues(capped, values.fields))
                     }
                     values != null && reject(values) -> Outcome.Failure(DataError.InvalidRequest)
+                    values != null && ambiguousFailure(values) -> Outcome.Failure(DataError.ServerError)
                     else -> server.applied(anime.id, values)
                 }
             }
