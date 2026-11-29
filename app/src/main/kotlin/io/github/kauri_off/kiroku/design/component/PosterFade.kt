@@ -25,20 +25,23 @@ internal class PosterFade(
     private val placeholder: Painter?,
     private val motionScheme: MotionScheme,
     private val scope: CoroutineScope,
+    private val keepPrevious: () -> Boolean = { false },
 ) : (State) -> State {
     private var shown: Painter? = null
 
     override fun invoke(state: State): State {
         val result =
             when (state) {
-                is State.Loading -> placeholder?.let { state.copy(painter = it) } ?: state
-                is State.Error -> placeholder?.let { state.copy(painter = it) } ?: state
+                is State.Loading -> retained()?.let { state.copy(painter = it) } ?: state
+                is State.Error -> retained()?.let { state.copy(painter = it) } ?: state
                 is State.Success -> if (fades(state)) state.copy(painter = FadingIn(shown, state.painter, motionScheme, scope)) else state
                 is State.Empty -> state
             }
         shown = result.painter
         return result
     }
+
+    private fun retained(): Painter? = shown.takeIf { keepPrevious() } ?: placeholder
 
     private fun fades(state: State.Success): Boolean =
         state.result.dataSource in fetched && scope.coroutineContext[MotionDurationScale]?.scaleFactor != 0f

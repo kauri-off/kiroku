@@ -416,14 +416,13 @@ private fun Page(
     padding: PaddingValues,
     onEvent: (ListEvent) -> Unit,
 ) {
-    key(page.sort, page.ordering) {
-        if (page.rows.isEmpty()) {
-            val search = StateAction(stringResource(R.string.list_empty_action)) { onEvent(ListEvent.Search) }
-            val empty = ScreenState.Empty(stringResource(R.string.list_empty, statusName(status)), search.takeIf { owner == ListOwner.Me })
-            EmptyRows(empty)
-        } else {
-            Rows(page.rows, owner, now, padding, onEvent)
-        }
+    if (page.rows.isEmpty()) {
+        val search = StateAction(stringResource(R.string.list_empty_action)) { onEvent(ListEvent.Search) }
+        val empty = ScreenState.Empty(stringResource(R.string.list_empty, statusName(status)), search.takeIf { owner == ListOwner.Me })
+        EmptyRows(empty)
+    } else {
+        val scroll = key(page.sort, page.ordering) { rememberRowScroll(page.rows) }
+        Rows(page.rows, owner, now, padding, onEvent, scroll = scroll)
     }
 }
 
@@ -657,6 +656,7 @@ private fun Rows(
     padding: PaddingValues,
     onEvent: (ListEvent) -> Unit,
     showStatus: Boolean = false,
+    scroll: LazyListState = rememberRowScroll(rows),
 ) {
     val context = LocalContext.current
     val text = remember(context, now) { ListText(context, now) }
@@ -668,7 +668,7 @@ private fun Rows(
             LocalWindowInfo.current.containerSize.height
                 .toFloat(),
         )
-    val guard = if (owner == ListOwner.Me) remember { PlusOneGuard(moveMillis) } else null
+    val guard = if (owner == ListOwner.Me) remember(scroll) { PlusOneGuard(moveMillis) } else null
     val ids =
         if (guard != null) {
             remember(rows) { rows.map { it.id } }.also { ids ->
@@ -683,15 +683,35 @@ private fun Rows(
             emptyList()
         }
     val shownIds = rememberUpdatedState(ids)
-    val scroll = rememberSaveable(saver = rowScrollSaver(rows)) { LazyListState() }
+    val activeScroll = rememberUpdatedState(scroll)
+    val pressedScroll = remember { mutableStateOf<LazyListState?>(null) }
+
+    fun pressIsCurrent() = pressedScroll.value.let { it == null || it === activeScroll.value }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-        LazyColumn(Modifier.widthIn(max = Sizes.contentMaxWidth).fillMaxSize(), state = scroll, contentPadding = padding) {
+        LazyColumn(
+            Modifier.widthIn(max = Sizes.contentMaxWidth).fillMaxSize().pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    pressedScroll.value = activeScroll.value
+                    try {
+                        do {
+                            val event = awaitPointerEvent(PointerEventPass.Final)
+                        } while (event.changes.any { it.pressed })
+                    } finally {
+                        pressedScroll.value = null
+                    }
+                }
+            },
+            state = scroll,
+            contentPadding = padding,
+        ) {
             // Reusing a row for another form crashes the screenshot render (RectList), so rows are reused by form.
             items(rows, key = { it.id.value }, contentType = { Triple(it.line3 != null, it.line3 is Line3.ToWatch, it.plusOne) }) { row ->
                 AnimeRow(
                     title = row.title,
                     posterUrl = row.posterUrl,
-                    onClick = { onEvent(ListEvent.Open(row.id)) },
+                    posterRetryKey = scroll,
+                    onClick = { if (pressIsCurrent()) onEvent(ListEvent.Open(row.id)) },
                     overline = if (showStatus) statusName(row.status) else null,
                     lines =
                         listOfNotNull(
@@ -701,12 +721,17 @@ private fun Rows(
                     trailing =
                         if (row.plusOne && guard != null) {
                             RowTrailing.PlusOne(prominent = row.line3 is Line3.ToWatch) {
-                                if (guard.accept(row.id, shownIds.value, SystemClock.uptimeMillis())) onEvent(ListEvent.PlusOne(row.id))
+                                if (pressIsCurrent() && guard.accept(row.id, shownIds.value, SystemClock.uptimeMillis())) {
+                                    onEvent(ListEvent.PlusOne(row.id))
+                                }
                             }
                         } else {
                             null
                         },
-                    longPress = RowLongPress(edit) { onEvent(ListEvent.Edit(row.id)) }.takeIf { owner == ListOwner.Me },
+                    longPress =
+                        RowLongPress(
+                            edit,
+                        ) { if (pressIsCurrent()) onEvent(ListEvent.Edit(row.id)) }.takeIf { owner == ListOwner.Me },
                     modifier =
                         Modifier.animateItem(
                             fadeInSpec = motionScheme.defaultEffectsSpec(),
@@ -719,7 +744,9 @@ private fun Rows(
     }
 }
 
-private fun rowScrollSaver(rows: List<ListRow>) = listScrollSaver(rows.lastIndex) { id -> rows.indexOfFirst { it.id.value == id } }
+@Composable
+private fun rememberRowScroll(rows: List<ListRow>) =
+    rememberSaveable(saver = listScrollSaver(rows.lastIndex) { id -> rows.indexOfFirst { it.id.value == id } }) { LazyListState() }
 
 internal fun listScrollSaver(
     lastIndex: Int,

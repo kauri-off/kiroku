@@ -155,8 +155,14 @@ class Pictures : ExternalResource() {
         return server.url(path).toString()
     }
 
-    fun failing(path: String): String {
-        answers[path] = { MockResponse.Builder().code(500).build() }
+    fun failing(
+        path: String,
+        held: Boolean = false,
+    ): String {
+        answers[path] = {
+            if (held) release.await(10, TimeUnit.SECONDS)
+            MockResponse.Builder().code(500).build()
+        }
         return server.url(path).toString()
     }
 
