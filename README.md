@@ -11,10 +11,11 @@
 </p>
 
 <p align="center">
-  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/1.png" alt="My list with anime covers, episodes left to watch, an upcoming episode, and watched counts" width="30%">
-  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/2.png" alt="Hunter x Hunter anime details with its cover, episode count and MyAnimeList score" width="30%">
-  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/3.png" alt="One Punch-Man manga details with its cover, publishing status and synopsis" width="30%">
-  <br><sub>My list shows sample progress and airing schedules.</sub>
+  <a href="fastlane/metadata/android/en-US/images/phoneScreenshots/1.png"><img src="fastlane/metadata/android/en-US/images/phoneScreenshots/1.png" alt="My list with anime covers, episodes left to watch, an upcoming episode, and watched counts" width="44%"></a>
+  <a href="fastlane/metadata/android/en-US/images/phoneScreenshots/2.png"><img src="fastlane/metadata/android/en-US/images/phoneScreenshots/2.png" alt="Hunter x Hunter anime details with its cover, episode count and MyAnimeList score" width="44%"></a><br>
+  <a href="fastlane/metadata/android/en-US/images/phoneScreenshots/3.png"><img src="fastlane/metadata/android/en-US/images/phoneScreenshots/3.png" alt="Monster manga details with its cover, MyAnimeList score, and Add to list button" width="44%"></a>
+  <a href="fastlane/metadata/android/en-US/images/phoneScreenshots/4.png"><img src="fastlane/metadata/android/en-US/images/phoneScreenshots/4.png" alt="Personal Profile with a geometric avatar, anime watch statistics, and a breakdown by list status" width="44%"></a>
+  <br><sub>My list and Profile show sample data.</sub>
 </p>
 
 - **Keep your lists up to date.** Log episodes watched and chapters and volumes read. Update statuses and scores.
