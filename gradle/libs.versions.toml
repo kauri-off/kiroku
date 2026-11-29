@@ -1,6 +1,6 @@
 [versions]
-app-name = "1.0.0"
-app-code = "5"
+app-name = "1.0.1"
+app-code = "6"
 sdk-compile = "37"
 sdk-compileMinor = "2"
 sdk-min = "26"
