@@ -859,6 +859,64 @@ class AppRouteTest {
     }
 
     @Test
+    fun `Undo keeps progress independently changed away from the cap and back after confirmation`() {
+        val confirm = openCappedCompletion()
+        compose.runOnUiThread { confirm.complete(Unit) }
+        awaitConfirmedProgress(24)
+        editIndependently(ListField.WatchedEpisodes) { copy(watchedEpisodes = 22) }
+        awaitConfirmedProgress(22)
+        editIndependently(ListField.WatchedEpisodes) { copy(watchedEpisodes = 24) }
+        awaitConfirmedProgress(24)
+        click("Undo")
+        assertCompletionUndone(watched = 24)
+    }
+
+    @Test
+    fun `Undo keeps progress changed away and back while the cap is in flight`() {
+        val confirm = openCappedCompletion()
+        editIndependently(ListField.WatchedEpisodes) { copy(watchedEpisodes = 22) }
+        editIndependently(ListField.WatchedEpisodes) { copy(watchedEpisodes = 25) }
+        click("Undo")
+        compose.onNode(titleProgress and hasText("Watched 25", substring = true)).assertExists()
+        compose.runOnUiThread { confirm.complete(Unit) }
+        assertCompletionUndone(watched = 24)
+    }
+
+    @Test
+    fun `Undo keeps progress changed away from the cap and back by sync`() {
+        val confirm = openCappedCompletion()
+        compose.runOnUiThread { confirm.complete(Unit) }
+        awaitConfirmedProgress(24)
+        val completed = checkNotNull(values(kagerou))
+        for (watched in listOf(22, 24)) {
+            graph.demo.server.editOnWebsite(kagerou, completed.copy(watchedEpisodes = watched))
+            compose.runOnIdle { scope.launch { graph.list.sync() } }
+            awaitConfirmedProgress(watched)
+        }
+        click("Undo")
+        assertCompletionUndone(watched = 24)
+    }
+
+    @Test
+    fun `Undo keeps the cap count when an independent send rebases over changed remote progress`() {
+        val confirm = openCappedCompletion()
+        compose.runOnUiThread { confirm.complete(Unit) }
+        awaitConfirmedProgress(24)
+        val completed = checkNotNull(values(kagerou))
+        graph.demo.server.editOnWebsite(kagerou, completed.copy(watchedEpisodes = 22))
+        val sent = CompletableDeferred<Outcome<Unit>>()
+        compose.runOnIdle {
+            scope.launch { sent.complete(graph.list.send(ListWrite.Save(kagerou, completed, setOf(ListField.WatchedEpisodes)))) }
+        }
+        compose.waitForIdle()
+        assertTrue(sent.isCompleted)
+        assertEquals(Outcome.Success(Unit), runBlocking { sent.await() })
+        awaitConfirmedProgress(24)
+        click("Undo")
+        assertCompletionUndone(watched = 24)
+    }
+
+    @Test
     fun `a queued Undo stays available when MAL caps a completing edit`() {
         val other = FixtureAnime.oneShortOfTotal
         val confirm =
@@ -877,8 +935,8 @@ class AppRouteTest {
         assertCompletionUndone()
     }
 
-    private fun assertCompletionUndone() {
-        awaitConfirmedProgress(23)
+    private fun assertCompletionUndone(watched: Int = 23) {
+        awaitConfirmedProgress(watched)
         val restored = checkNotNull(values(kagerou))
         assertEquals(ListStatus.Watching, restored.status)
         assertNull(restored.finishDate)

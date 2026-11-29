@@ -169,10 +169,14 @@ data class ListChange(
     @Volatile
     internal var confirmedCappedWatched: Int? = null
 
+    @Volatile
+    internal var completionProgressReplaced = false
+
     fun matchesAfter(values: ListValues?): Boolean {
         val applied = after?.values
         val capped = confirmedCappedWatched
-        return values.sameAsWritten(applied) || capped != null && values.sameAsWritten(applied?.copy(watchedEpisodes = capped))
+        val matchesCap = !completionProgressReplaced && capped != null && values.sameAsWritten(applied?.copy(watchedEpisodes = capped))
+        return values.sameAsWritten(applied) || matchesCap
     }
 
     val anime: Anime get() = (after ?: before)!!.anime
@@ -194,6 +198,8 @@ data class ListChange(
         val watched =
             if (stepped) {
                 (now.watchedEpisodes - (after.watchedEpisodes - before.watchedEpisodes)).coerceAtLeast(0)
+            } else if (completionProgressReplaced) {
+                now.watchedEpisodes
             } else if (now.watchedEpisodes == confirmedCappedWatched && now.status == after.status) {
                 before.watchedEpisodes
             } else {
