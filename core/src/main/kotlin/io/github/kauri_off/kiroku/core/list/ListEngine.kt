@@ -80,6 +80,7 @@ class ListEngine(
         val epoch: Int,
         override val list: Int,
         val owner: SignInId?,
+        val change: ListChange,
     ) : Request {
         override val id: AnimeId get() = anime.id
     }
@@ -479,8 +480,9 @@ class ListEngine(
         touch(id)
         if (stored == null) local.add(anime, entry) else local.write(mapOf(id to entry))
         pending[id] = (pending[id] ?: 0) + 1
-        accept(Put(anime, values, from, named, epochs[id] ?: 0, list, write.list))
-        return ListChange(current, next, plain.steps, checkNotNull(settled?.owner))
+        val change = ListChange(current, next, plain.steps, checkNotNull(settled?.owner))
+        accept(Put(anime, values, from, named, epochs[id] ?: 0, list, write.list, change))
+        return change
     }
 
     override suspend fun send(write: ListWrite): Outcome<Unit> {
@@ -624,7 +626,7 @@ class ListEngine(
                         val waiting = (pending[id] ?: 1) - 1
                         if (waiting > 0) pending[id] = waiting else pending.remove(id)
                         if (asked) unsure.remove(id)
-                        confirm(put.anime, outcome.value)
+                        confirm(put.anime, outcome.value, put.cappedChange(sent, outcome.value))
                         null
                     }
                     is Outcome.Failure -> {
@@ -645,6 +647,18 @@ class ListEngine(
         if (failure != null) {
             hold(failure)
             if (failure.error.unsure) failure.list?.let(::syncUnasked)
+        }
+    }
+
+    private fun Put.cappedChange(
+        sent: SentValues?,
+        answer: ListRecord?,
+    ): ListChange? {
+        val total = anime.malEpisodes ?: return null
+        val asked = sent?.watchedEpisodes ?: return null
+        val confirmed = answer?.values ?: return null
+        return change.takeIf {
+            !it.stepped && it.completed && asked > total && confirmed.watchedEpisodes == total && confirmed.status == values?.status
         }
     }
 
@@ -786,6 +800,7 @@ class ListEngine(
     private suspend fun confirm(
         anime: Anime,
         answer: ListRecord?,
+        capped: ListChange? = null,
     ) {
         val id = anime.id
         val title = local.read(id)
@@ -801,7 +816,19 @@ class ListEngine(
         settled(id, next)
         if (next == stored) return
         touch(id)
-        if (title == null && next != null) local.add(anime, next) else local.write(mapOf(id to next))
+        val applied = capped?.after?.values
+        val visible = shown?.values
+        val cap =
+            capped?.takeIf {
+                applied != null && visible != null && visible.watchedEpisodes == applied.watchedEpisodes && visible.status == applied.status
+            }
+        cap?.confirmedCappedWatched = answer?.values?.watchedEpisodes
+        try {
+            if (title == null && next != null) local.add(anime, next) else local.write(mapOf(id to next))
+        } catch (error: Exception) {
+            cap?.confirmedCappedWatched = null
+            throw error
+        }
     }
 
     // The store agrees with the session: nothing signed out (S9), else the list of its sign-in alone, expired too (S6).

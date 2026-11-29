@@ -166,6 +166,15 @@ data class ListChange(
         require(before != null || after != null)
     }
 
+    @Volatile
+    internal var confirmedCappedWatched: Int? = null
+
+    fun matchesAfter(values: ListValues?): Boolean {
+        val applied = after?.values
+        val capped = confirmedCappedWatched
+        return values.sameAsWritten(applied) || capped != null && values.sameAsWritten(applied?.copy(watchedEpisodes = capped))
+    }
+
     val anime: Anime get() = (after ?: before)!!.anime
 
     // None for a change off a status the app does not know: that status is never sent, so it cannot be put back.
@@ -185,6 +194,8 @@ data class ListChange(
         val watched =
             if (stepped) {
                 (now.watchedEpisodes - (after.watchedEpisodes - before.watchedEpisodes)).coerceAtLeast(0)
+            } else if (now.watchedEpisodes == confirmedCappedWatched && now.status == after.status) {
+                before.watchedEpisodes
             } else {
                 back { it.watchedEpisodes }
             }
