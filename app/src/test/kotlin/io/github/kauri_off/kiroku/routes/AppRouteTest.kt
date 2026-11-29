@@ -38,6 +38,7 @@ import androidx.compose.ui.test.swipeUp
 import androidx.lifecycle.Lifecycle
 import androidx.navigation3.runtime.NavKey
 import io.github.kauri_off.kiroku.core.demo.Demo
+import io.github.kauri_off.kiroku.core.error.DataError
 import io.github.kauri_off.kiroku.core.error.Outcome
 import io.github.kauri_off.kiroku.core.fixtures.FixtureAnime
 import io.github.kauri_off.kiroku.core.fixtures.Fixtures
@@ -917,6 +918,56 @@ class AppRouteTest {
     }
 
     @Test
+    fun `Undo restores progress when a later progress save is rejected`() {
+        val confirm = openCappedCompletion(reject = { it.watchedEpisodes == 22 })
+        compose.runOnUiThread { confirm.complete(Unit) }
+        awaitConfirmedProgress(24)
+        editIndependently(ListField.WatchedEpisodes) { copy(watchedEpisodes = 22) }
+        awaitConfirmedProgress(24)
+        val server = graph.demo.server
+        val rejected = server.requests.last()
+        assertEquals(22, rejected.values?.watchedEpisodes)
+        click("Undo")
+        assertCompletionUndone()
+    }
+
+    @Test
+    fun `Undo restores progress when a save queued before the cap is confirmed is rejected`() {
+        val confirm = openCappedCompletion(reject = { it.watchedEpisodes == 22 })
+        editIndependently(ListField.WatchedEpisodes) { copy(watchedEpisodes = 22) }
+        compose.onNode(titleProgress and hasText("Watched 22", substring = true)).assertExists()
+        compose.runOnUiThread { confirm.complete(Unit) }
+        awaitConfirmedProgress(24)
+        click("Undo")
+        assertCompletionUndone()
+    }
+
+    @Test
+    fun `Undo restores progress when a queued progress save is discarded after a rejected write`() {
+        val rejectScore = CompletableDeferred<Unit>()
+        val confirm =
+            openCappedCompletion(reject = {
+                if (ListField.Score in it.fields) {
+                    rejectScore.await()
+                    true
+                } else {
+                    false
+                }
+            })
+        compose.runOnUiThread { confirm.complete(Unit) }
+        awaitConfirmedProgress(24)
+        editIndependently(ListField.Score) { copy(score = 9) }
+        editIndependently(ListField.WatchedEpisodes) { copy(watchedEpisodes = 22) }
+        compose.onNode(titleProgress and hasText("Watched 22", substring = true)).assertExists()
+        compose.runOnUiThread { rejectScore.complete(Unit) }
+        awaitConfirmedProgress(24)
+        val server = graph.demo.server
+        assertTrue(server.requests.none { it.values?.watchedEpisodes == 22 })
+        click("Undo")
+        assertCompletionUndone()
+    }
+
+    @Test
     fun `a queued Undo stays available when MAL caps a completing edit`() {
         val other = FixtureAnime.oneShortOfTotal
         val confirm =
@@ -942,7 +993,10 @@ class AppRouteTest {
         assertNull(restored.finishDate)
     }
 
-    private fun openCappedCompletion(beforeOpening: () -> Unit = {}): CompletableDeferred<Unit> {
+    private fun openCappedCompletion(
+        reject: suspend (SentValues) -> Boolean = { false },
+        beforeOpening: () -> Unit = {},
+    ): CompletableDeferred<Unit> {
         val server = graph.demo.server
         val entry = checkNotNull(Fixtures.reference.entryFor(kagerou.id))
         val watching = entry.copy(values = entry.values.copy(watchedEpisodes = 23, finishDate = null))
@@ -962,12 +1016,14 @@ class AppRouteTest {
                     anime: Anime,
                     values: SentValues?,
                     expectedOwner: SignInId?,
-                ) = if (values != null && values.watchedEpisodes == 25) {
-                    confirm.await()
-                    val capped = values.over(server.entry(anime.id)?.values).copy(watchedEpisodes = 24)
-                    server.applied(anime.id, SentValues(capped, values.fields))
-                } else {
-                    server.applied(anime.id, values)
+                ) = when {
+                    values != null && values.watchedEpisodes == 25 -> {
+                        confirm.await()
+                        val capped = values.over(server.entry(anime.id)?.values).copy(watchedEpisodes = 24)
+                        server.applied(anime.id, SentValues(capped, values.fields))
+                    }
+                    values != null && reject(values) -> Outcome.Failure(DataError.InvalidRequest)
+                    else -> server.applied(anime.id, values)
                 }
             }
         app()

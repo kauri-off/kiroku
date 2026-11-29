@@ -45,6 +45,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.IOException
+import java.lang.ref.WeakReference
 import java.time.Clock
 import java.time.Instant
 import java.time.LocalDate
@@ -167,7 +168,7 @@ class ListEngine(
     // Held for every change to the store and to the fields below it, never while MAL is asked.
     private val mutex = Mutex()
 
-    private val cappedCompletions = mutableMapOf<AnimeId, ListChange>()
+    private val cappedCompletions = mutableMapOf<AnimeId, WeakReference<ListChange>>()
 
     // A failed request starts a new epoch of its title, which the requests still waiting from the old one are not in.
     private val epochs = mutableMapOf<AnimeId, Int>()
@@ -472,7 +473,12 @@ class ListEngine(
         val anime = stored?.anime ?: write.anime
         val current = stored?.entry?.shown?.let { ListEntry(anime, it.values, it.updatedAt) }
         val plain = write.left(current?.values) ?: return null
-        val values = plain.applyTo(current, today())
+        val values =
+            if (plain is ListWrite.Undo && plain.change.canCapCompletion) {
+                plain.change.revert(current, progressUnsettled = id in unsure || hasLaterProgress(plain.change))
+            } else {
+                plain.applyTo(current, today())
+            }
         val from = if (id in pending) current?.values else stored?.entry?.confirmed?.values
         val named = (plain as? ListWrite.Save)?.only ?: values?.let { v -> from?.let { v.changedFrom(it) } }
         val owed = stored?.entry?.unconfirmed == true && id !in pending || id in unsure && named?.isEmpty() != true
@@ -483,8 +489,6 @@ class ListEngine(
         if (stored == null) local.add(anime, entry) else local.write(mapOf(id to entry))
         pending[id] = (pending[id] ?: 0) + 1
         val change = ListChange(current, next, plain.steps, checkNotNull(settled?.owner))
-        if (!current?.values.sameProgressAs(values)) replaceCompletionProgress(id)
-        if (change.canCapCompletion) cappedCompletions[id] = change
         accept(Put(anime, values, from, named, epochs[id] ?: 0, list, write.list, change))
         return change
     }
@@ -495,13 +499,33 @@ class ListEngine(
     private fun ListValues?.sameProgressAs(other: ListValues?): Boolean =
         this?.watchedEpisodes == other?.watchedEpisodes && this?.status == other?.status
 
-    private fun replaceCompletionProgress(id: AnimeId) {
-        cappedCompletions.remove(id)?.completionProgressReplaced = true
+    private val Put.changesProgress: Boolean
+        get() = !change.before?.values.sameProgressAs(values)
+
+    private fun hasLaterProgress(change: ListChange): Boolean {
+        val id = change.anime.id
+        val waiting = pending[id] ?: return false
+        val epoch = epochs[id] ?: 0
+        return accepted
+            .asReversed()
+            .asSequence()
+            .filterIsInstance<Put>()
+            .filter { it.id == id && it.list == list && it.epoch == epoch }
+            .take(waiting)
+            .takeWhile { it.change !== change }
+            .any { it.changesProgress }
     }
 
-    private fun discardUnconfirmedCompletion(id: AnimeId) {
-        val change = cappedCompletions[id] ?: return
-        if (change.confirmedCappedWatched == null) replaceCompletionProgress(id)
+    private fun replaceCompletionProgress(id: AnimeId) {
+        cappedCompletions.remove(id)?.get()?.completionProgressReplaced = true
+    }
+
+    private fun discardUnconfirmedCompletions(failed: Put) {
+        accepted.filterIsInstance<Put>().forEach { put ->
+            if (put.id == failed.id && put.list == failed.list && put.epoch == failed.epoch && put.change.canCapCompletion) {
+                put.change.completionProgressReplaced = true
+            }
+        }
     }
 
     override suspend fun send(write: ListWrite): Outcome<Unit> {
@@ -648,18 +672,18 @@ class ListEngine(
                         val waiting = (pending[id] ?: 1) - 1
                         if (waiting > 0) pending[id] = waiting else pending.remove(id)
                         if (asked) unsure.remove(id)
-                        val capped = put.cappedChange(sent, outcome.value)
-                        if (capped == null && put.change.canCapCompletion) {
-                            if (cappedCompletions[id] === put.change) cappedCompletions.remove(id)
-                            put.change.completionProgressReplaced = false
-                        }
-                        confirm(put.anime, outcome.value, capped)
+                        confirm(
+                            put.anime,
+                            outcome.value,
+                            capped = put.cappedChange(sent, outcome.value),
+                            progressAccepted = put.changesProgress,
+                        )
                         null
                     }
                     is Outcome.Failure -> {
                         epochs[id] = put.epoch + 1
                         pending.remove(id)
-                        discardUnconfirmedCompletion(id)
+                        discardUnconfirmedCompletions(put)
                         val stored = local.read(id)?.entry
                         val back = mapOf(id to stored?.confirmed?.let { StoredEntry.settled(it) })
                         touch(id)
@@ -724,7 +748,7 @@ class ListEngine(
                 if (list != put.list) return
                 epochs[id] = put.epoch + 1
                 pending.remove(id)
-                discardUnconfirmedCompletion(id)
+                discardUnconfirmedCompletions(put)
                 touch(id)
                 try {
                     val confirmed = local.read(id)?.entry?.confirmed
@@ -831,6 +855,7 @@ class ListEngine(
         answer: ListRecord?,
         capped: ListChange? = null,
         observed: ListValues? = answer?.values,
+        progressAccepted: Boolean = false,
     ) {
         val id = anime.id
         val title = local.read(id)
@@ -844,19 +869,23 @@ class ListEngine(
                 else -> StoredEntry.settled(answer)
             }
         settled(id, next)
-        val tracked = cappedCompletions[id]
-        val cap = capped?.takeIf { tracked === it }
-        if (cap == null && tracked?.confirmedCappedWatched != null) {
+        if (progressAccepted) {
+            replaceCompletionProgress(id)
+        } else if (cappedCompletions[id]?.get() != null) {
             val previous = stored?.confirmed?.values
             if (!previous.sameProgressAs(observed) || !previous.sameProgressAs(answer?.values)) replaceCompletionProgress(id)
         }
         if (next == stored) return
         touch(id)
-        cap?.confirmedCappedWatched = answer?.values?.watchedEpisodes
+        if (capped != null) {
+            cappedCompletions.entries.removeAll { it.value.get() == null }
+            cappedCompletions[id] = WeakReference(capped)
+            capped.confirmedCappedWatched = answer?.values?.watchedEpisodes
+        }
         try {
             if (title == null && next != null) local.add(anime, next) else local.write(mapOf(id to next))
         } catch (error: Exception) {
-            cap?.confirmedCappedWatched = null
+            if (capped != null) replaceCompletionProgress(id)
             throw error
         }
     }
@@ -879,7 +908,7 @@ class ListEngine(
     private suspend fun forget(owner: SignInId?) {
         list++
         pending.clear()
-        cappedCompletions.values.forEach { it.completionProgressReplaced = true }
+        cappedCompletions.values.forEach { it.get()?.completionProgressReplaced = true }
         cappedCompletions.clear()
         epochs.clear()
         touched.clear()
@@ -917,7 +946,7 @@ class ListEngine(
                 restored = true
                 queue.close()
                 pending.clear()
-                cappedCompletions.values.forEach { it.completionProgressReplaced = true }
+                cappedCompletions.values.forEach { it.get()?.completionProgressReplaced = true }
                 cappedCompletions.clear()
                 try {
                     if (settled != null) returnToConfirmed()

@@ -189,7 +189,10 @@ data class ListChange(
     val completed: Boolean get() = after?.status == ListStatus.Completed && before?.status != ListStatus.Completed
 
     // A stepped count steps back; any other value goes back only while it still holds what this change put there.
-    internal fun revert(current: ListEntry?): ListValues? {
+    internal fun revert(
+        current: ListEntry?,
+        progressUnsettled: Boolean = false,
+    ): ListValues? {
         val before = before?.values ?: return null
         val after = after?.values ?: return current?.values ?: before
         val now = current?.values ?: return null
@@ -198,7 +201,7 @@ data class ListChange(
         val watched =
             if (stepped) {
                 (now.watchedEpisodes - (after.watchedEpisodes - before.watchedEpisodes)).coerceAtLeast(0)
-            } else if (completionProgressReplaced) {
+            } else if (completionProgressReplaced || progressUnsettled) {
                 now.watchedEpisodes
             } else if (now.watchedEpisodes == confirmedCappedWatched && now.status == after.status) {
                 before.watchedEpisodes
