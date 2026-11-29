@@ -22,6 +22,7 @@ import io.github.kauri_off.kiroku.core.repository.AdultSearchChoice
 import io.github.kauri_off.kiroku.core.repository.AiringRepository
 import io.github.kauri_off.kiroku.core.repository.AnimeRepository
 import io.github.kauri_off.kiroku.core.repository.Connection
+import io.github.kauri_off.kiroku.core.repository.ListChange
 import io.github.kauri_off.kiroku.core.repository.ListSource
 import io.github.kauri_off.kiroku.core.repository.ListWrite
 import io.github.kauri_off.kiroku.core.repository.SessionRepository
@@ -514,9 +515,7 @@ class TitleViewModel(
     private fun watched(write: (Anime) -> ListWrite) {
         val page = shownPage() ?: return
         if (page.entry == null) return
-        messages.write(write(page.anime)) { change ->
-            if (change.completed) ShellMessage(ShellMessage.Text.MovedToCompleted, change.undo?.let(ShellMessage.Action::Undo)) else null
-        }
+        messages.write(write(page.anime), ::completionMessage)
     }
 
     private enum class Asked { Shown, Retry, Pull, Filter }
@@ -525,3 +524,6 @@ class TitleViewModel(
         val EXPANDED = notShown("synopsisExpanded")
     }
 }
+
+internal fun completionMessage(change: ListChange): ShellMessage? =
+    if (change.completed) ShellMessage(ShellMessage.Text.MovedToCompleted, change.undo?.let(ShellMessage.Action::Undo)) else null

@@ -460,12 +460,10 @@ was chosen against, and why:
 
 Writes are optimistic: an edit is visible at once and sent in the background. A write from a screen returns once it
 is applied locally, and its failure reaches the user also after the screen that made the edit is gone. The
-notification action instead waits for the server's answer (N9). "+1", the stepper and "Mark watched" are steps,
-applied to the entry's values as they are when sent, not to values read earlier. A write sends only the values its
-edit changed, so a value changed on the website since the last download, or one the app could not read, keeps what
-MAL has. A step is written at once. The edit sheet writes nothing before Save, and is not dismissed with unsaved
-changes without asking. "+1" on a row offers Undo, and so does a change on the title page that completes the title
-(W7).
+notification action waits for the server's answer (N9). "+1" and "Mark watched" step the count as it is when sent.
+A write sends only the changed values, preserving other values on MAL. The edit sheet writes only on Save and
+asks before dismissing unsaved changes. "+1" on a row and an episode edit that completes the title on its own
+page offer Undo (W7).
 
 "Add to list" uses Planned as its fixed default.
 
@@ -499,9 +497,8 @@ The score from 1 to 10 and the five statuses are the app's own model, which toda
   overwritten, and a Completed title stepped below its total stays Completed.
 - **W8.** There is no offline write queue in 1.0, except the notification action (N9).
 - **W9. The app sets no ceiling on the watched count.** A user must be able to record what they watched: every
-  write ("+1", "Mark watched", the stepper, the edit sheet) accepts any count of zero or more, above the aired count
-  and the total included. MAL accepts such a write and stores no count above a total it knows, and the entry shows
-  what MAL kept. "To watch" is then zero (A8).
+  count of zero or more is accepted, including above the aired count and total. MAL stores no count above a total
+  it knows. The entry shows what MAL kept, and "to watch" is then zero (A8).
 
 ## 8. Design system
 

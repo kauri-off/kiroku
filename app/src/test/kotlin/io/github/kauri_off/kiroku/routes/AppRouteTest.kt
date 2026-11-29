@@ -12,6 +12,7 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.filter
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
@@ -177,8 +178,10 @@ class AppRouteTest {
     private fun scrollTo(text: String) =
         compose
             .onAllNodes(hasScrollAction() and hasScrollToNode())
-            .filter(hasAnyDescendant(hasContentDescription("Episodes watched")) or hasAnyDescendant(hasText("Related")))[0]
+            .filter(hasAnyDescendant(hasTestTag(TitleTags.list)) or hasAnyDescendant(hasText("Related")))[0]
             .performScrollToNode(hasText(text))
+
+    private val titleProgress get() = hasText("Watched ", substring = true) and hasAnyAncestor(hasTestTag(TitleTags.list))
 
     private fun hasScrollToNode() = SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex)
 
@@ -219,7 +222,7 @@ class AppRouteTest {
     fun `a row opens its title page and Back returns to the list`() {
         app()
         openKagerou()
-        compose.onNodeWithContentDescription("Episodes watched").assertExists()
+        compose.onNode(titleProgress).assertExists()
         hides("My list")
         back()
         shows("My list")
@@ -235,16 +238,16 @@ class AppRouteTest {
         val page = {
             compose
                 .onAllNodes(
-                    hasContentDescription("Episodes watched") or hasContentDescription("Loading"),
+                    titleProgress or hasContentDescription("Loading"),
                 ).fetchSemanticsNodes()
                 .isNotEmpty()
         }
         repeat(FRAMES) { if (!page()) compose.mainClock.advanceTimeByFrame() }
         compose.onAllNodesWithContentDescription("Loading").assertCountEquals(0)
-        compose.onNodeWithContentDescription("Episodes watched").assertExists()
+        compose.onNode(titleProgress).assertExists()
         compose.mainClock.autoAdvance = true
         compose.waitForIdle()
-        compose.onNodeWithContentDescription("Episodes watched").assertExists()
+        compose.onNode(titleProgress).assertExists()
         graph.readsHeld = false
     }
 
@@ -346,29 +349,21 @@ class AppRouteTest {
     }
 
     @Test
-    fun `the title page's status button opens the edit sheet, and a stepper change to the total says Moved to Completed`() {
+    fun `the title status editor saves episodes and score and refreshes the summary`() {
         app()
         openKagerou()
         click("Watching")
         shows("Save")
-        click("Completed")
+        compose.onNode(hasSetTextAction() and hasContentDescription("Episodes watched")).assertExists()
+        compose.onNodeWithContentDescription("Plus one episode").performClick()
+        compose.onNodeWithContentDescription("Score").performSemanticsAction(SemanticsActions.SetProgress) { it(9f) }
         click("Save")
         compose.waitForIdle()
-        assertEquals(ListStatus.Completed, values(kagerou)?.status)
+        compose.onNode(titleProgress and hasText("Watched 13\u00A0of\u00A024\u00A0· Your score:\u00A09")).assertIsDisplayed()
+        assertEquals(13, values(kagerou)?.watchedEpisodes)
+        assertEquals(9, values(kagerou)?.score)
+        assertEquals(ListStatus.Watching, values(kagerou)?.status)
         hides("Save")
-        click("Completed")
-        click("Watching")
-        click("Save")
-        compose.waitForIdle()
-        assertEquals(ListStatus.Watching, values(kagerou)?.status)
-        repeat(12) { compose.onNode(hasContentDescription("Plus one episode") and hasClickAction()).performClick() }
-        compose.waitForIdle()
-        shows("Moved to Completed")
-        assertEquals(24, values(kagerou)?.watchedEpisodes)
-        click("Undo")
-        compose.waitForIdle()
-        assertEquals(23, values(kagerou)?.watchedEpisodes)
-        assertEquals(ListStatus.Watching, values(kagerou)?.status)
     }
 
     @Test
@@ -441,7 +436,7 @@ class AppRouteTest {
         shows("Prequel")
         compose.onNodeWithText(FixtureAnime.prequel.titles.romaji).performClick()
         compose.waitForIdle()
-        compose.onNodeWithContentDescription("Episodes watched").assertExists()
+        compose.onNode(titleProgress).assertExists()
         back()
         back()
         scrollTo("Details")
@@ -571,8 +566,7 @@ class AppRouteTest {
         }
         compose.waitForIdle()
         openKagerou()
-        repeat(12) { plusOnTitlePage() }
-        compose.waitForIdle()
+        stepEpisodesInTitleEditor(12)
         shows("Moved to Completed")
         runBlocking { graph.session.signOut() }
         compose.waitForIdle()
@@ -785,11 +779,10 @@ class AppRouteTest {
     }
 
     @Test
-    fun `a completion's Undo waits under an edit sheet opened over it, and Undo takes the step back`() {
+    fun `a completion's Undo waits under an edit sheet opened over it and restores the last saved progress`() {
         app()
         openKagerou()
-        repeat(12) { plusOnTitlePage() }
-        compose.waitForIdle()
+        stepEpisodesInTitleEditor(12)
         shows("Moved to Completed")
         click("Completed")
         shows("Save")
@@ -799,7 +792,7 @@ class AppRouteTest {
         shows("Moved to Completed")
         click("Undo")
         compose.waitForIdle()
-        assertEquals(23, values(kagerou)?.watchedEpisodes)
+        assertEquals(12, values(kagerou)?.watchedEpisodes)
         assertEquals(ListStatus.Watching, values(kagerou)?.status)
     }
 
@@ -809,7 +802,7 @@ class AppRouteTest {
         app()
         graph.demo.server.offline.value = true
         openKagerou()
-        compose.onNodeWithContentDescription("Episodes watched").assertExists()
+        compose.onNode(titleProgress).assertExists()
         compose.onAllNodesWithText("No connection").assertCountEquals(2)
         compose.mainClock.advanceTimeBy(AWAY_MILLIS)
         compose.onAllNodesWithText("No connection").assertCountEquals(1)
@@ -865,7 +858,13 @@ class AppRouteTest {
         compose.mainClock.autoAdvance = true
     }
 
-    private fun plusOnTitlePage() = compose.onNode(hasContentDescription("Plus one episode") and hasClickAction()).performClick()
+    private fun stepEpisodesInTitleEditor(steps: Int = 1) {
+        click("Watching")
+        compose.waitForIdle()
+        repeat(steps) { compose.onNodeWithContentDescription("Plus one episode").performClick() }
+        click("Save")
+        compose.waitForIdle()
+    }
 
     // ARCHITECTURE 6.2: the message outlives the List, and its Undo works from the title page.
     @Test
@@ -875,7 +874,7 @@ class AppRouteTest {
         compose.waitForIdle()
         shows("Episode\u00A013 watched")
         openKagerou()
-        compose.onNodeWithContentDescription("Episodes watched").assertExists()
+        compose.onNode(titleProgress).assertExists()
         shows("Episode\u00A013 watched")
         click("Search")
         compose.waitForIdle()
@@ -885,15 +884,14 @@ class AppRouteTest {
         assertEquals(12, values(kagerou)?.watchedEpisodes)
     }
 
-    // W3: Undo takes back its own episode only, not the steps made on the title page since.
+    // W3: Undo takes back its own episode only, preserving progress saved from the title editor.
     @Test
-    fun `the plus one Undo tapped after two steps on the title page takes back one episode`() {
+    fun `the plus one Undo tapped after a title editor save takes back one episode`() {
         app()
         plusOnFirstRow()
         compose.waitForIdle()
         openKagerou()
-        repeat(2) { plusOnTitlePage() }
-        compose.waitForIdle()
+        stepEpisodesInTitleEditor(2)
         assertEquals(15, values(kagerou)?.watchedEpisodes)
         click("Undo")
         compose.waitForIdle()
@@ -904,8 +902,7 @@ class AppRouteTest {
     fun `Moved to Completed stays on Back and after a sub-screen, and Undo works from the List`() {
         app()
         openKagerou()
-        repeat(12) { plusOnTitlePage() }
-        compose.waitForIdle()
+        stepEpisodesInTitleEditor(12)
         shows("Moved to Completed")
         scrollTo("Details")
         click("Details")
@@ -918,7 +915,7 @@ class AppRouteTest {
         shows("Moved to Completed")
         click("Undo")
         compose.waitForIdle()
-        assertEquals(23, values(kagerou)?.watchedEpisodes)
+        assertEquals(12, values(kagerou)?.watchedEpisodes)
         assertEquals(ListStatus.Watching, values(kagerou)?.status)
     }
 
@@ -1008,8 +1005,7 @@ class AppRouteTest {
                 }.first
         compose.onNodeWithText(opened).performClick()
         compose.waitForIdle()
-        plusOnTitlePage()
-        compose.waitForIdle()
+        stepEpisodesInTitleEditor()
         back()
         assertEquals(before, shownRows(titles))
     }
@@ -1024,8 +1020,7 @@ class AppRouteTest {
         val before = shownRows(titles)
         compose.onNodeWithText(completed).performClick()
         compose.waitForIdle()
-        plusOnTitlePage()
-        compose.waitForIdle()
+        stepEpisodesInTitleEditor()
         back()
         val after = shownRows(titles)
         hides(completed)

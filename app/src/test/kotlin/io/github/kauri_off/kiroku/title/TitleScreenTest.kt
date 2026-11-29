@@ -7,12 +7,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollToNodeAction
-import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -131,11 +130,11 @@ class TitleScreenTest {
     fun theTotalIsWrittenInTheHeaderOnlyForATitleNotOnTheList() {
         show(TitleFixtures.of(FixtureAnime.exactToWatch))
         compose.onNodeWithText("TV\u00A0· 2025").assertIsDisplayed()
-        compose.onNodeWithText("episodes", substring = true).assertDoesNotExist()
-        compose.onNodeWithContentDescription("Episodes watched").assertIsDisplayed()
+        compose.onNodeWithText("24\u00A0episodes", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("Watched 12\u00A0of\u00A024", substring = true).assertIsDisplayed()
         show(TitleFixtures.of(FixtureAnime.notOnListAiring))
         compose.onNodeWithText("episodes", substring = true).assertIsDisplayed()
-        compose.onNodeWithContentDescription("Episodes watched").assertDoesNotExist()
+        compose.onNodeWithText("Watched ", substring = true).assertDoesNotExist()
     }
 
     // The owner's decision: a score not known yet is left out; "—" is said only once the title's page was read.
@@ -163,16 +162,13 @@ class TitleScreenTest {
         compose.onNodeWithText(FixtureAnime.exactCaughtUpLater.titles.romaji).assertIsDisplayed()
     }
 
-    // W9: plus stays enabled at the total, and a count above the total is shown as it is.
     @Test
-    fun theStepperHasNoCeiling() {
+    fun theSummaryShowsCountsAtAndAboveTheTotal() {
         show(TitleFixtures.completed)
-        compose.onNode(hasSetTextAction() and hasText("12 /\u00A012", substring = true)).assertExists()
-        sends(TitleEvent.StepWatched(1)) { compose.onNodeWithContentDescription("Plus one episode").assertIsEnabled().performClick() }
+        compose.onNodeWithText("Watched 12\u00A0of\u00A012", substring = true).assertIsDisplayed()
         show(TitleFixtures.aboveTotal)
-        compose.onNode(hasSetTextAction() and hasText("14 /\u00A012")).assertIsDisplayed()
+        compose.onNodeWithText("Watched 14\u00A0of\u00A012", substring = true).assertIsDisplayed()
         compose.onNodeWithText("Completed").assertIsDisplayed()
-        sends(TitleEvent.StepWatched(1)) { compose.onNodeWithContentDescription("Plus one episode").performClick() }
     }
 
     @Test
@@ -206,9 +202,17 @@ class TitleScreenTest {
     }
 
     @Test
-    fun aGivenScoreIsSpokenAsTheUsersAndOpensTheSheet() {
-        show(TitleFixtures.of(FixtureAnime.exactToWatch))
-        sends(TitleEvent.Edit) { compose.onNodeWithContentDescription("Your score:\u00A08").assertIsDisplayed().performClick() }
+    fun theSummaryShowsProgressAndTheUsersScoreAsText() {
+        val shown = TitleFixtures.of(FixtureAnime.exactToWatch)
+        show(shown)
+        compose.onNodeWithText("Watched 12\u00A0of\u00A024\u00A0· Your score:\u00A08").assertIsDisplayed().assert(!hasClickAction())
+        compose.onNodeWithContentDescription("Plus one episode").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Minus one episode").assertDoesNotExist()
+        val entry = checkNotNull(Fixtures.reference.entryFor(FixtureAnime.exactToWatch.id))
+        val unknownTotal = entry.anime.copy(malEpisodes = null)
+        show(TitleFixtures.of(unknownTotal, entry.copy(anime = unknownTotal, values = entry.values.copy(score = null)), airing = null))
+        compose.onNodeWithText("Watched 12").assertIsDisplayed()
+        compose.onNodeWithText("Your score", substring = true).assertDoesNotExist()
     }
 
     @Test
@@ -217,10 +221,6 @@ class TitleScreenTest {
         sends(TitleEvent.AddToList) { compose.onNodeWithText("Add to list").performClick() }
         show(TitleFixtures.of(FixtureAnime.exactToWatch))
         sends(TitleEvent.Edit) { compose.onNodeWithText("Watching").performClick() }
-        sends(TitleEvent.StepWatched(1)) { compose.onNodeWithContentDescription("Plus one episode").performClick() }
-        sends(TitleEvent.StepWatched(-1)) { compose.onNodeWithContentDescription("Minus one episode").performClick() }
-        show(TitleFixtures.of(FixtureAnime.estimatedToWatch))
-        sends(TitleEvent.Edit) { compose.onNodeWithText("Rate").performClick() }
     }
 
     @Test
@@ -325,7 +325,7 @@ class TitleScreenTest {
     @Test
     fun detailsThatCouldNotLoadSayWhyUnderTheSummaryAndOfferRetry() {
         show(TitleFixtures.of(FixtureAnime.exactToWatch, details = null).copy(detailsWait = DetailsWait.Failed(DataError.NoConnection)))
-        compose.onNodeWithContentDescription("Episodes watched").assertIsDisplayed()
+        compose.onNodeWithText("Watched 12\u00A0of\u00A024", substring = true).assertIsDisplayed()
         compose.onNodeWithText("No connection").assertIsDisplayed()
         compose.onNodeWithContentDescription("Loading details").assertDoesNotExist()
         sends(TitleEvent.Retry) { compose.onNodeWithText("Retry").performClick() }

@@ -1,11 +1,8 @@
 package io.github.kauri_off.kiroku.title
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -38,7 +35,6 @@ import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -79,7 +75,6 @@ import io.github.kauri_off.kiroku.core.model.Genre
 import io.github.kauri_off.kiroku.core.model.ListStatus
 import io.github.kauri_off.kiroku.core.model.ListValues
 import io.github.kauri_off.kiroku.core.model.TitleStatistics
-import io.github.kauri_off.kiroku.design.component.EpisodeStepper
 import io.github.kauri_off.kiroku.design.component.PosterCard
 import io.github.kauri_off.kiroku.design.component.RefreshBox
 import io.github.kauri_off.kiroku.design.component.ScreenScaffold
@@ -95,7 +90,6 @@ import io.github.kauri_off.kiroku.design.component.TitleSelection
 import io.github.kauri_off.kiroku.design.component.TitleText
 import io.github.kauri_off.kiroku.design.component.WAVY_INDICATOR
 import io.github.kauri_off.kiroku.design.component.headingRoom
-import io.github.kauri_off.kiroku.design.component.stepButtonMargin
 import io.github.kauri_off.kiroku.design.component.trimTop
 import io.github.kauri_off.kiroku.design.theme.Sizes
 import io.github.kauri_off.kiroku.design.theme.Spacing
@@ -355,7 +349,18 @@ private fun ListBlock(
         )
         return
     }
-    OnList(entry, total, onEvent)
+    val progress =
+        if (total == null) {
+            stringResource(R.string.list_progress_unknown_total, entry.watchedEpisodes)
+        } else {
+            stringResource(R.string.list_progress, entry.watchedEpisodes, total)
+        }
+    TitleListStatus(
+        label = statusName(entry.status),
+        summary = listOfNotNull(progress, entry.score?.let { stringResource(R.string.title_your_score_spoken, it) }),
+        onEdit = { onEvent(TitleEvent.Edit) },
+        modifier = Modifier.fillMaxWidth().padding(horizontal = Spacing.l),
+    )
 }
 
 @Composable
@@ -375,48 +380,39 @@ internal fun TitleAddButton(
     }
 }
 
-// The status across the width, where "Add to list" stands for a title not on the list; under it the two values the
-// user changes most: the stepper, and the score as a button that takes the rest of the stepper's line, so the line
-// ends where the status button does. On a narrow screen the score takes a line of its own.
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun OnList(
-    entry: ListValues,
-    total: Int?,
-    onEvent: (TitleEvent) -> Unit,
+internal fun TitleListStatus(
+    label: String,
+    summary: List<String>,
+    onEdit: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(Spacing.m)) {
-        TitleStatusButton(statusName(entry.status), { onEvent(TitleEvent.Edit) }, Modifier.padding(horizontal = Spacing.l).fillMaxWidth())
-        // A step button's touch margin counts towards the gaps.
-        val margin = stepButtonMargin
-        FlowRow(
-            Modifier.fillMaxWidth().padding(start = Spacing.l - margin, end = Spacing.l),
-            horizontalArrangement = Arrangement.spacedBy(Spacing.m - margin * 2),
-            verticalArrangement = Arrangement.spacedBy(Spacing.m),
-            itemVerticalAlignment = Alignment.CenterVertically,
-        ) {
-            EpisodeStepper(
-                watched = entry.watchedEpisodes,
-                total = total,
-                onWatchedChange = { onEvent(TitleEvent.SetWatched(it)) },
-                onStep = { onEvent(TitleEvent.StepWatched(it)) },
+    Column(
+        modifier,
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(Spacing.m),
+    ) {
+        TitleStatusButton(label, onEdit)
+        if (summary.isNotEmpty()) {
+            Text(
+                summary.joinToString(stringResource(R.string.common_separator)),
+                style = MaterialTheme.typography.bodyMedium,
+                textAlign = TextAlign.Center,
             )
-            ScoreButton(entry.score, onEvent, Modifier.padding(start = margin).weight(1f))
         }
     }
 }
 
 @Composable
-internal fun TitleStatusButton(
+private fun TitleStatusButton(
     label: String,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier,
 ) {
     FilledTonalButton(
         onClick = onClick,
         shapes = ButtonDefaults.shapesFor(PrimaryButtonHeight),
         contentPadding = ButtonDefaults.contentPaddingFor(PrimaryButtonHeight, hasEndIcon = true),
-        modifier = modifier.heightIn(min = PrimaryButtonHeight),
+        modifier = Modifier.fillMaxWidth().heightIn(min = PrimaryButtonHeight),
     ) {
         Text(label, style = ButtonDefaults.textStyleFor(PrimaryButtonHeight))
         Spacer(Modifier.size(ButtonDefaults.iconSpacingFor(PrimaryButtonHeight)))
@@ -425,29 +421,6 @@ internal fun TitleStatusButton(
             contentDescription = null,
             modifier = Modifier.size(ButtonDefaults.iconSizeFor(PrimaryButtonHeight)),
         )
-    }
-}
-
-// The user's score after a star, or "Rate"; either opens the edit sheet. As tall as the count field and outlined as it
-// is, as both are values of the entry.
-@Composable
-private fun ScoreButton(
-    score: Int?,
-    onEvent: (TitleEvent) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val spoken = score?.let { stringResource(R.string.title_your_score_spoken, it) }
-    val height = PrimaryButtonHeight
-    OutlinedButton(
-        onClick = { onEvent(TitleEvent.Edit) },
-        shapes = ButtonDefaults.shapesFor(height),
-        border = BorderStroke(ButtonDefaults.outlinedButtonBorder().width, MaterialTheme.colorScheme.outline),
-        contentPadding = ButtonDefaults.contentPaddingFor(height, hasStartIcon = true),
-        modifier = (if (spoken == null) modifier else modifier.semantics { contentDescription = spoken }).heightIn(min = height),
-    ) {
-        Icon(painterResource(R.drawable.ic_star), contentDescription = null, modifier = Modifier.size(ButtonDefaults.iconSizeFor(height)))
-        Spacer(Modifier.size(ButtonDefaults.iconSpacingFor(height)))
-        Text(score?.toString() ?: stringResource(R.string.title_rate), style = ButtonDefaults.textStyleFor(height))
     }
 }
 
