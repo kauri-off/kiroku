@@ -236,6 +236,11 @@ jobs:
           cd "$RUNNER_TEMP/release-signed"
           [[ $APK_SHA256 =~ ^[a-f0-9]{64}$ ]]
           printf '%s  kiroku.apk\n' "$APK_SHA256" | sha256sum --check --strict
-          tag_commit=$(gh api "repos/$GH_REPO/commits/tags/$GITHUB_REF_NAME" --jq '.sha')
-          [[ $tag_commit == "$GITHUB_SHA" ]] || { echo "::error::The release tag no longer points to the build commit"; exit 1; }
+          tag_object=$(gh api "repos/$GH_REPO/git/ref/tags/$GITHUB_REF_NAME" --jq '.object | [.type, .sha] | @tsv')
+          read -r tag_type tag_commit <<< "$tag_object"
+          while [[ $tag_type == tag ]]; do
+            tag_object=$(gh api "repos/$GH_REPO/git/tags/$tag_commit" --jq '.object | [.type, .sha] | @tsv')
+            read -r tag_type tag_commit <<< "$tag_object"
+          done
+          [[ $tag_type == commit && $tag_commit == "$GITHUB_SHA" ]] || { echo "::error::The release tag no longer points to the build commit"; exit 1; }
           gh release create "$GITHUB_REF_NAME" kiroku.apk --verify-tag --generate-notes --title "Kiroku $GITHUB_REF_NAME"
