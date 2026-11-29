@@ -680,14 +680,16 @@ class ListEngine(
                     is Outcome.Success -> {
                         val waiting = (pending[id] ?: 1) - 1
                         if (waiting > 0) pending[id] = waiting else pending.remove(id)
-                        if (asked) unsure.remove(id)
                         confirm(
                             put.anime,
                             outcome.value,
                             capped = put.cappedChange(sent, outcome.value),
                             progressAccepted = put.changesProgress,
                         )
-                        if (asked) unsureProgress -= id
+                        if (asked) {
+                            unsure -= id
+                            unsureProgress -= id
+                        }
                         null
                     }
                     is Outcome.Failure -> {
@@ -811,8 +813,8 @@ class ListEngine(
             }
         locked {
             if (list == direct.list) {
-                unsure -= id
                 confirm(entry?.anime ?: write.anime, entry?.record, observed = confirmed?.values)
+                unsure -= id
                 unsureProgress -= id
             }
         }
