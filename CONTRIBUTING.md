@@ -37,7 +37,7 @@ MyAnimeList client ID opens in Demo mode without an account.
 ## Checks
 
 From the repository root, run checks for the behaviour at risk. No client ID is needed. For docs alone, verify
-links and commands, then run `git diff --check` and `.github/scripts/check-recordings` after staging.
+links and commands, then run `git diff --cached --check` and `.github/scripts/check-recordings` after staging.
 For code, check formatting and test affected modules and callers.
 Include lint and relevant builds for Android, dependency or build changes. Run connected tests for device-specific
 behaviour. For changes across modules, use `./gradlew ktlintCheck lint test assembleDebug assembleRelease assemblePreview`

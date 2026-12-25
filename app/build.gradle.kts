@@ -198,7 +198,7 @@ val ruleSources =
         }
         include("app/src/main/res/**", "app/src/debug/res/**")
         include("data/src/test/resources/anilist/recorded/airing_weekly.200.json")
-        exclude("**/build/**", "**/.*/**")
+        exclude("build/**", "*/build/**", ".*/**", "*/.*/**")
     }
 
 tasks.withType<Test>().configureEach {

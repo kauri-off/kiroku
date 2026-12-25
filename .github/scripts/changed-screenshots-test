@@ -60,6 +60,11 @@ printf '#!/bin/sh\nexit 1\n' > "$T/bin/sha256sum"
 chmod +x "$T/bin/sha256sum"
 PATH="$T/bin:$PATH" check "hashing failed" 'Could not hash screenshots.'
 PATH="$T/bin:$PATH" refuse "hashing failed" 'No image differs.'
+rm "$T/bin/sha256sum"
+printf '#!/bin/sh\n[ "$1" = -k2 ] && exit 1\nexec "%s" "$@"\n' "$(command -v sort)" > "$T/bin/sort"
+chmod +x "$T/bin/sort"
+PATH="$T/bin:$PATH" check "sorting failed" 'Could not compare screenshot inventories.'
+PATH="$T/bin:$PATH" refuse "sorting failed" 'No image differs.'
 
 set_of pr "$merge"
 rm "$T/pr/search/content__en-light.png"
