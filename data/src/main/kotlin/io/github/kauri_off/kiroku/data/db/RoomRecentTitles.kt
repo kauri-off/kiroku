@@ -131,6 +131,12 @@ internal interface RecentTitleDao {
     @Query("DELETE FROM recent_title_dismissal WHERE owner != :owner")
     suspend fun deleteOtherDismissals(owner: String)
 
+    @Query(
+        "DELETE FROM recent_title_dismissal WHERE owner = :owner " +
+            "AND visit <= (SELECT evicted_through FROM recent_visit_sequence WHERE id = 0)",
+    )
+    suspend fun deleteEvictedDismissals(owner: String)
+
     @Query("DELETE FROM recent_title_dismissal WHERE owner = :owner")
     suspend fun deleteDismissals(owner: String)
 
@@ -284,6 +290,7 @@ class RoomRecentTitles(
                 if (overflow != null) {
                     dao.saveSequence(dao.lastVisit(), overflow)
                     dao.trim(RecentTitles.LIMIT)
+                    dao.deleteEvictedDismissals(scope.key)
                 }
             }
         }
@@ -306,6 +313,7 @@ class RoomRecentTitles(
                             } else {
                                 dao.deleteOthers(scope.key)
                                 dao.deleteOtherDismissals(scope.key)
+                                dao.deleteEvictedDismissals(scope.key)
                             }
                         }
                     }
