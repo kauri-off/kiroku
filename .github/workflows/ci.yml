@@ -2,10 +2,8 @@ name: CI
 
 on:
   pull_request:
-    paths-ignore: ["**.md", "docs/**", "LICENSE"]
   push:
     branches: [main]
-    paths-ignore: ["**.md", "docs/**", "LICENSE"]
 
 permissions: {}
 
@@ -13,10 +11,11 @@ concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# The jobs run side by side and share compiled work through the build cache in the Gradle home that main saves.
 jobs:
   tools:
-    name: CI script checks
+    name: Tracked paths and CI scripts
+    outputs:
+      docs_only: ${{ steps.diff.outputs.docs_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -25,17 +24,28 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          sparse-checkout: .github
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
 
-      - name: Check Gradle test timeouts
-        run: .github/scripts/test-timeout-guard
+      - name: Check tracked recording names
+        run: .github/scripts/check-recordings
 
-      - name: Test the screenshot comparison and the check of the jobs' results
-        if: github.event_name == 'pull_request'
+      - name: Check for a documentation-only diff
+        id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: .github/scripts/docs-only "$GITHUB_EVENT_NAME" "$BASE" >> "$GITHUB_OUTPUT"
+
+      - name: Test CI scripts
         run: |
+          .github/scripts/paths-test
           .github/scripts/changed-screenshots-test
           .github/scripts/jobs-passed-test
+          .github/scripts/test-times-test
 
   tests:
+    needs: tools
+    if: needs.tools.outputs.docs_only == 'false'
     name: Tests and the checks hung on them
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -132,6 +142,8 @@ jobs:
           key: gradle-${{ runner.os }}-tests-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties', 'gradle/libs.versions.toml', '**/*.gradle.kts') }}-${{ github.sha }}
 
   screenshots:
+    needs: tools
+    if: needs.tools.outputs.docs_only == 'false'
     name: Format, lint, screenshots and the debug build
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -178,7 +190,7 @@ jobs:
       # Only the registries render here; the tests job runs every other class. On a push the release job builds debug.
       - name: Format, lint, the screenshots and the debug build
         env:
-          DEBUG_BUILD: ${{ github.event_name == 'pull_request' && 'assembleDebug :app:assembleDebugAndroidTest' || '' }}
+          DEBUG_BUILD: ${{ github.event_name == 'pull_request' && 'assembleDebug :app:assembleDebugAndroidTest :data:assembleDebugAndroidTest' || '' }}
         run: .github/scripts/gradle --continue :app:testDebugUnitTest --tests '*Screenshots' -Proborazzi.test.record=true ktlintCheck lint $DEBUG_BUILD
 
       - name: Name the runner image of the screenshots
@@ -210,7 +222,6 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-      # A report, not a check: main's set is that of the run for the base commit, else main's newest green run.
       - name: Screenshots that differ from main's
         if: github.event_name == 'pull_request'
         continue-on-error: true
@@ -218,23 +229,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          base=$(git rev-parse HEAD^1)
+          if ! base=$(git rev-parse HEAD^1); then
+            echo "Comparison incomplete. Missing merge parent." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           runs="repos/$GH_REPO/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1"
           run=$(gh api "$runs&head_sha=$base" --jq '.workflow_runs[0].id // empty' || true)
-          if [ -z "$run" ]; then
-            run=$(gh api "$runs" --jq '.workflow_runs[0].id // empty' || true)
-            note="Main's run for the base commit \`$base\` has not passed, so the set is of another commit of main and the changes between the two show too."
-          fi
           main="$RUNNER_TEMP/main-screenshots"
           if [ -n "$run" ] && gh run download "$run" --name screenshots --dir "$main"; then
-            {
-              .github/scripts/changed-screenshots "$main" app/build/outputs/roborazzi
-              echo
-              echo "${note:-}"
-            } | tee -a "$GITHUB_STEP_SUMMARY"
+            .github/scripts/changed-screenshots "$main" app/build/outputs/roborazzi "$base" "$GITHUB_SHA"
           else
-            echo "Main's screenshots are missing or expired, so none were compared." | tee -a "$GITHUB_STEP_SUMMARY"
-          fi
+            echo "Comparison incomplete. No screenshots available for base \`$base\`."
+          fi | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Keep the debug APK
         if: github.event_name == 'pull_request'
@@ -266,7 +272,8 @@ jobs:
   # A pull request builds only the debug variant; the release and preview builds run after the merge.
   release:
     name: Release, preview and debug builds
-    if: github.event_name == 'push'
+    needs: tools
+    if: github.event_name == 'push' && needs.tools.outputs.docs_only == 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -366,7 +373,6 @@ jobs:
           if [ "$status" != 0 ]; then echo "::error::Not passed: ${failed:-the results of the jobs could not be read}"; fi
           exit "$status"
 
-      # An open issue with this title says main fails; the next run of main that passes closes it.
       - name: Say whether main passes
         if: always() && github.event_name == 'push'
         env:
@@ -374,7 +380,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
           PASSED: ${{ steps.passed.outcome }}
           FAILED: ${{ steps.passed.outputs.failed }}
+          DOCS_ONLY: ${{ needs.tools.outputs.docs_only }}
         run: |
+          if [ "$PASSED" = success ] && [ "$DOCS_ONLY" != false ]; then exit 0; fi
           title="CI fails on main"
           run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           open=$(gh issue list --state open --limit 100 --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -n 1)

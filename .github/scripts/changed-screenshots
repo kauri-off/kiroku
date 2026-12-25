@@ -1,30 +1,34 @@
 #!/usr/bin/env bash
-# Usage: changed-screenshots <main's set> <this run's set>. Writes Markdown naming, by screen, the images that
-# changed, were added or were removed; always exits 0 once given two directories.
 set -uo pipefail
 export LC_ALL=C
 
-if [[ $# -ne 2 || ! -d $1 || ! -d $2 ]]; then
-  echo "usage: $0 <main's screenshot directory> <this run's screenshot directory>" >&2
+if [[ $# -ne 4 || ! $3 =~ ^[0-9a-f]{40}$ || ! $4 =~ ^[0-9a-f]{40}$ ]]; then
+  echo "usage: $0 <main directory> <PR directory> <base SHA> <merge SHA>" >&2
   exit 2
 fi
 
-hashes() { (cd "$1" && find . -type f -name '*.png' -printf '%P\0' | sort -z | xargs -0 -r sha256sum); }
-first_line() { [[ -f $1 ]] && head -n 1 "$1"; }
+incomplete() {
+  echo "Comparison incomplete. $1"
+  exit 0
+}
 
-base_commit=$(first_line "$1/RENDERED_AT")
-base_image=$(first_line "$1/RUNNER_IMAGE")
-head_image=$(first_line "$2/RUNNER_IMAGE")
+hashes() { (cd "$1" && find . -type f -name '*.png' -printf '%P\0' | sort -z | xargs -0 -r sha256sum); }
+metadata() { [[ -f $1 ]] && cat "$1"; }
 
 echo "### Screenshots that differ from main's"
 echo
-echo "Compared with the set rendered from main at \`${base_commit:-an unknown commit}\`."
-if [[ $base_image != "$head_image" ]]; then
-  echo "The two sets come from different runner images (\`${base_image:-unknown}\` and \`${head_image:-unknown}\`), so an"
-  echo "image can differ without a change to the app."
-fi
-echo
-
+[[ $(metadata "$1/RENDERED_AT") == "$3" ]] || incomplete "Missing or mismatched render for base \`$3\`."
+[[ $(metadata "$2/RENDERED_AT") == "$4" ]] || incomplete "Missing or mismatched render for merge \`$4\`."
+base_image=$(metadata "$1/RUNNER_IMAGE")
+head_image=$(metadata "$2/RUNNER_IMAGE")
+for image in "$base_image" "$head_image"; do
+  [[ $image =~ ^[^[:space:]]+\ [^[:space:]]+$ ]] || incomplete "Runner metadata is missing or incomplete."
+done
+[[ $base_image == "$head_image" ]] || incomplete "The runner images differ."
+temp=$(mktemp -d) || incomplete "Could not prepare screenshot inventories."
+trap 'rm -rf "$temp"' EXIT
+hashes "$1" > "$temp/base" && hashes "$2" > "$temp/merge" || incomplete "Could not hash screenshots."
+[[ -s $temp/base && -s $temp/merge ]] || incomplete "A screenshot set is empty."
 awk '
   { p = substr($0, 67) }
   FILENAME == ARGV[1] { base[p] = $1; next }
@@ -32,7 +36,7 @@ awk '
   base[p] != $1 { print "changed", p }
   { delete base[p] }
   END { for (p in base) print "removed", p }
-' <(hashes "$1") <(hashes "$2") | sort -k2 | awk '
+' "$temp/base" "$temp/merge" | sort -k2 | awk '
   {
     p = substr($0, length($1) + 2)
     screen = index(p, "/") ? substr(p, 1, index(p, "/") - 1) : "."
@@ -64,5 +68,7 @@ awk '
       print "</details>"
     }
   }
-'
-exit 0
+' > "$temp/report" || incomplete "Could not compare screenshot inventories."
+echo "Compared with the set rendered from main at \`$3\`."
+echo
+cat "$temp/report"

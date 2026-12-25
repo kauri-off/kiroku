@@ -313,12 +313,10 @@ fun statisticsValueProblems(
         .toList()
 }
 
-// Every Kotlin, Gradle script and XML source of the project's modules.
+internal fun ruleModules(): List<File> = System.getProperty("kiroku.ruleModules").split(File.pathSeparator).map(projectDir::resolve)
+
 fun projectSources(): List<File> =
-    projectDir
-        .listFiles()
-        .orEmpty()
-        .filter { File(it, "src").isDirectory || it.name == "gradle" }
+    (ruleModules() + projectDir.resolve("gradle"))
         .flatMap { module ->
             module
                 .walk()

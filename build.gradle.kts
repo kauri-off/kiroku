@@ -38,5 +38,6 @@ subprojects {
         maxParallelForks = 1
         maxHeapSize = "1536m"
         timeout = Duration.ofMinutes(10)
+        if (path != ":app:testDebugUnitTest") timeout.disallowChanges()
     }
 }

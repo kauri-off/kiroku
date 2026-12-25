@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scripts=$(cd "$(dirname "$0")" && pwd)
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+
+"$scripts/test-times" "$root" | grep -Fqx 'No test results were found.'
+app="$root/app/build/test-results/testDebugUnitTest"
+core="$root/core/build/test-results/test"
+mkdir -p "$app" "$core"
+echo '<testsuite name="example.Mixed" tests="5" skipped="2" failures="1" time="4.5"/>' > "$app/TEST-Mixed.xml"
+echo '<testsuite name="example.Skips" tests="2" skipped="2" time="0.5"/>' > "$app/TEST-Skips.xml"
+echo '<testsuite name="example.All" tests="4" time="2"/>' > "$core/TEST-All.xml"
+summary=$("$scripts/test-times" "$root")
+grep -Fqx -- '- `:app`: 2 classes, 3 executed, 4 skipped, 5 s' <<< "$summary"
+grep -Fqx -- '- `:core`: 1 class, 4 executed, 0 skipped, 2 s' <<< "$summary"
+grep -Fqx '| Seconds | Class | Executed | Skipped |' <<< "$summary"
+grep -Fqx '| 4.5 | `:app` Mixed | 3 | 2 |' <<< "$summary"
+grep -Fqx '| 0.5 | `:app` Skips | 0 | 2 |' <<< "$summary"
+echo "test-times: all cases pass"

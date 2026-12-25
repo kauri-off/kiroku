@@ -2,8 +2,18 @@
 
 Before changing code, read your issue or task brief and the relevant sections of the [architecture](docs/ARCHITECTURE.md).
 Use [GitHub Issues](https://github.com/kauri-off/kiroku/issues) to report problems or propose changes.
-Follow the conventions in [AGENTS.md](AGENTS.md), including Conventional Commits for pull request titles.
-Pull requests are squash-merged. For data fixtures, follow the [recording rules](docs/ARCHITECTURE.md#111-tests-and-recorded-responses).
+For service fixtures, follow the [recording rules](docs/ARCHITECTURE.md#111-tests-and-recorded-responses).
+Agents also follow the [role and workspace rules](AGENTS.md).
+
+## Commits and pull requests
+
+Use Conventional Commits for commits and PR titles, which become squash commit messages. Write
+`type(scope): subject` or `type: subject` with a lowercase imperative subject and no final full stop.
+
+- Choose a type from `feat`, `fix`, `docs`, `refactor`, `test`, `build`, `ci` and `chore`.
+- Use `core`, `data`, `app`, `list`, `title`, `search`, `profile`, `settings`, `notify`, `auth` or `design` when a scope fits.
+
+Explain new dependencies in the PR and report the checks run and any gaps.
 
 ## Demo build
 
@@ -26,25 +36,37 @@ MyAnimeList client ID opens in Demo mode without an account.
 
 ## Checks
 
-Run these commands from the checkout root.
+From the repository root, run checks for the behaviour at risk. No client ID is needed. For docs alone, verify
+links and commands, then run `git diff --cached --check` and `.github/scripts/check-recordings` after staging.
+For code, check formatting and test affected modules and callers.
+Include lint and relevant builds for Android, dependency or build changes. Run connected tests for device-specific
+behaviour. For changes across modules, use `./gradlew ktlintCheck lint test assembleDebug assembleRelease assemblePreview`
+when the risk warrants a full build.
 
-| Check | Command |
+| Purpose | Command |
 | --- | --- |
-| Formatting | `./gradlew ktlintCheck` |
-| Domain tests | `./gradlew :core:test` |
-| Data tests | `./gradlew :data:testDebugUnitTest` |
-| App tests | `./gradlew :app:testDebugUnitTest` |
-| Full local check | `./gradlew ktlintCheck lint test assembleDebug assembleRelease assemblePreview` |
+| Formatting | `./gradlew ktlintCheck` or `./gradlew ktlintFormat` to fix |
+| Domain, data or app tests | `./gradlew :core:test`, `./gradlew :data:testDebugUnitTest` or `./gradlew :app:testDebugUnitTest` |
+| Android lint and Debug build | `./gradlew lint assembleDebug` |
+| Instrumentation APKs | `./gradlew :app:assembleDebugAndroidTest :data:assembleDebugAndroidTest` |
+| Device or emulator | `./gradlew :data:connectedDebugAndroidTest` or `./gradlew :app:connectedDebugAndroidTest` |
+| Shrinking or variant changes | `./gradlew assembleRelease assemblePreview` |
+| Changed screens | `./gradlew :app:testDebugUnitTest -Proborazzi.test.record=true --tests '*<Screen>Screenshots*'` |
+| All screens | `./gradlew :app:recordRoborazziDebug` |
 
-To render changed screens, pass one `--tests '*<Screen>Screenshots*'` per screen to
-`./gradlew :app:testDebugUnitTest -Proborazzi.test.record=true` in a single run. Render the full set with
-`./gradlew :app:recordRoborazziDebug`. Renders are written under `app/build/outputs/roborazzi/`.
-For data instrumentation tests, start an Android emulator or connect a test device, then run
-`./gradlew :data:connectedDebugAndroidTest`.
+App unit tests normally skip screenshots. When rendering locally, save the base images and stamp separately
+because each run clears earlier images. After the final UI commit, render all affected screens together,
+repeating `--tests` per screen.
+Follow the [visual review procedure](docs/ARCHITECTURE.md#9-how-the-interface-is-decided).
 
-[CI](.github/workflows/ci.yml) skips Markdown-only changes. For code pull requests it runs formatting, lint, tests,
-screenshot renders and Debug builds, including the instrumentation APK. Run connected tests locally. Full Release
-and Preview assembly runs after qualifying pushes to `main`.
+## CI
+
+[CI](.github/workflows/ci.yml) checks tracked paths and reports the required `build` result on every PR and
+push to `main`. Gradle can be skipped for Markdown at the root or under `docs/`, PNGs under `docs/assets/`
+and `LICENSE` when the entire diff is known to contain only those paths.
+Otherwise CI runs formatting, lint, tests, screenshot renders and Debug assembly. PRs also build Debug
+instrumentation APKs for both `:app` and `:data`. CI never runs device tests. Pushes to `main` add Release and
+Preview builds. [Tag signing](docs/ARCHITECTURE.md#12-build-platform-and-distribution) runs separately.
 
 ## MyAnimeList sign-in in a fork
 
@@ -58,9 +80,8 @@ and Preview assembly runs after qualifying pushes to `main`.
    [Preview](app/src/debug/res/xml/debug_menu_shortcuts_preview.xml) shortcut XML to that variant's new application
    ID. Keep the existing Kotlin namespace and `android:targetClass` values.
 4. Register your own MAL client of type Android and register the exact redirect URIs for the variants you intend
-   to sign in with. Put its client ID in the local Gradle property `kiroku.malClientId` (for example, in your
-   user-level `~/.gradle/gradle.properties`) or set `MAL_CLIENT_ID` in the build environment. A nonblank property
-   takes precedence. The client ID is embedded in the APK. Keep it out of version control.
+   to sign in with. Set the user-level Gradle property `kiroku.malClientId` or the environment variable
+   `MAL_CLIENT_ID`. A nonblank property takes precedence. The APK embeds the ID. Keep it out of version control.
 
 For an installable sign-in build, use `./gradlew :app:assembleDebug` or `./gradlew :app:assemblePreview`. Both
 default to Account with a client ID and Demo without one, unless you previously chose a data source on that

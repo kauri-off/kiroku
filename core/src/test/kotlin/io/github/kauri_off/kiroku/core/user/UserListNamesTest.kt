@@ -68,6 +68,7 @@ class UserListNamesTest {
                 .resolve("user")
                 .listFiles()
                 .orEmpty()
+                .filter { it.isFile && it.extension == "kt" }
                 .sortedBy { it.name }
         val sources = files.associate { it.name to it.readText() }
         for (declared in listOf("interface RemoteUserLists", "class UserListKeeper", "sealed interface UserListState")) {
