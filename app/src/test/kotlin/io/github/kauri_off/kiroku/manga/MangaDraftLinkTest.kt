@@ -184,6 +184,9 @@ class MangaDraftLinkTest {
         changeChapters()
         animeLink()
         confirmation.assertExists()
+        compose.activityRule.scenario.recreate()
+        confirmation.assertExists()
+        chapters.assertTextContains("13")
         runBlocking { app.graph.session.signOut() }
         compose.onNodeWithText("Sign in").assertExists()
         confirmation.assertDoesNotExist()

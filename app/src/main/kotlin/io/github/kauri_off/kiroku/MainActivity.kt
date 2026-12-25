@@ -65,13 +65,17 @@ class MainActivity : ComponentActivity() {
                 } else {
                     val shell = shellViewModel(graph)
                     val editing = shell.mangaEditing
-                    val editor = remember { editing?.state?.value?.open }
-                    val start = remember { links?.link?.value?.takeIf { editor?.form?.mayLeave != false } }
+                    val (start, editorInstance) =
+                        remember {
+                            val editor = editing?.state?.value?.open
+                            val link = links?.link?.value?.takeIf { editor?.form?.mayLeave != false }
+                            link to editor?.instance
+                        }
                     val destination = display?.startupTab?.destination ?: Destination.List
                     val navigator = rememberShellNavigator(start?.let { linkedPage(it.link) }, navigation, destination)
                     SideEffect {
                         if (start != null && navigation.navigator === navigator && links?.taken(start) == true) {
-                            if (editor != null) editing?.dismissPresentation(editor.instance)
+                            if (editorInstance != null) editing?.dismissPresentation(editorInstance)
                         }
                     }
                     AppRoute(graph, navigator, links = links.takeIf { navigation.navigator === navigator }, shell = shell)
