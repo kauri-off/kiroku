@@ -51,8 +51,9 @@ identify the app and version in the `User-Agent` header. [HTTP client][MalHttp.k
   names, notification preferences, and retry timers. While sign-in is pending, a separate private file holds the
   OAuth state, verifier and start time. A matching callback consumes the pending sign-in state. Its ten-minute acceptance window does not schedule
   file deletion. Android Keystore protects the key used to encrypt access and refresh tokens. For a queued
-  **Mark watched** action, Android stores the title ID, target episode, timing, retry information and a
-  local sign-in identifier. [Preferences][StoredPreferences.kt] ·
+  **Mark watched** action, Android stores the title ID, the episode to mark, the announced episode,
+  the unwatched count when available, timing and retry information, the data source and a local
+  sign-in identifier. [Preferences][StoredPreferences.kt] ·
   [Service stores][LiveGraph.kt] · [Pending sign-in][PendingSignIn.kt] · [Callback][MalSignIn.kt] · [Token file][TokenStore.kt] ·
   [Encryption][TokenCipher.kt] · [Pending actions][MarkWatchedWork.kt]
 - Search and browse results, other users' fetched public lists and computed statistics, and schedules fetched
