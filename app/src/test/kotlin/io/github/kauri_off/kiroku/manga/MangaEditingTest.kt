@@ -148,12 +148,12 @@ class MangaEditingTest {
             assertFalse(subject.editing.leaveForLink(Link.Profile("reader"), origin))
             val first = subject.open
             assertFalse(subject.editing.leaveForLink(latest, origin))
-            subject.editing.event(first, MangaEditSheetEvent.Dismissed, links::add)
+            subject.editing.event(first, MangaEditSheetEvent.Dismissed, openLink = links::add)
             assertTrue(subject.open.form.confirmDiscard)
             assertTrue(links.isEmpty())
             subject.editing.event(first, MangaEditSheetEvent.Discard)
             val closing = subject.open
-            repeat(2) { subject.editing.event(closing, MangaEditSheetEvent.Dismissed, links::add) }
+            repeat(2) { subject.editing.event(closing, MangaEditSheetEvent.Dismissed, openLink = links::add) }
             assertEquals(listOf(latest), links)
             assertNull(subject.editing.state.value.open)
             assertTrue(backend.sent.isEmpty())
@@ -169,9 +169,12 @@ class MangaEditingTest {
             assertTrue(subject.editing.leaveForLink(Link.MangaTitle(entry.id), origin.copy(generation = 1)))
             assertNull(subject.editing.state.value.open)
             subject.editing.open(owner, entry.id, entry.titles.romaji, origin)
-            subject.editing.event(old, MangaEditSheetEvent.Discard)
+            subject.event(MangaEditSheetEvent.ScoreChosen(10))
+            subject.event(MangaEditSheetEvent.DismissAsked)
+            subject.editing.event(old, MangaEditSheetEvent.Discard, takePendingLink = { error("Took a newer link") })
+            subject.editing.event(old, MangaEditSheetEvent.KeepEditing, takePendingLink = { error("Took a newer link") })
             subject.editing.event(old, MangaEditSheetEvent.Dismissed) { error("Opened a stale link") }
-            assertTrue(subject.open.form.editable)
+            assertTrue(subject.open.form.confirmDiscard)
             assertNull(subject.open.linkAfterDiscard)
         }
 

@@ -4,6 +4,7 @@ import android.content.Context
 import io.github.kauri_off.kiroku.core.link.Link
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.getAndUpdate
 import java.util.concurrent.atomic.AtomicLong
 
 // One link handed over; two links to one page are two of these.
@@ -25,6 +26,8 @@ class AppLinks {
     }
 
     fun taken(link: OpenedLink): Boolean = pending.compareAndSet(link, null)
+
+    fun takeLatest(): Link? = pending.getAndUpdate { null }?.link
 }
 
 // A process that takes links: the application.

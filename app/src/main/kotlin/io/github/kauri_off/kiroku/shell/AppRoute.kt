@@ -164,7 +164,7 @@ fun AppRoute(
                 key(open.instance) {
                     MangaEditSheet(open.form) { event ->
                         if (open.origin != navigator.mangaEditOrigin()) return@MangaEditSheet
-                        mangaEditing.event(open, event) { link ->
+                        mangaEditing.event(open, event, takePendingLink = { links?.takeLatest() }) { link ->
                             if (links?.link?.value == null) navigator.openLink(link)
                         }
                     }

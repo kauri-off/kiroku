@@ -436,6 +436,7 @@ internal class MangaEditing(
     fun event(
         open: OpenMangaEditor,
         event: MangaEditSheetEvent,
+        takePendingLink: () -> Link? = { null },
         openLink: (Link) -> Unit = {},
     ) {
         val current = mutable.value.open?.takeIf { it.instance == open.instance && it.owner == mutable.value.owner } ?: return
@@ -479,7 +480,8 @@ internal class MangaEditing(
             }
             else -> {
                 val form = current.form.after(event)
-                val link = current.linkAfterDiscard.takeIf { form.confirmDiscard || form.closing }
+                val pending = if (current.form.confirmDiscard && !form.confirmDiscard) takePendingLink() else null
+                val link = (pending ?: current.linkAfterDiscard).takeIf { form.confirmDiscard || form.closing }
                 mutable.value = mutable.value.copy(open = current.copy(form = form, linkAfterDiscard = link))
             }
         }

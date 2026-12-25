@@ -17,12 +17,16 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextReplacement
 import androidx.lifecycle.Lifecycle
 import io.github.kauri_off.kiroku.MainActivity
+import io.github.kauri_off.kiroku.core.error.DataError
 import io.github.kauri_off.kiroku.core.fixtures.FixtureAnime
 import io.github.kauri_off.kiroku.core.fixtures.Fixtures
 import io.github.kauri_off.kiroku.core.link.Link
 import io.github.kauri_off.kiroku.core.link.readLink
+import io.github.kauri_off.kiroku.core.repository.MangaListEditResult
 import io.github.kauri_off.kiroku.notify.tapIntent
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Rule
 import org.junit.Test
@@ -126,8 +130,7 @@ class MangaDraftLinkTest {
         compose.onNodeWithText("Anime").assertIsSelected()
     }
 
-    @Test
-    fun aLinkDuringListDismissalSurvivesRecreationWhileTheSheetCloses() {
+    private fun editFromList() {
         compose.onNodeWithText("Add to list").performClick()
         compose.onNodeWithText("Added to Planned").assertExists()
         back()
@@ -136,6 +139,12 @@ class MangaDraftLinkTest {
         compose
             .onNode(hasText(mangaFixture.titles.romaji) and SemanticsMatcher.keyIsDefined(SemanticsActions.OnLongClick))
             .performSemanticsAction(SemanticsActions.OnLongClick)
+        chapters.assertTextContains("12")
+    }
+
+    @Test
+    fun aLinkDuringListDismissalSurvivesRecreationWhileTheSheetCloses() {
+        editFromList()
         compose.onNodeWithContentDescription("Plus one chapter").performClick()
         dismissSheet()
         confirmation.assertExists()
@@ -183,6 +192,111 @@ class MangaDraftLinkTest {
         compose.onNodeWithText("Anime").assertIsSelected()
         title.assertDoesNotExist()
         assertNull(app.links.link.value)
+    }
+
+    private fun decision(label: String): () -> Boolean {
+        val button = compose.onNodeWithText(label).fetchSemanticsNode().config
+        return checkNotNull(button[SemanticsActions.OnClick].action)
+    }
+
+    private fun decideWithAnotherLinkPending(decide: () -> Unit) {
+        compose.mainClock.autoAdvance = false
+        compose.runOnUiThread {
+            app.links.opened(Link.Profile(Fixtures.reference.otherUserName))
+            decide()
+        }
+        compose.mainClock.autoAdvance = true
+    }
+
+    @Test
+    fun keepEditingCancelsTheLatestLinkBeforeTheNextFrameButNotALaterArrival() {
+        changeChapters()
+        animeLink()
+        confirmation.assertExists()
+        val keep = decision("Keep editing")
+        decideWithAnotherLinkPending { keep() }
+        confirmation.assertDoesNotExist()
+        chapters.assertTextContains("13")
+        assertNull(app.links.link.value)
+        animeLink()
+        confirmation.assertExists()
+        compose.onNodeWithText("Discard").performClick()
+        title.assertExists()
+    }
+
+    @Test
+    fun backCancelsTheLatestLinkBeforeTheNextFrame() {
+        changeChapters()
+        animeLink()
+        confirmation.assertExists()
+        decideWithAnotherLinkPending { (ShadowDialog.getLatestDialog() as ComponentDialog).onBackPressedDispatcher.onBackPressed() }
+        confirmation.assertDoesNotExist()
+        chapters.assertTextContains("13")
+        assertNull(app.links.link.value)
+    }
+
+    @Test
+    fun discardTakesTheLatestLinkBeforeTheNextFrame() {
+        changeChapters()
+        animeLink()
+        confirmation.assertExists()
+        val discard = decision("Discard")
+        decideWithAnotherLinkPending {
+            discard()
+            assertNull(app.links.link.value)
+        }
+        compose.onNodeWithText(Fixtures.reference.otherUserName).assertExists()
+        title.assertDoesNotExist()
+        chapters.assertDoesNotExist()
+    }
+
+    private fun recreateWithLink(link: Link) {
+        val scenario = compose.activityRule.scenario
+        scenario.moveToState(Lifecycle.State.CREATED)
+        app.links.opened(link)
+        scenario.recreate()
+        scenario.moveToState(Lifecycle.State.RESUMED)
+        compose.waitForIdle()
+    }
+
+    @Test
+    fun aCleanEditorDoesNotRestoreTheListBeforeTheLinkedPage() {
+        editFromList()
+        val before = app.listCompositions
+        recreateWithLink(Link.Title(anime.id))
+        title.assertExists()
+        assertEquals(before, app.listCompositions)
+        chapters.assertDoesNotExist()
+        assertNull(app.links.link.value)
+    }
+
+    @Test
+    fun aSubmittedEditorDoesNotRestoreTheListBeforeTheLinkedPage() {
+        editFromList()
+        val answer = CompletableDeferred<MangaListEditResult>()
+        app.personalManga.editAnswer = answer
+        compose.onNodeWithContentDescription("Plus one chapter").performClick()
+        compose.onNodeWithText("Save").performClick()
+        compose.waitForIdle()
+        val before = app.listCompositions
+        recreateWithLink(Link.Title(anime.id))
+        title.assertExists()
+        assertEquals(before, app.listCompositions)
+        chapters.assertDoesNotExist()
+        assertNull(app.links.link.value)
+        answer.complete(MangaListEditResult.Failed(DataError.Refused))
+        compose.onNodeWithText("Could not save").assertExists()
+    }
+
+    @Test
+    fun aLinkToTheSamePageRetiresACleanEditorOnRecreation() {
+        edit()
+        recreateWithLink(Link.MangaTitle(mangaFixture.id))
+        compose.onNode(isHeading() and hasText(mangaFixture.titles.romaji)).assertExists()
+        chapters.assertDoesNotExist()
+        assertNull(app.links.link.value)
+        back()
+        compose.onNodeWithText("Anime").assertIsSelected()
     }
 
     @Test
