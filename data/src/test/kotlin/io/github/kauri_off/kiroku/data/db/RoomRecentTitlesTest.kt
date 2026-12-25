@@ -122,6 +122,99 @@ class RoomRecentTitlesTest {
         }
 
     @Test
+    fun `eviction releases accumulated guest dismissals without letting old visits refill an empty slot`() =
+        runBlocking {
+            val sessions = SessionFixture(folder.root)
+            try {
+                val session = sessions.open()
+                KirokuDatabase.builder(context, null).build().use { db ->
+                    val history = RoomRecentTitles({ db }, session) { throw AssertionError(it) }
+                    val scope = history.activeScope()
+                    for (id in 1L..20L) {
+                        val title = anime(id, "Anime $id")
+                        val visit = checkNotNull(history.reserveVisit(scope))
+                        history.record(scope, title, visit)
+                        assertEquals(RecentTitleRemovalResult.Removed, history.remove(RecentTitleRemoval(scope, title.key, visit)))
+                    }
+                    assertEquals(20L, db.rows("recent_title_dismissal"))
+                    for (id in 21L..26L) {
+                        history.record(scope, anime(id, "Anime $id"), checkNotNull(history.reserveVisit(scope)))
+                    }
+                    assertEquals(23L, db.recentTitles().evictedThrough())
+                    assertEquals(0L, db.rows("recent_title_dismissal"))
+                    assertEquals(listOf(26L, 25L, 24L), history.titles(scope).map { it.key.value })
+
+                    val latest = history.observe(scope).first().first()
+                    assertEquals(RecentTitleRemovalResult.Removed, history.remove(RecentTitleRemoval(scope, latest.key, latest.order)))
+                    val first = anime(1, "Anime 1")
+                    history.record(scope, first, 1)
+                    history.record(scope, latest.title, latest.order)
+                    assertEquals(listOf(25L, 24L), history.titles(scope).map { it.key.value })
+                    history.record(scope, first, checkNotNull(history.reserveVisit(scope)))
+                    assertEquals(listOf(1L, 25L, 24L), history.titles(scope).map { it.key.value })
+                }
+            } finally {
+                sessions.close()
+            }
+        }
+
+    @Test
+    fun `sweep after reopening and subsequent eviction prune through the watermark and keep newer typed dismissals`() =
+        runBlocking {
+            val sessions = SessionFixture(folder.root)
+            val name = "dismissal-cleanup.db"
+            context.deleteDatabase(name)
+            try {
+                val session = sessions.open()
+                assertEquals(Outcome.Success(Unit), session.signIn(TokenGrant("access-1", "refresh-1")))
+                val scope =
+                    KirokuDatabase.open(context, name).use { db ->
+                        val history = RoomRecentTitles({ db }, session) { throw AssertionError(it) }
+                        val scope = history.activeScope()
+                        val dao = db.recentTitles()
+                        dao.saveSequence(last = 6, evictedThrough = 4)
+                        dao.saveDismissal(RecentTitleDismissal(scope.key, false, 3, 2))
+                        dao.saveDismissal(RecentTitleDismissal(scope.key, true, 1, 4))
+                        dao.saveDismissal(RecentTitleDismissal(scope.key, false, 1, 5))
+                        dao.saveDismissal(RecentTitleDismissal(scope.key, true, 2, 6))
+                        dao.saveDismissal(RecentTitleDismissal("other", false, 1, 6))
+                        scope
+                    }
+                val restored = sessions.reopen()
+                KirokuDatabase.open(context, name).use { db ->
+                    val history = RoomRecentTitles({ db }, restored) { throw AssertionError(it) }
+                    val dao = db.recentTitles()
+                    val sweep = launch { history.sweepRetired { true } }
+                    try {
+                        withTimeout(5_000) {
+                            while (dao.dismissedThrough("other", false, 1) != null) delay(20)
+                        }
+                    } finally {
+                        sweep.cancelAndJoin()
+                    }
+                    assertEquals(2L, db.rows("recent_title_dismissal"))
+                    val manga = RecentTitle(RecentTitleId.Manga(1), Titles("Manga"), true)
+                    history.record(scope, manga, 4)
+                    history.record(scope, anime(1, "Anime"), 5)
+                    assertEquals(emptyList<RecentTitle>(), history.titles(scope))
+                    history.record(scope, manga, 5)
+                    assertEquals(listOf(manga), history.titles(scope))
+                    for (id in 7L..9L) {
+                        history.record(scope, anime(id, "Anime $id"), checkNotNull(history.reserveVisit(scope)))
+                    }
+                    assertEquals(5L, dao.evictedThrough())
+                    assertEquals(1L, db.rows("recent_title_dismissal"))
+                    assertEquals(6L, dao.dismissedThrough(scope.key, true, 2))
+                    restored.signOutIfCurrent(scope.owner) { history.clear(requireNotNull(scope.owner)) }
+                    assertEquals(0L, db.rows("recent_title_dismissal"))
+                }
+            } finally {
+                sessions.close()
+                context.deleteDatabase(name)
+            }
+        }
+
+    @Test
     fun `the three most recent mixed visits stay after earlier visits are evicted`() =
         runBlocking {
             val sessions = SessionFixture(folder.root)

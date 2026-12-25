@@ -3,6 +3,8 @@ package io.github.kauri_off.kiroku.data.db
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.util.Log
+import androidx.sqlite.driver.AndroidSQLiteDriver
+import androidx.sqlite.execSQL
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.kauri_off.kiroku.core.airing.AiringSchedule
 import io.github.kauri_off.kiroku.core.airing.ScheduledEpisode
@@ -188,16 +190,43 @@ class MigrationOnDeviceTest {
                 database.tables().associateWith { database.rows(it) }
             }
 
+        migrate()
+
+        raw(file) { migrated ->
+            assertEquals(KirokuDatabase.VERSION, migrated.version)
+            for ((table, rows) in before) assertEquals(table, rows, migrated.rows(table).map { it.take(rows.firstOrNull()?.size ?: 0) })
+        }
+    }
+
+    @Test
+    fun version_13_overflow_creates_a_global_sequence_when_none_exists() {
+        val file = written("kiroku-$RECORD_VERSION.db")
+        AndroidSQLiteDriver().open(file.path).use { connection ->
+            for (migration in KirokuDatabase.migrations) {
+                if (migration.startVersion in RECORD_VERSION until 13) migration.migrate(connection)
+            }
+            connection.execSQL(
+                "INSERT INTO recent_title (visit, owner, manga, title_id, romaji) VALUES " +
+                    "(1, 'owner', 1, 2, 'F'), (2, 'owner', 0, 1, 'A'), (4, 'owner', 1, 1, 'B'), " +
+                    "(5, 'owner', 0, 2, 'C'), (6, 'owner', 0, 3, 'D'), (9, 'guest', 0, 4, 'E')",
+            )
+            connection.execSQL("PRAGMA user_version = 13")
+        }
+
+        migrate()
+
+        raw(file) { migrated ->
+            assertEquals(listOf(4L, 5L, 6L, 9L), migrated.rows("recent_title").map { it.first() })
+            assertEquals(listOf(0L, 9L, 2L), migrated.rows("recent_visit_sequence").single())
+        }
+    }
+
+    private fun migrate() {
         val database = KirokuDatabase.open(context, name)
         try {
             runBlocking { RoomAiringStore(database, Dispatchers.IO) { throw it }.read() }
         } finally {
             database.close()
-        }
-
-        raw(file) { migrated ->
-            assertEquals(KirokuDatabase.VERSION, migrated.version)
-            for ((table, rows) in before) assertEquals(table, rows, migrated.rows(table).map { it.take(rows.firstOrNull()?.size ?: 0) })
         }
     }
 
