@@ -4,7 +4,9 @@ scripts=$(cd "$(dirname "$0")" && pwd)
 repo=$(mktemp -d)
 trap 'rm -rf "$repo"' EXIT
 cd "$repo"
-export GIT_CONFIG_GLOBAL=/dev/null
+git_env=$(git rev-parse --local-env-vars)
+while read -r name; do unset "$name"; done <<< "$git_env"
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 git init -q
 if "$scripts/check-recordings" 2>/dev/null; then
   echo "Accepted an empty index"
@@ -27,9 +29,9 @@ expect() {
   fi
 }
 
-mkdir -p docs .github data/src/test/resources/{mal,tenrai,anilist}/recorded
+mkdir -p docs/assets .github data/src/test/resources/{mal,tenrai,anilist}/recorded
 touch data/src/test/resources/{mal,tenrai,anilist}/recorded/public.200.json
-touch code.kt docs/guide .github/config
+touch code.kt docs/guide.md .github/config
 commit
 base=$(git rev-parse HEAD)
 "$scripts/check-recordings"
@@ -49,8 +51,8 @@ touch docs/untracked.200.txt
 (cd docs && "$scripts/check-recordings")
 rm docs/untracked.200.txt
 
-git mv docs/guide $'docs/a\nb'
-touch LICENSE README.md
+git mv docs/guide.md $'docs/a\nb.md'
+touch LICENSE README.md docs/assets/banner.png
 commit
 docs=$(git rev-parse HEAD)
 expect push "$base" true
@@ -60,18 +62,18 @@ expect push 0000000000000000000000000000000000000000 false
 expect push 1111111111111111111111111111111111111111 false
 expect pull_request "$base" false
 
-git mv code.kt docs/code
+git mv code.kt docs/code.md
 commit
 expect push "$docs" false
-git mv docs/code code.kt
+git mv docs/code.md code.kt
 commit
 expect push "$(git rev-parse HEAD^)" false
 rm code.kt
-touch docs/more
+touch docs/more.md
 commit
 mixed=$(git rev-parse HEAD)
 expect push "$base" false
-touch docs/latest
+touch docs/latest.md
 commit
 expect push "$mixed" true
 expect push "$docs" false
@@ -87,6 +89,13 @@ expect pull_request "$base" false
 touch $'guide.md\nLICENSE'
 commit
 expect push "$merge" false
+
+for file in docs/Example.kt docs/assets/Example.kt docs/AndroidManifest.xml data/src/test/notes.md; do
+  mkdir -p "$(dirname "$file")"
+  touch "$file"
+  commit
+  expect push "$(git rev-parse HEAD^)" false
+done
 
 touch docs/removed.200.txt
 commit

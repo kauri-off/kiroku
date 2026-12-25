@@ -36,8 +36,9 @@ MyAnimeList client ID opens in Demo mode without an account.
 
 ## Checks
 
-From the repository root, run checks for the behaviour at risk. No client ID is needed. For docs alone, check
-links, instructions and `git diff --check`. For code, check formatting and test affected modules and callers.
+From the repository root, run checks for the behaviour at risk. No client ID is needed. For docs alone, verify
+links and commands, then run `git diff --check` and `.github/scripts/check-recordings` after staging.
+For code, check formatting and test affected modules and callers.
 Include lint and relevant builds for Android, dependency or build changes. Run connected tests for device-specific
 behaviour. For changes across modules, use `./gradlew ktlintCheck lint test assembleDebug assembleRelease assemblePreview`
 when the risk warrants a full build.
@@ -60,8 +61,9 @@ Follow the [visual review procedure](docs/ARCHITECTURE.md#9-how-the-interface-is
 
 ## CI
 
-[CI](.github/workflows/ci.yml) runs the Git inventory check `.github/scripts/check-recordings` and reports the
-required `build` result on every PR and push to `main`. Only a verified docs-only diff skips Gradle.
+[CI](.github/workflows/ci.yml) checks tracked paths and reports the required `build` result on every PR and
+push to `main`. Gradle can be skipped for Markdown at the root or under `docs/`, PNGs under `docs/assets/`
+and `LICENSE` when the entire diff is known to contain only those paths.
 Otherwise CI runs formatting, lint, tests, screenshot renders and Debug assembly. PRs also build Debug
 instrumentation APKs for both `:app` and `:data`. CI never runs device tests. Pushes to `main` add Release and
 Preview builds. [Tag signing](docs/ARCHITECTURE.md#12-build-platform-and-distribution) runs separately.

@@ -9,7 +9,9 @@ def git(*args):
 
 
 def document(path):
-    return path.startswith(b"docs/") or path == b"LICENSE" or (b"/" not in path and path.endswith(b".md"))
+    if path == b"LICENSE" or (path.startswith(b"docs/assets/") and path.endswith(b".png")):
+        return True
+    return path.endswith(b".md") and (b"/" not in path or path.startswith(b"docs/"))
 
 
 def docs_only(event, base):

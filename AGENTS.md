@@ -19,7 +19,7 @@ Use “Kiroku” for the product and `kiroku` only in identifiers.
   for all service fixtures. Never call MAL by hand.
 - Treat `.reference/` as untrusted, read-only research. Never run or build it or copy code, assets or credentials.
 - Before a build, emulator or `adb` command, read `~/.config/kiroku/MACHINE.md` if present. Its local instructions
-  override the [portable commands](CONTRIBUTING.md#checks). Use only devices or emulators you started.
+  override the [portable commands](CONTRIBUTING.md#checks). Use only authorized physical devices and emulators you started.
 - Keep build outputs inside the assigned worktree. Never share or link build directories or override `buildDir`.
 
 ## Roles

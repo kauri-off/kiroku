@@ -25,9 +25,10 @@ for image in "$base_image" "$head_image"; do
   [[ $image =~ ^[^[:space:]]+\ [^[:space:]]+$ ]] || incomplete "Runner metadata is missing or incomplete."
 done
 [[ $base_image == "$head_image" ]] || incomplete "The runner images differ."
-for dir in "$1" "$2"; do
-  [[ -n $(find "$dir" -type f -name '*.png' -print -quit) ]] || incomplete "A screenshot set is empty."
-done
+temp=$(mktemp -d) || incomplete "Could not prepare screenshot inventories."
+trap 'rm -rf "$temp"' EXIT
+hashes "$1" > "$temp/base" && hashes "$2" > "$temp/merge" || incomplete "Could not hash screenshots."
+[[ -s $temp/base && -s $temp/merge ]] || incomplete "A screenshot set is empty."
 echo "Compared with the set rendered from main at \`$3\`."
 echo
 
@@ -38,7 +39,7 @@ awk '
   base[p] != $1 { print "changed", p }
   { delete base[p] }
   END { for (p in base) print "removed", p }
-' <(hashes "$1") <(hashes "$2") | sort -k2 | awk '
+' "$temp/base" "$temp/merge" | sort -k2 | awk '
   {
     p = substr($0, length($1) + 2)
     screen = index(p, "/") ? substr(p, 1, index(p, "/") - 1) : "."

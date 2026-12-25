@@ -55,6 +55,12 @@ refuse "an unchanged image" 'list/content__en-light.png'
 refuse "an unchanged screen" '| search |'
 refuse "a file that is not an image" '| title |'
 
+mkdir "$T/bin"
+printf '#!/bin/sh\nexit 1\n' > "$T/bin/sha256sum"
+chmod +x "$T/bin/sha256sum"
+PATH="$T/bin:$PATH" check "hashing failed" 'Could not hash screenshots.'
+PATH="$T/bin:$PATH" refuse "hashing failed" 'No image differs.'
+
 set_of pr "$merge"
 rm "$T/pr/search/content__en-light.png"
 printf e > "$T/pr/search/empty__en-light.png"
