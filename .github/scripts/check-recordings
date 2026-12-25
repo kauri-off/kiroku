@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+import os
+import re
+import subprocess
+import sys
+
+public = {
+    b"data/src/test/resources/anilist/recorded",
+    b"data/src/test/resources/mal/recorded",
+    b"data/src/test/resources/tenrai/recorded",
+}
+
+tracked = subprocess.check_output(["git", "ls-files", "-z", "--full-name", "--", ":/"])
+if not tracked:
+    sys.exit("No tracked paths found")
+failed = False
+for path in tracked.split(b"\0"):
+    directory, _, name = path.rpartition(b"/")
+    if directory not in public and re.search(rb"\.[0-9]{3}\.(json|txt)\Z", name, re.I):
+        print(f"Recording outside public fixtures: {ascii(os.fsdecode(path))}", file=sys.stderr)
+        failed = True
+sys.exit(int(failed))

@@ -1,29 +1,44 @@
-#!/usr/bin/env bash
-# Tests jobs-passed on made-up results.
-set -uo pipefail
-SRC=$(cd "$(dirname "$0")" && pwd)
-fails=0
+#!/usr/bin/env python3
+import json
+import subprocess
+from pathlib import Path
 
-check() {
-  local event=$1 needs=$2 status=$3 out=$4 got rc
-  got=$("$SRC/jobs-passed" "$event" <<< "$needs" 2> /dev/null)
-  rc=$?
-  if [[ $rc != "$status" || $got != "$out" ]]; then
-    echo "FAIL: $event $needs: exit $rc, '$got'; expected exit $status, '$out'"
-    fails=$((fails + 1))
-  fi
-}
+script = Path(__file__).with_name("jobs-passed")
 
-all() { printf '{"tools":{"result":"%s"},"tests":{"result":"%s"},"screenshots":{"result":"%s"},"release":{"result":"%s"}}' "$@"; }
 
-check pull_request "$(all success success success skipped)" 0 ""
-check push "$(all success success success success)" 0 ""
-check push "$(all success success success skipped)" 1 "release skipped"
-check pull_request "$(all success success skipped skipped)" 1 "screenshots skipped"
-check pull_request "$(all success cancelled success skipped)" 1 "tests cancelled"
-check pull_request "$(all failure success success failure)" 1 "tools failure, release failure"
-check pull_request "$(all success success success cancelled)" 1 "release cancelled"
-check pull_request "not json" 2 ""
+def check(event, needs, status=1, output=None):
+    data = needs if isinstance(needs, str) else json.dumps(needs)
+    result = subprocess.run([script, event], input=data, capture_output=True, text=True)
+    if result.returncode != status or (output is not None and result.stdout.strip() != output):
+        raise SystemExit(f"{event} {data}: expected {status} {output}, got {result}")
 
-if ((fails)); then exit 1; fi
-echo "jobs-passed: all cases pass"
+
+for event, docs, build, release in (
+    ("push", "false", "success", "success"),
+    ("pull_request", "false", "success", "skipped"),
+    ("push", "true", "skipped", "skipped"),
+    ("pull_request", "true", "skipped", "skipped"),
+):
+    needs = {
+        "tools": {"result": "success", "outputs": {"docs_only": docs}},
+        "tests": {"result": build},
+        "screenshots": {"result": build},
+        "release": {"result": release},
+    }
+    check(event, needs, 0, "")
+    for job, info in needs.items():
+        check(event, {key: value for key, value in needs.items() if key != job})
+        check(event, needs | {job: {}})
+        for result in ("success", "skipped", "failure", "cancelled", "unknown"):
+            if result != info["result"]:
+                check(event, needs | {job: info | {"result": result}}, 1, f"{job} {result}")
+
+check("push", "not json", 2)
+check("push", "", 2)
+check("other", needs, 2)
+check("push", needs | {"other": {"result": "success"}})
+check("push", needs | {"tools": {"result": "success"}})
+check("push", needs | {"tools": {"result": "success", "outputs": {"docs_only": "yes"}}})
+check("push", needs | {"tests": {"result": "failure"}, "release": {"result": "cancelled"}}, 1,
+      "tests failure, release cancelled")
+print("jobs-passed: all cases pass")

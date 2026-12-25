@@ -12,7 +12,9 @@ for root in sys.argv[1:]:
     for path in glob.glob(os.path.join(root, "*/build/test-results/*/TEST-*.xml")):
         suite = ET.parse(path).getroot()
         module = os.path.relpath(path, root).split(os.sep)[0]
-        classes.append((float(suite.get("time", 0)), module, suite.get("name", "?"), int(suite.get("tests", 0))))
+        tests = int(suite.get("tests", 0))
+        skipped = int(suite.get("skipped", 0))
+        classes.append((float(suite.get("time", 0)), module, suite.get("name", "?"), tests - skipped, skipped))
 
 print("### Test time by class")
 print()
@@ -21,11 +23,14 @@ if not classes:
     sys.exit(0)
 for module in sorted({c[1] for c in classes}):
     own = [c for c in classes if c[1] == module]
-    print(f"- `:{module}`: {len(own)} classes, {sum(c[3] for c in own)} tests, {sum(c[0] for c in own):.0f} s")
+    executed = sum(c[3] for c in own)
+    skipped = sum(c[4] for c in own)
+    label = "class" if len(own) == 1 else "classes"
+    print(f"- `:{module}`: {len(own)} {label}, {executed} executed, {skipped} skipped, {sum(c[0] for c in own):.0f} s")
 print()
-print("| Seconds | Class | Tests |")
-print("|---:|---|---:|")
-for time, module, name, tests in sorted(classes, reverse=True)[:SLOWEST]:
-    print(f"| {time:.1f} | `:{module}` {name.rsplit('.', 1)[-1]} | {tests} |")
+print("| Seconds | Class | Executed | Skipped |")
+print("|---:|---|---:|---:|")
+for time, module, name, executed, skipped in sorted(classes, reverse=True)[:SLOWEST]:
+    print(f"| {time:.1f} | `:{module}` {name.rsplit('.', 1)[-1]} | {executed} | {skipped} |")
 print()
 print("Every class's time is in the JUnit XML this job keeps as an artifact.")

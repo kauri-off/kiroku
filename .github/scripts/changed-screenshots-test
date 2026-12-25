@@ -5,6 +5,8 @@ SRC=$(cd "$(dirname "$0")" && pwd)
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 fails=0
+base=1111111111111111111111111111111111111111
+merge=2222222222222222222222222222222222222222
 
 set_of() {
   rm -rf "$T/$1"
@@ -20,7 +22,7 @@ set_of() {
 
 check() {
   local name=$1 want=$2 out
-  out=$("$SRC/changed-screenshots" "$T/main" "$T/pr")
+  out=$("$SRC/changed-screenshots" "$T/main" "$T/pr" "$base" "$merge")
   if ! grep -qF -- "$want" <<< "$out"; then
     echo "FAIL $name: no line \"$want\" in:"
     echo "$out"
@@ -30,7 +32,7 @@ check() {
 
 refuse() {
   local name=$1 want=$2 out
-  out=$("$SRC/changed-screenshots" "$T/main" "$T/pr")
+  out=$("$SRC/changed-screenshots" "$T/main" "$T/pr" "$base" "$merge")
   if grep -qF -- "$want" <<< "$out"; then
     echo "FAIL $name: \"$want\" in:"
     echo "$out"
@@ -38,9 +40,9 @@ refuse() {
   fi
 }
 
-set_of main 1111111
-set_of pr 2222222
-check "names main's commit" 'main at `1111111`'
+set_of main "$base"
+set_of pr "$merge"
+check "names main's commit" 'main at `1111111111111111111111111111111111111111`'
 check "nothing changed" 'No image differs.'
 refuse "nothing changed, no table" '| Screen |'
 refuse "same image, no note" 'runner images'
@@ -53,7 +55,7 @@ refuse "an unchanged image" 'list/content__en-light.png'
 refuse "an unchanged screen" '| search |'
 refuse "a file that is not an image" '| title |'
 
-set_of pr 2222222
+set_of pr "$merge"
 rm "$T/pr/search/content__en-light.png"
 printf e > "$T/pr/search/empty__en-light.png"
 mkdir -p "$T/pr/gallery"
@@ -64,18 +66,30 @@ check "names the added image" '- `search/empty__en-light.png`'
 check "names the removed image" '- `search/content__en-light.png`'
 refuse "an unchanged screen" '| list |'
 
-set_of pr 2222222
+set_of pr "$merge"
 printf 'ubuntu24 2\n' > "$T/pr/RUNNER_IMAGE"
-check "another runner image" '(`ubuntu24 1` and `ubuntu24 2`)'
+check "another runner image" 'Comparison incomplete. The runner images differ.'
+refuse "different runners" 'No image differs.'
+rm "$T/main/RUNNER_IMAGE" "$T/pr/RUNNER_IMAGE"
+check "both runner images missing" 'Runner metadata is missing'
+printf 'ubuntu24 \n' | tee "$T/main/RUNNER_IMAGE" > "$T/pr/RUNNER_IMAGE"
+check "runner version missing" 'Runner metadata is missing'
 
+set_of pr "$merge"
+set_of main "$merge"
+check "wrong commit" 'mismatched render for base'
+refuse "wrong commit" 'Compared with'
+set_of main "$base dirty"
+check "dirty base" 'mismatched render for base'
+set_of main "$base"
+rm "$T/pr/RENDERED_AT"
+check "unknown merge" 'mismatched render for merge'
+set_of pr "$merge"
+rm -r "$T/main/"*/
+check "empty set" 'A screenshot set is empty.'
+refuse "empty set" '| list |'
 rm -rf "$T/main"
-mkdir -p "$T/main"
-check "an empty set of main's" '| list | 0 | 2 | 0 |'
-
-if ! "$SRC/changed-screenshots" "$T/main" "$T/none" > /dev/null 2>&1; then :; else
-  echo "FAIL a missing directory is accepted"
-  fails=$((fails + 1))
-fi
+check "missing base" 'Missing or mismatched render for base'
 
 [[ $fails -eq 0 ]] && echo "changed-screenshots: all cases pass"
 exit $((fails > 0))

@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+import re
+import subprocess
+import sys
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args])
+
+
+def document(path):
+    return path.startswith(b"docs/") or path == b"LICENSE" or (b"/" not in path and path.endswith(b".md"))
+
+
+def docs_only(event, base):
+    if not re.fullmatch("[0-9a-f]{40}", base) or base == "0" * 40:
+        return False
+    if event == "pull_request":
+        parents = git("show", "-s", "--format=%P", "HEAD").split()
+        if len(parents) != 2 or parents[0] != base.encode():
+            return False
+    elif event == "push":
+        git("merge-base", "--is-ancestor", base, "HEAD")
+    else:
+        return False
+    paths = git("diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", base, "HEAD", "--")
+    return bool(paths) and all(document(path) for path in paths.removesuffix(b"\0").split(b"\0"))
+
+
+try:
+    skip = docs_only(*sys.argv[1:])
+except subprocess.CalledProcessError:
+    print("Diff unavailable, running the full build.", file=sys.stderr)
+    skip = False
+print("docs_only=true" if skip else "docs_only=false")

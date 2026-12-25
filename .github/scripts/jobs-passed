@@ -1,11 +1,32 @@
-#!/usr/bin/env bash
-# Usage: jobs-passed <event> < needs.json. Prints the jobs that did not pass and exits 1 if there are any; on a pull
-# request the release job alone may be skipped.
-set -uo pipefail
+#!/usr/bin/env python3
+import json
+import sys
 
-failed=$(jq -r --arg event "$1" '
-  to_entries
-  | map(select(.value.result != "success" and (.key != "release" or $event != "pull_request" or .value.result != "skipped")))
-  | map("\(.key) \(.value.result)")
-  | join(", ")') || exit 2
-[[ -z $failed ]] || { echo "$failed"; exit 1; }
+event = sys.argv[1]
+try:
+    needs = json.load(sys.stdin)
+except ValueError:
+    sys.exit(2)
+
+if event not in ("pull_request", "push") or not isinstance(needs, dict):
+    sys.exit(2)
+if set(needs) != {"tools", "tests", "screenshots", "release"}:
+    sys.exit("Missing or unexpected job")
+
+docs = needs["tools"].get("outputs", {}).get("docs_only")
+expected = {
+    "tools": "success",
+    "tests": "skipped" if docs == "true" else "success",
+    "screenshots": "skipped" if docs == "true" else "success",
+    "release": "skipped" if docs == "true" or event == "pull_request" else "success",
+}
+failed = []
+for job, wanted in expected.items():
+    result = needs[job].get("result")
+    if result != wanted:
+        failed.append(f"{job} {result}")
+if docs not in ("true", "false"):
+    failed.append("invalid docs_only")
+if failed:
+    print(", ".join(failed))
+    sys.exit(1)

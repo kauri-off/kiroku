@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scripts=$(cd "$(dirname "$0")" && pwd)
+repo=$(mktemp -d)
+trap 'rm -rf "$repo"' EXIT
+cd "$repo"
+export GIT_CONFIG_GLOBAL=/dev/null
+git init -q
+if "$scripts/check-recordings" 2>/dev/null; then
+  echo "Accepted an empty index"
+  exit 1
+fi
+git config user.name test
+git config user.email test@example.org
+
+commit() {
+  git add -A
+  git commit -qm test
+}
+
+expect() {
+  local actual
+  actual=$("$scripts/docs-only" "$1" "$2" 2>/dev/null)
+  if [[ $actual != "docs_only=$3" ]]; then
+    echo "Expected docs_only=$3 for $1 $2, got $actual"
+    exit 1
+  fi
+}
+
+mkdir -p docs .github data/src/test/resources/{mal,tenrai,anilist}/recorded
+touch data/src/test/resources/{mal,tenrai,anilist}/recorded/public.200.json
+touch code.kt docs/guide .github/config
+commit
+base=$(git rev-parse HEAD)
+"$scripts/check-recordings"
+mkdir -p data/src/test/resources/mal/{recorded/sub,recorded-copy} other/recorded
+for file in docs/removed.200.txt 'mixed case.404.JSON' $'docs/a\n::error::b.000.json' \
+  $'\xff\t.999.txt' other/recorded/value.201.txt data/src/test/resources/mal/{recorded/sub,recorded-copy}/a.200.json; do
+  touch "$file"
+  git add -- "$file"
+  if "$scripts/check-recordings" 2> error || ! grep -q '^Recording outside public fixtures:' error; then
+    echo "Missed a tracked recording"
+    exit 1
+  fi
+  git rm -qf -- "$file"
+done
+rm error
+touch docs/untracked.200.txt
+(cd docs && "$scripts/check-recordings")
+rm docs/untracked.200.txt
+
+git mv docs/guide $'docs/a\nb'
+touch LICENSE README.md
+commit
+docs=$(git rev-parse HEAD)
+expect push "$base" true
+expect push "$docs" false
+expect push '' false
+expect push 0000000000000000000000000000000000000000 false
+expect push 1111111111111111111111111111111111111111 false
+expect pull_request "$base" false
+
+git mv code.kt docs/code
+commit
+expect push "$docs" false
+git mv docs/code code.kt
+commit
+expect push "$(git rev-parse HEAD^)" false
+rm code.kt
+touch docs/more
+commit
+mixed=$(git rev-parse HEAD)
+expect push "$base" false
+touch docs/latest
+commit
+expect push "$mixed" true
+expect push "$docs" false
+
+merge=$(git commit-tree "$docs^{tree}" -p "$base" -p "$mixed" -m test)
+git switch --detach -q "$merge"
+expect pull_request "$base" true
+expect pull_request "$mixed" false
+merge=$(git commit-tree "$mixed^{tree}" -p "$base" -p "$docs" -m test)
+git switch --detach -q "$merge"
+expect pull_request "$base" false
+
+touch $'guide.md\nLICENSE'
+commit
+expect push "$merge" false
+
+touch docs/removed.200.txt
+commit
+git sparse-checkout set .github
+[[ ! -e docs/removed.200.txt ]]
+if "$scripts/check-recordings" 2> error || ! grep -q 'docs/removed.200.txt' error; then
+  echo "Sparse checkout missed a tracked recording"
+  exit 1
+fi
+
+echo "paths: all cases pass"
