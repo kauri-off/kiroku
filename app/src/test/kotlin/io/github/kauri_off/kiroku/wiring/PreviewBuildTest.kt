@@ -1,6 +1,7 @@
 package io.github.kauri_off.kiroku.wiring
 
 import io.github.kauri_off.kiroku.rules.projectDir
+import io.github.kauri_off.kiroku.rules.ruleModules
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import java.io.File
@@ -32,7 +33,7 @@ class PreviewBuildTest {
     // A permission, a query or an attribute of the application would change the preview build beyond its components.
     @Test
     fun `the debug manifest holds an application alone, and nothing else for any build that is not release`() {
-        val manifests = modules().flatMap { module -> listOf("debug", "preview").map { File(module, "src/$it/AndroidManifest.xml") } }
+        val manifests = ruleModules().flatMap { module -> listOf("debug", "preview").map { File(module, "src/$it/AndroidManifest.xml") } }
         assertEquals(listOf(debugManifest), manifests.filter { it.isFile })
         val root = debugRoot()
         assertEquals(listOf("xmlns:android"), root.attributes.let { a -> (0 until a.length).map { a.item(it).nodeName } })
@@ -66,22 +67,15 @@ class PreviewBuildTest {
     // So isDebuggable or any other setting reaches the preview build only through its own listed block.
     @Test
     fun `the build types are set only in their own blocks`() {
-        val files = modules().map { File(it, "build.gradle.kts") }.filter { it.isFile }
+        val files = ruleModules().map { File(it, "build.gradle.kts") }.filter { it.isFile }
         val outside = files.flatMap { it.readLines() }.filter { Regex("""\bbuildTypes\s*\.""").containsMatchIn(it) }
         assertEquals(emptyList<String>(), outside)
         assertEquals(buildTypes, buildLines(blockOf = "buildTypes {"))
     }
 
-    private fun modules() =
-        projectDir
-            .listFiles()
-            .orEmpty()
-            .filter { File(it, "src").isDirectory }
-            .sortedBy { it.name }
-
     // Each code line with the preview blocks around it, or [blockOf]'s direct children.
     private fun buildLines(blockOf: String? = null): List<String> =
-        modules().filter { File(it, "build.gradle.kts").isFile }.flatMap { module ->
+        ruleModules().filter { File(it, "build.gradle.kts").isFile }.flatMap { module ->
             val lines = File(module, "build.gradle.kts").readLines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("//") }
             val found = mutableListOf<String>()
             val open = ArrayDeque<Pair<String, Int>>()

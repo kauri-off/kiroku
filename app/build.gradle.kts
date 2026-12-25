@@ -189,17 +189,20 @@ dependencies {
     androidTestImplementation(libs.androidx.test.runner)
 }
 
+val ruleModules = rootProject.subprojects.map { it.projectDir.relativeTo(rootDir).invariantSeparatorsPath }.sorted()
 val ruleSources =
     fileTree(rootDir) {
         include("**/*.kt")
-        for (module in rootProject.subprojects.map { it.name } + "gradle") {
+        for (module in ruleModules + "gradle") {
             include("$module/**/*.kts", "$module/**/*.xml", "$module/**/*.toml")
         }
+        include("app/src/main/res/**", "app/src/debug/res/**")
         include("data/src/test/resources/anilist/recorded/airing_weekly.200.json")
         exclude("**/build/**", "**/.*/**")
     }
 
 tasks.withType<Test>().configureEach {
+    systemProperty("kiroku.ruleModules", ruleModules.joinToString(File.pathSeparator))
     inputs.files(ruleSources).withPropertyName("ruleSources").withPathSensitivity(PathSensitivity.RELATIVE)
 }
 
