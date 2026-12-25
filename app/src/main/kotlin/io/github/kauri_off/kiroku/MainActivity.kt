@@ -24,6 +24,7 @@ import io.github.kauri_off.kiroku.shell.destination
 import io.github.kauri_off.kiroku.shell.discardUnreadableComposeState
 import io.github.kauri_off.kiroku.shell.linkedPage
 import io.github.kauri_off.kiroku.shell.rememberShellNavigator
+import io.github.kauri_off.kiroku.shell.shellViewModel
 import io.github.kauri_off.kiroku.wiring.appGraph
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -62,13 +63,22 @@ class MainActivity : ComponentActivity() {
                         if (ready) showShell = true
                     }
                 } else {
-                    val start = remember { links?.link?.value }
+                    val shell = shellViewModel(graph)
+                    val editing = shell.mangaEditing
+                    val (start, editorInstance) =
+                        remember {
+                            val editor = editing?.state?.value?.open
+                            val link = links?.link?.value?.takeIf { editor?.form?.mayLeave != false }
+                            link to editor?.instance
+                        }
                     val destination = display?.startupTab?.destination ?: Destination.List
                     val navigator = rememberShellNavigator(start?.let { linkedPage(it.link) }, navigation, destination)
                     SideEffect {
-                        if (start != null && navigation.navigator === navigator) links?.taken(start)
+                        if (start != null && navigation.navigator === navigator && links?.taken(start) == true) {
+                            if (editorInstance != null) editing?.dismissPresentation(editorInstance)
+                        }
                     }
-                    AppRoute(graph, navigator, links = links.takeIf { navigation.navigator === navigator })
+                    AppRoute(graph, navigator, links = links.takeIf { navigation.navigator === navigator }, shell = shell)
                     AskForNotifications(graph.session)
                 }
             }

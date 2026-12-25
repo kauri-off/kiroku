@@ -102,6 +102,8 @@ class StartedByUnavailableMangaLinkApplication : StartedByMangaLinkApplication()
 
 open class StartedByOwnedMangaLinkApplication : StartedByMangaLinkApplication() {
     internal open val personalManga by lazy { MangaAddRouteList(test.clock) }
+    var listCompositions = 0
+        private set
 
     override val graph: AppGraph by lazy {
         object : AppGraph by test {
@@ -121,7 +123,8 @@ open class StartedByOwnedMangaLinkApplication : StartedByMangaLinkApplication() 
                     ) = if (canDispatch()) stored(id, owner) else null
                 }
             override val mangaListEditor = personalManga
-            override val mangaList = personalManga
+            override val mangaList
+                get() = personalManga.also { listCompositions++ }
         }
     }
 }
@@ -143,6 +146,7 @@ internal class MangaAddRouteList(
     var addReadBackError: DataError? = null
     private var dirty = false
     var allowRead = CompletableDeferred(Unit)
+    var editAnswer: CompletableDeferred<MangaListEditResult>? = null
     val membershipReads = mutableListOf<SignInId>()
     val additions = mutableListOf<Pair<SignInId, MangaId>>()
 
@@ -186,7 +190,7 @@ internal class MangaAddRouteList(
         id: MangaId,
         changes: MangaListEdit,
         retryFrom: MangaListEntry?,
-    ) = error("Unexpected edit")
+    ) = checkNotNull(editAnswer).await()
 
     override suspend fun remove(
         owner: SignInId,

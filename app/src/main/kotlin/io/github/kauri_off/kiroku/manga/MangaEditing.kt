@@ -5,6 +5,7 @@ import androidx.navigation3.runtime.NavKey
 import io.github.kauri_off.kiroku.R
 import io.github.kauri_off.kiroku.core.error.DataError
 import io.github.kauri_off.kiroku.core.error.Outcome
+import io.github.kauri_off.kiroku.core.link.Link
 import io.github.kauri_off.kiroku.core.model.MangaId
 import io.github.kauri_off.kiroku.core.model.MangaListEntry
 import io.github.kauri_off.kiroku.core.model.MangaListSnapshot
@@ -58,6 +59,7 @@ internal data class OpenMangaEditor(
     val baseline: MangaListEntry,
     val form: MangaEditSheetState,
     val origin: MangaEditOrigin?,
+    val linkAfterDiscard: Link? = null,
 )
 
 internal data class MangaEditingState(
@@ -399,6 +401,20 @@ internal class MangaEditing(
         if (instance == null || mutable.value.open?.instance == instance) mutable.value = mutable.value.copy(open = null)
     }
 
+    fun leaveForLink(
+        link: Link,
+        origin: MangaEditOrigin,
+    ): Boolean {
+        val current = mutable.value.open ?: return true
+        if (current.origin != origin || current.form.mayLeave) {
+            dismissPresentation()
+            return true
+        }
+        val form = current.form.after(MangaEditSheetEvent.DismissAsked)
+        mutable.value = mutable.value.copy(open = current.copy(form = form, linkAfterDiscard = link))
+        return false
+    }
+
     fun open(
         owner: SignInId,
         id: MangaId,
@@ -420,10 +436,16 @@ internal class MangaEditing(
     fun event(
         open: OpenMangaEditor,
         event: MangaEditSheetEvent,
+        takePendingLink: () -> Link? = { null },
+        openLink: (Link) -> Unit = {},
     ) {
         val current = mutable.value.open?.takeIf { it.instance == open.instance && it.owner == mutable.value.owner } ?: return
         when (event) {
-            MangaEditSheetEvent.Dismissed -> dismissPresentation()
+            MangaEditSheetEvent.Dismissed -> {
+                if (!current.form.mayLeave) return
+                dismissPresentation()
+                current.linkAfterDiscard?.let(openLink)
+            }
             MangaEditSheetEvent.StartOver -> {
                 val failed = current.form.submission as? MangaEditSubmission.Failed
                 val op = operations[current.baseline.id]?.takeIf { failed?.canStartOver == true } ?: return
@@ -456,7 +478,12 @@ internal class MangaEditing(
                     -> recover(op)
                 }
             }
-            else -> mutable.value = mutable.value.copy(open = current.copy(form = current.form.after(event)))
+            else -> {
+                val form = current.form.after(event)
+                val pending = if (current.form.confirmDiscard && !form.confirmDiscard) takePendingLink() else null
+                val link = (pending ?: current.linkAfterDiscard).takeIf { form.confirmDiscard || form.closing }
+                mutable.value = mutable.value.copy(open = current.copy(form = form, linkAfterDiscard = link))
+            }
         }
     }
 

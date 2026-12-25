@@ -33,6 +33,7 @@ import io.github.kauri_off.kiroku.list.UserListRoute
 import io.github.kauri_off.kiroku.manga.LocalMangaEditOrigin
 import io.github.kauri_off.kiroku.manga.LocalMangaEditing
 import io.github.kauri_off.kiroku.manga.MangaEditOrigin
+import io.github.kauri_off.kiroku.manga.MangaEditing
 import io.github.kauri_off.kiroku.manga.MangaTitleKey
 import io.github.kauri_off.kiroku.manga.MangaTitleRoute
 import io.github.kauri_off.kiroku.manga.MangaTitleSummary
@@ -81,6 +82,10 @@ import io.github.kauri_off.kiroku.wiring.AppGraph
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
 
+@Composable
+internal fun shellViewModel(graph: AppGraph): ShellViewModel =
+    viewModel { ShellViewModel(graph.list, graph.mangaListEditor, graph.session.observeSession()) }
+
 // The app: the shell over the screens built so far, with the messages that outlive the screen that posted them.
 @Composable
 fun AppRoute(
@@ -88,8 +93,8 @@ fun AppRoute(
     navigator: ShellNavigator = rememberShellNavigator(),
     snackbars: SnackbarHostState = remember { SnackbarHostState() },
     links: AppLinks? = null,
+    shell: ShellViewModel = shellViewModel(graph),
 ) {
-    val shell = viewModel { ShellViewModel(graph.list, graph.mangaListEditor, graph.session.observeSession()) }
     val messages = shell.messages
     val profiles = viewModel { OpenedProfiles(graph.preferences) }
     val covers = remember { MessageCovers() }
@@ -140,7 +145,7 @@ fun AppRoute(
         if (!same && !navigator.mangaEditOrigin().inMangaList) navigator.open(MangaTitleKey(request.id.value))
         mangaEditing.open(request.owner, request.id, request.title, navigator.mangaEditOrigin(), request.totals)
     }
-    if (links != null) LinkTurns(links, navigator) { mangaEditing?.dismissPresentation() }
+    if (links != null) LinkTurns(links, navigator, mangaEditing)
     val origin = navigator.mangaEditOrigin()
     CompositionLocalProvider(
         LocalMessageCovers provides covers,
@@ -157,7 +162,12 @@ fun AppRoute(
             val open = presentation?.takeIf { session == Session.SignedIn(it.owner) && it.origin == origin }
             if (open != null) {
                 key(open.instance) {
-                    MangaEditSheet(open.form) { if (open.origin == navigator.mangaEditOrigin()) mangaEditing.event(open, it) }
+                    MangaEditSheet(open.form) { event ->
+                        if (open.origin != navigator.mangaEditOrigin()) return@MangaEditSheet
+                        mangaEditing.event(open, event, takePendingLink = { links?.takeLatest() }) { link ->
+                            if (links?.link?.value == null) navigator.openLink(link)
+                        }
+                    }
                 }
             }
         }
@@ -207,15 +217,14 @@ private fun TitleKey?.matches(
 private fun LinkTurns(
     links: AppLinks,
     navigator: ShellNavigator,
-    beforeOpening: () -> Unit,
+    editing: MangaEditing?,
 ) {
     val link by links.link.collectAsScreenState()
     LaunchedEffect(link) {
-        link?.takeIf { it == links.link.value }?.let {
-            beforeOpening()
-            navigator.openLink(it.link)
-            links.taken(it)
-        }
+        val incoming = link ?: return@LaunchedEffect
+        if (!links.taken(incoming)) return@LaunchedEffect
+        if (editing?.leaveForLink(incoming.link, navigator.mangaEditOrigin()) == false) return@LaunchedEffect
+        navigator.openLink(incoming.link)
     }
 }
 

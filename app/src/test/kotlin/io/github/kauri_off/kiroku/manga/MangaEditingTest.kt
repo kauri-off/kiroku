@@ -2,6 +2,7 @@ package io.github.kauri_off.kiroku.manga
 
 import io.github.kauri_off.kiroku.core.error.DataError
 import io.github.kauri_off.kiroku.core.error.Outcome
+import io.github.kauri_off.kiroku.core.link.Link
 import io.github.kauri_off.kiroku.core.model.MangaId
 import io.github.kauri_off.kiroku.core.model.MangaListEntry
 import io.github.kauri_off.kiroku.core.model.MangaListNumber
@@ -18,6 +19,8 @@ import io.github.kauri_off.kiroku.core.repository.readingStatus
 import io.github.kauri_off.kiroku.edit.MangaEditSheetEvent
 import io.github.kauri_off.kiroku.edit.MangaEditSubmission
 import io.github.kauri_off.kiroku.edit.MangaEditTotals
+import io.github.kauri_off.kiroku.shell.Destination
+import io.github.kauri_off.kiroku.shell.ListRoot
 import io.github.kauri_off.kiroku.shell.MangaChange
 import io.github.kauri_off.kiroku.shell.ShellMessage
 import io.github.kauri_off.kiroku.shell.ShellMessages
@@ -45,6 +48,7 @@ class MangaEditingTest {
     private val owner = SignInId("first")
     private val next = SignInId("second")
     private val entry = mangaEntry.copy(score = 8)
+    private val origin = MangaEditOrigin(Destination.List, ListRoot, generation = 0, inMangaList = true)
 
     private class Subject(
         val editing: MangaEditing,
@@ -128,9 +132,92 @@ class MangaEditingTest {
         val editing = MangaEditing(backgroundScope, backend, backend.sessions, messages)
         editing.watch()
         runCurrent()
-        editing.open(owner, entry.id, entry.titles.romaji)
+        editing.open(owner, entry.id, entry.titles.romaji, origin)
         return Subject(editing, messages)
     }
+
+    @Test
+    fun onlyTheConfirmedEditorsDismissalCanOpenTheLatestLinkOnce() =
+        runTest {
+            val backend = Backend()
+            val subject = start(backend)
+            val links = mutableListOf<Link>()
+            val latest = Link.MangaTitle(MangaId(99))
+            subject.event(MangaEditSheetEvent.ChaptersTyped(""))
+            subject.event(MangaEditSheetEvent.DismissAsked)
+            assertFalse(subject.editing.leaveForLink(Link.Profile("reader"), origin))
+            val first = subject.open
+            assertFalse(subject.editing.leaveForLink(latest, origin))
+            subject.editing.event(first, MangaEditSheetEvent.Dismissed, openLink = links::add)
+            assertTrue(subject.open.form.confirmDiscard)
+            assertTrue(links.isEmpty())
+            subject.editing.event(first, MangaEditSheetEvent.Discard)
+            val closing = subject.open
+            repeat(2) { subject.editing.event(closing, MangaEditSheetEvent.Dismissed, openLink = links::add) }
+            assertEquals(listOf(latest), links)
+            assertNull(subject.editing.state.value.open)
+            assertTrue(backend.sent.isEmpty())
+        }
+
+    @Test
+    fun aLinkDoesNotWaitForAnEditorLeftOnAnotherPageOrReviveItsPendingLink() =
+        runTest {
+            val subject = start(Backend())
+            subject.event(MangaEditSheetEvent.ScoreChosen(9))
+            assertFalse(subject.editing.leaveForLink(Link.Profile("reader"), origin))
+            val old = subject.open
+            assertTrue(subject.editing.leaveForLink(Link.MangaTitle(entry.id), origin.copy(generation = 1)))
+            assertNull(subject.editing.state.value.open)
+            subject.editing.open(owner, entry.id, entry.titles.romaji, origin)
+            subject.event(MangaEditSheetEvent.ScoreChosen(10))
+            subject.event(MangaEditSheetEvent.DismissAsked)
+            subject.editing.event(old, MangaEditSheetEvent.Discard, takePendingLink = { error("Took a newer link") })
+            subject.editing.event(old, MangaEditSheetEvent.KeepEditing, takePendingLink = { error("Took a newer link") })
+            subject.editing.event(old, MangaEditSheetEvent.Dismissed) { error("Opened a stale link") }
+            assertTrue(subject.open.form.confirmDiscard)
+            assertNull(subject.open.linkAfterDiscard)
+        }
+
+    @Test
+    fun aReplacementSessionCannotOpenALinkFromAClosingEditor() =
+        runTest {
+            val backend = Backend()
+            val subject = start(backend)
+            subject.event(MangaEditSheetEvent.ScoreChosen(9))
+            assertFalse(subject.editing.leaveForLink(Link.Profile("reader"), origin))
+            subject.event(MangaEditSheetEvent.Discard)
+            val closing = subject.open
+            backend.sessions.value = Session.SignedIn(next)
+            backend.cache.value = snapshot(next, entry)
+            runCurrent()
+            subject.editing.open(next, entry.id, entry.titles.romaji, origin)
+            subject.editing.event(closing, MangaEditSheetEvent.Dismissed) { error("Opened a former session's link") }
+            assertEquals(next, subject.open.owner)
+            assertNull(subject.open.linkAfterDiscard)
+        }
+
+    @Test
+    fun leavingForALinkPreservesASubmittedWriteAndItsRecovery() =
+        runTest {
+            val backend = Backend()
+            val subject = start(backend)
+            subject.event(MangaEditSheetEvent.ChaptersTyped("26"))
+            subject.save()
+            runCurrent()
+            assertTrue(subject.editing.leaveForLink(Link.Profile("reader"), origin))
+            val writing = subject.editing.state.value
+            assertNull(writing.open)
+            assertEquals(26, writing.pending[entry.id]?.chaptersRead)
+            backend.answer.complete(MangaListEditResult.Failed(DataError.Refused))
+            runCurrent()
+            val failure = checkNotNull(subject.messages.current.value)
+            assertEquals(ShellMessage.Text.CouldNotSave, failure.message.text)
+            subject.editing.open(owner, entry.id, entry.titles.romaji, origin)
+            assertTrue((subject.open.form.submission as MangaEditSubmission.Failed).canRetry)
+            assertEquals("26", subject.open.form.chapters)
+            assertTrue(subject.editing.leaveForLink(Link.MangaTitle(entry.id), origin))
+            assertEquals(1, backend.sent.size)
+        }
 
     @Test
     fun addRequiresReadableConfirmedAbsenceAndAStillActiveSignIn() =
