@@ -179,6 +179,21 @@ class KirokuDatabaseTest {
     }
 
     @Test
+    fun `upgrading title history at the limit does not create a sequence`() {
+        context.deleteDatabase(name)
+        val visits =
+            (1L..3L).map {
+                mapOf("visit" to it, "owner" to "owner", "manga" to 0L, "title_id" to it, "romaji" to "Synthetic title $it")
+            }
+        helper.createDatabase(13).use { it.insertNamed("recent_title", visits) }
+
+        helper.runMigrationsAndValidate(KirokuDatabase.VERSION, KirokuDatabase.migrations).use { connection ->
+            assertEquals(listOf(1L, 2L, 3L), connection.named("recent_title").map { it["visit"] })
+            assertTrue(connection.named("recent_visit_sequence").isEmpty())
+        }
+    }
+
+    @Test
     fun `upgrading title history keeps the latest three mixed visits of each owner`() {
         context.deleteDatabase(name)
         helper.createDatabase(13).use { connection ->

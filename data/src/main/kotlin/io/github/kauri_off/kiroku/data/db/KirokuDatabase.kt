@@ -165,7 +165,9 @@ abstract class KirokuDatabase : RoomDatabase() {
                     execSQL(
                         "INSERT OR REPLACE INTO recent_visit_sequence (id, last, evicted_through) " +
                             "SELECT 0, max(coalesce((SELECT last FROM recent_visit_sequence WHERE id = 0), 0), " +
-                            "(SELECT max(visit) FROM recent_title)), max(visit) FROM recent_title WHERE $overflow HAVING count(*) > 0",
+                            "(SELECT max(visit) FROM recent_title)), evicted_through " +
+                            "FROM (SELECT max(visit) AS evicted_through FROM recent_title WHERE $overflow) " +
+                            "WHERE evicted_through IS NOT NULL",
                     )
                     execSQL("DELETE FROM recent_title WHERE $overflow")
                     execSQL(
