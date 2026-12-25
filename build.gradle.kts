@@ -1,3 +1,4 @@
+import org.jlleitschuh.gradle.ktlint.tasks.BaseKtLintCheckTask
 import java.time.Duration
 
 buildscript {
@@ -29,6 +30,12 @@ val testSlot =
     gradle.sharedServices.registerIfAbsent("testSlot", TestSlot::class) {
         maxParallelUsages.set(1)
     }
+
+allprojects {
+    tasks.withType<BaseKtLintCheckTask>().configureEach {
+        inputs.property("ktlintProjectDir", projectDir.absolutePath)
+    }
+}
 
 subprojects {
     apply(plugin = "org.jlleitschuh.gradle.ktlint")
