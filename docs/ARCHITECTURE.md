@@ -563,13 +563,18 @@ that a stock component answers with motion of its own gets the frames image, wit
 
 ## 9. How the interface is decided
 
-Screen content and layout are decided in a review of the running app or the screenshots of section 11.2. No tracked text prescribes it: there is no list of what a screen must show,
-no limit on it and no scoring of layouts.
+Decide screen content and layout by reviewing the running app or [renders](#112-deterministic-screenshots-without-a-device).
+Keep layout prescriptions out of tracked text. Show one version within sections 6.2, 7, 8 and 10 and prepare
+alternatives only on request. Code and renders from `main` record accepted designs.
 
-An agent that builds or changes a screen builds one version, within the constraints of sections 6.2, 7, 8 and 10,
-and shows it for review. Prepare variants on request. Evaluate transitions and the back gesture on the installed app.
-
-The code and the screenshots rendered from `main` are the record of what was decided.
+- Compare matching cases and variants before and after the change on the same machine or identical CI runner
+  image. Verify both render stamps (section 11.2). Use the exact base commit for the proposed change or CI merge
+  commit. Skip comparison if that baseline is unavailable.
+- Inspect changed cases, including English, Russian and large text. Check accessibility (section 8.3), `__full`
+  captures for scrolling content, strips for horizontal lists and frames for motion (section 8.5). Evaluate
+  transitions and the back gesture on the installed app.
+- Report both SHAs, the output directory, what you inspected and any gaps. If a comparable baseline or other
+  evidence is unavailable, say what remains unverified. A successful render alone cannot establish visual approval.
 
 ## 10. Localisation
 
@@ -600,17 +605,15 @@ The code and the screenshots rendered from `main` are the record of what was dec
 
 ### 11.1 Tests and recorded responses
 
-- Every invariant of this document has a test that would fail if it were broken. Domain rules are plain JVM tests
-  in `:core`; everything else is tested without a device as far as possible, and the whole app runs on an emulator
-  once per milestone.
-- **Tests of MAL mappers run against responses recorded from the real API, never against shapes written from
-  memory.** An agent can neither read the client id nor sign in, so responses that need only the client id are
-  recorded by a build task that uses the id without printing it or any request header and is not part of any build
-  or check; responses requiring sign-in are recorded with the debug tool, with the token and client id removed.
-- **No fixture contains a real user's name, another personal value, a token or a client id.** The orchestrator
-  reads recorded files before they are committed. Private recordings stay outside all checkouts. Tests that require them are skipped when they are absent.
-- Nobody calls the MAL API by hand with the client id. AniList and Tenrai need no key, so an agent records their
-  responses itself.
+- Test each invariant so breaking it fails the test. Prefer observable behaviour over assertions about source
+  spelling. Test domain rules on the JVM in `:core` and use device tests where needed. Run the whole app on an
+  emulator once per milestone.
+- Test service mappers only with recorded responses. Never invent responses or call MAL by hand. For MAL requests
+  needing only a client ID, run `:data:recordMalAnswers` alone. It prints neither the ID nor request headers and
+  runs outside routine builds and checks. Agents cannot sign in. Use the debug recorder for signed-in responses and
+  remove the token and client ID. Agents can record keyless AniList and Tenrai responses directly.
+- Keep personal data, tokens and client IDs out of fixtures. The orchestrator reviews recordings before commit.
+  Keep private recordings outside all checkouts. Tests that require them are skipped when they are absent.
 - A debug-only entry point that is started over `adb` exists only in debug builds and cannot be started by another
   app on the device.
 
@@ -646,18 +649,15 @@ their sizes.
 - `ACCESSIBILITY.txt`: the result of the automatic check for small touch targets and unlabeled controls, which
   fails the render.
 
-`app/build/outputs/roborazzi/RENDERED_AT` holds the hash of the rendered commit and says "dirty" when the worktree had
-uncommitted changes. A render never comes from the build cache, and it deletes all earlier images.
+Verify that `app/build/outputs/roborazzi/RENDERED_AT` contains exactly the expected commit SHA without `dirty`.
+If missing, stale or dirty, [render again](../CONTRIBUTING.md#checks) from a clean checkout. Never edit the stamp.
+Renders bypass the build cache. Keep screenshots out of Git.
 
 **What an image cannot show.** Robolectric renders at density 2.0, where phones run at 2.625 or 3, so hairlines and
 sub-dp rounding differ. The status bar is always 24 dp, so a top padding written as 24 dp instead of the inset passes.
 The keyboard is a block of fixed height, without keys or suggestions. Text scales the way Compose scales it at font
 scales above 1.03, non-linearly, on every Android version. A looping animation is held at one frame, and a loop
 written by hand is not detected.
-
-Screenshots are build output and are not committed; CI uploads the full set,
-rendered from GitHub's merge commit. Fonts rasterise differently between operating systems, so images are compared
-only when rendered on the same machine.
 
 ## 12. Build, platform and distribution
 
@@ -668,10 +668,8 @@ only when rendered on the same machine.
   the underscore in the base package, and composable functions are exempt from the function-naming rule. Android
   Lint with the translation checks as errors; other warnings are not errors, because checks such as "newer version
   available" would fail the build whenever a library publishes a release.
-- **CI** (GitHub Actions, repository `kauri-off/kiroku`) runs on every pull request and push to `main` that changes
-  more than documents. Its workflow files say what it runs and keeps. What it builds for a pull request is built
-  without any secret. A pull request builds only the debug variant. The release and preview builds, with R8 and
-  their lint, run on the push to `main`, where a failure is fixed forward.
+- **[CI](../CONTRIBUTING.md#ci)** builds pull requests without secrets and uploads the full screenshot set when
+  it renders. Fix failures on `main` forward.
 - **Release and distribution.** A version tag builds the release APK, with code and resource shrinking and with
   the MAL client id (section 3.3) taken from the repository secret `MAL_CLIENT_ID`, which is not a signing
   secret, and attaches it to a GitHub Release, where Obtainium can install it and keep it up to date. The build
