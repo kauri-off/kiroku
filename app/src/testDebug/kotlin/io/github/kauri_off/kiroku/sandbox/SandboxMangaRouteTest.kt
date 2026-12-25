@@ -393,7 +393,7 @@ class SandboxMangaRouteTest {
     }
 
     @Test
-    fun `incoming links retire an unsubmitted draft and a removal confirmation`() {
+    fun `a manga link asks before discarding a draft even during removal confirmation`() {
         val account = signIn()
         openList()
         shows("Paper Observatory")
@@ -412,6 +412,9 @@ class SandboxMangaRouteTest {
                 shows("Remove Paper Observatory from your list?")
             }
             links.opened(lantern)
+            shows("Discard changes?")
+            compose.onNodeWithText("Remove Paper Observatory from your list?").assertDoesNotExist()
+            compose.onNodeWithText("Discard").performClick()
             shows("The Lantern District")
             awaitEditClosed()
             compose.onNodeWithText("Remove Paper Observatory from your list?").assertDoesNotExist()

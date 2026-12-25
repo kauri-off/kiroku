@@ -98,7 +98,7 @@ internal data class MangaEditSheetState(
             MangaEditSheetEvent.RestoreStatus -> if (editable && canRestoreStatus) copy(status = null) else this
             is MangaEditSheetEvent.ScoreChosen ->
                 if (editable && (event.score?.let { it in 0..10 } ?: (baseline.score == null))) copy(score = event.score) else this
-            MangaEditSheetEvent.DismissAsked -> if (mayLeave) this else copy(confirmDiscard = true)
+            MangaEditSheetEvent.DismissAsked -> if (mayLeave) this else copy(confirmDiscard = true, confirmRemove = false)
             MangaEditSheetEvent.RemoveAsked -> if (canRemove && editable) copy(confirmRemove = true) else this
             MangaEditSheetEvent.CancelRemove -> copy(confirmRemove = false)
             MangaEditSheetEvent.KeepEditing -> copy(confirmDiscard = false)

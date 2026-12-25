@@ -24,9 +24,7 @@ class AppLinks {
         pending.value = OpenedLink(link, serials.incrementAndGet())
     }
 
-    fun taken(link: OpenedLink) {
-        pending.compareAndSet(link, null)
-    }
+    fun taken(link: OpenedLink): Boolean = pending.compareAndSet(link, null)
 }
 
 // A process that takes links: the application.
