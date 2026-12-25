@@ -122,8 +122,15 @@ val ownerRecordings: String =
 
 val mangaMutationCapture = providers.gradleProperty("kiroku.mangaMutationCapture")
 val publicMangaReplay = providers.environmentVariable("KIROKU_PUBLIC_MANGA_REPLAY")
+val trackedPaths =
+    providers
+        .exec {
+            workingDir(rootDir)
+            commandLine("git", "ls-files", "-z")
+        }.standardOutput.asBytes
 
 tasks.withType<Test>().configureEach {
+    inputs.property("trackedPaths", trackedPaths)
     mangaMutationCapture.orNull?.let { path ->
         systemProperty("kiroku.mangaMutationCapture", path)
         inputs.files(file(path)).withPropertyName("kiroku.mangaMutationCapture")

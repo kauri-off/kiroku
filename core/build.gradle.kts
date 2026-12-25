@@ -126,4 +126,11 @@ val checkAndroidApi =
         report.set(layout.buildDirectory.file("reports/android-api.txt"))
     }
 
-tasks.named("test") { dependsOn(checkAndroidApi) }
+tasks.named<Test>("test") {
+    dependsOn(checkAndroidApi)
+    val ruleSources =
+        fileTree("src/main/kotlin/io/github/kauri_off/kiroku/core") {
+            include("airing/*.kt", "notify/*.kt", "user/*.kt", "repository/Repositories.kt")
+        }
+    inputs.files(ruleSources).withPropertyName("ruleSources").withPathSensitivity(PathSensitivity.RELATIVE)
+}

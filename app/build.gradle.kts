@@ -189,6 +189,20 @@ dependencies {
     androidTestImplementation(libs.androidx.test.runner)
 }
 
+val ruleSources =
+    fileTree(rootDir) {
+        include("**/*.kt")
+        for (module in rootProject.subprojects.map { it.name } + "gradle") {
+            include("$module/**/*.kts", "$module/**/*.xml", "$module/**/*.toml")
+        }
+        include("data/src/test/resources/anilist/recorded/airing_weekly.200.json")
+        exclude("**/build/**", "**/.*/**")
+    }
+
+tasks.withType<Test>().configureEach {
+    inputs.files(ruleSources).withPropertyName("ruleSources").withPathSensitivity(PathSensitivity.RELATIVE)
+}
+
 val screenshotsRecorded =
     objects.property<Boolean>().convention(
         providers.gradleProperty("roborazzi.test.record").map { it.toBoolean() }.orElse(false),
@@ -209,6 +223,7 @@ tasks.withType<Test>().matching { it.name == "testDebugUnitTest" }.configureEach
     // A render has a limit of its own, so the screens it adds do not use up the tests' limit.
     val testLimit = timeout.get()
     timeout.set(recorded.map { if (it) Duration.ofMinutes(30) else testLimit })
+    timeout.disallowChanges()
     doFirst {
         if (recorded.get()) {
             outputDir.get().asFile.deleteRecursively()

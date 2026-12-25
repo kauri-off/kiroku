@@ -958,22 +958,21 @@ class RoomMangaListTest {
     @Test
     fun `a first 401 with failed renewal goes no further than the refused patch`() =
         runBlocking {
-            val owner = signIn("replay")
-            val pages = OwnerRecordings.mangaPages()
-            OwnerRecordings.read("manga edit renewal refusal") {
-                val list = RoomMangaList({ database }, session, network.http, clock) { false }
-                for (page in pages) network.api.enqueue(answer(page.status, page.body))
-                val before = (list.refresh(owner) as Outcome.Success).value
-                sessions.answer = { TokenReply.NoAnswer(DataError.NoConnection) }
-                network.api.enqueue(answer(401, ""))
-                network.api.enqueue(answer(403, """{"error":"forbidden"}"""))
+            val owner = signIn("a")
+            val initial = entry()
+            response = { Outcome.Success(listOf(initial)) }
+            val before = repository().refresh(owner) as Outcome.Success
+            val list = RoomMangaList({ database }, session, network.http, clock) { false }
+            sessions.answer = { TokenReply.NoAnswer(DataError.NoConnection) }
+            network.api.enqueue(answer(401, ""))
+            network.api.enqueue(answer(403, """{"error":"forbidden"}"""))
 
-                val result = list.edit(owner, before.entries.first().id, MangaListEdit(score = 1))
-                check(result == MangaListEditResult.Failed(DataError.NoConnection))
-                check(list.stored(owner) == Outcome.Success(before))
-                check(network.api.requestCount == pages.size + 1)
-                check(sessions.grants.size == 1)
-            }
+            val result = list.edit(owner, initial.id, MangaListEdit(score = 1))
+            assertEquals(MangaListEditResult.Failed(DataError.NoConnection), result)
+            assertEquals(before, list.stored(owner))
+            assertEquals(1, network.api.requestCount)
+            assertEquals("PATCH", network.api.received().method)
+            assertEquals(1, sessions.grants.size)
         }
 
     @Test
