@@ -4,7 +4,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.State
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -63,16 +68,20 @@ fun ShellRoute(
     images: ImageLoader? = null,
     awaitingSession: Boolean = false,
 ) {
-    CompositionLocalProvider(routeImages(images), LocalAwaitingImageSession provides awaitingSession) {
-        ShellContent(navigator, snackbars, entries)
-    }
+    ShellContent(navigator, snackbars, entries, rememberUpdatedState(ImageSession(images, awaitingSession)))
 }
+
+private data class ImageSession(
+    val loader: ImageLoader?,
+    val awaiting: Boolean,
+)
 
 @Composable
 private fun ShellContent(
     navigator: ShellNavigator,
     snackbars: SnackbarHostState,
     entries: ShellEntries,
+    images: State<ImageSession>,
 ) {
     val decorators =
         listOf(
@@ -86,7 +95,7 @@ private fun ShellContent(
             val stack =
                 navigator.stackOf(destination).mapIndexed { depth, key ->
                     if (key is TitleKey && key.suggestionsOwner != null) suggestionsOwner = SignInId(key.suggestionsOwner)
-                    val entry = provider(key).scopedTo(key, destination, depth, navigator, suggestionsOwner)
+                    val entry = provider(key).scopedTo(key, destination, depth, navigator, images, suggestionsOwner)
                     if (key is BrowseKey && key.list == BrowseList.Suggestions) suggestionsOwner = key.owner?.let(::SignInId)
                     entry
                 }
@@ -136,6 +145,7 @@ private fun NavEntry<NavKey>.scopedTo(
     destination: Destination,
     depth: Int,
     navigator: ShellNavigator,
+    images: State<ImageSession>,
     suggestionsOwner: SignInId?,
 ): NavEntry<NavKey> {
     val entry = this
@@ -147,17 +157,16 @@ private fun NavEntry<NavKey>.scopedTo(
         val stack = navigator.stackOf(destination)
         val inStack = destination in navigator.visible && stack.getOrNull(depth) == key
         val onTop = inStack && navigator.visible.last() == destination && stack.lastIndex == depth
+        var displayed by remember { mutableStateOf(images.value) }
+        if (onTop) displayed = images.value
+        val waitForImages = displayed.awaiting && (suggestionsOwner != null || !key.hasPublicImages())
         CompositionLocalProvider(
             LocalOnTop provides onTop,
+            routeImages(displayed.loader),
+            LocalAwaitingImageSession provides waitForImages,
             LocalSuggestionsOwner provides suggestionsOwner,
         ) {
-            NoInputWhileLeaving(inStack) {
-                if (suggestionsOwner == null && key.hasPublicImages()) {
-                    CompositionLocalProvider(LocalAwaitingImageSession provides false) { entry.Content() }
-                } else {
-                    entry.Content()
-                }
-            }
+            NoInputWhileLeaving(inStack) { entry.Content() }
         }
     }
 }

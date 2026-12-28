@@ -4,9 +4,11 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
@@ -44,6 +46,7 @@ import io.github.kauri_off.kiroku.core.repository.RecentTitleScope
 import io.github.kauri_off.kiroku.core.repository.RecentTitles
 import io.github.kauri_off.kiroku.core.repository.SearchRepository
 import io.github.kauri_off.kiroku.core.repository.SessionRepository
+import io.github.kauri_off.kiroku.core.repository.SignInStep
 import io.github.kauri_off.kiroku.core.repository.StoredManga
 import io.github.kauri_off.kiroku.core.repository.UserRepository
 import io.github.kauri_off.kiroku.core.user.NamedListState
@@ -68,6 +71,8 @@ import io.github.kauri_off.kiroku.shell.Destination
 import io.github.kauri_off.kiroku.shell.OpenedPage
 import io.github.kauri_off.kiroku.shell.ShellNavigator
 import io.github.kauri_off.kiroku.shell.rememberShellNavigator
+import io.github.kauri_off.kiroku.signin.FakeSignInGraph
+import io.github.kauri_off.kiroku.signin.SignInKey
 import io.github.kauri_off.kiroku.title.TitleKey
 import io.github.kauri_off.kiroku.title.TitleSummary
 import kotlinx.coroutines.CompletableDeferred
@@ -75,6 +80,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
@@ -241,6 +247,79 @@ class ListPosterStartupTest {
         compose.onNodeWithContentDescription("Download image").assertIsNotEnabled()
         compose.onNodeWithContentDescription("Share image").assertIsNotEnabled()
         assertNull(navigator.hadSession)
+    }
+
+    @Test
+    fun aDepartingTitleKeepsItsPosterWhileReturningToTheList() {
+        openPersonalTitle(MutableStateFlow(Fixtures.reference.session))
+        compose.onNodeWithContentDescription("Back").performClick()
+        repeat(3) { compose.mainClock.advanceTimeByFrame() }
+        val cover = compose.onNodeWithContentDescription("Enlarge cover", useUnmergedTree = true).assertIsDisplayed()
+        val art = cover.captureToImage().asAndroidBitmap()
+        assertTrue(art.getPixel(art.width / 2, art.height / 4) != art.getPixel(art.width / 2, 3 * art.height / 4))
+        compose.mainClock.autoAdvance = true
+        cover.assertDoesNotExist()
+        compose.onNodeWithText(rankedAnime.titles.romaji).assertIsDisplayed()
+        assertEquals(listOf(Fixtures.reference.session), starts)
+    }
+
+    @Test
+    fun aDepartingTitleNeverRequestsItsPosterFromTheNextAccount() = departingTitle(redirect = false)
+
+    @Test
+    fun aDepartingTitleDuringSignInNeverRequestsItsPosterFromTheNextAccount() = departingTitle(redirect = true)
+
+    private fun openPersonalTitle(sessions: MutableStateFlow<Session>): FakeSignInGraph {
+        val base = graph()
+        val active =
+            object : AppGraph by base {
+                override val session =
+                    object : SessionRepository by base.session {
+                        override fun observeSession() = sessions
+                    }
+                override val anime = TestGraph.over(scope).apply { readsHeld = true }.anime
+                override val list =
+                    object : ListRepository by base.list {
+                        override fun observeEntries() = flowOf(Fixtures.reference.entries.filter { it.anime.id == rankedAnime.id })
+                    }
+            }
+        val entry = Fixtures.reference.entries.single { it.anime.id == title.id }
+        val summary = TitleSummary(title.copy(largePosterUrl = null), entry, null, sessions.value)
+        navigator.open(TitleKey(title.id.value, summary))
+        val app = FakeSignInGraph(active)
+        compose.setContent { KirokuTheme(dark = false, dynamicColor = false) { AppRoute(app, navigator) } }
+        compose.onNodeWithContentDescription("Enlarge cover").assertIsDisplayed()
+        assertLoadedOnce(sessions.value)
+        compose.mainClock.autoAdvance = false
+        return app
+    }
+
+    private fun departingTitle(redirect: Boolean) {
+        val expired = Session.Expired(Fixtures.reference.session.signIn)
+        val replacement = Session.SignedIn(SignInId("replacement"))
+        val sessions = MutableStateFlow<Session>(expired)
+        val app = openPersonalTitle(sessions)
+        if (redirect) {
+            compose.runOnIdle { app.signIn.step.value = SignInStep.Completing }
+            repeat(3) { compose.mainClock.advanceTimeByFrame() }
+            assertEquals(SignInKey, navigator.stack.last())
+        } else {
+            compose.onNodeWithContentDescription("Back").performClick()
+            compose.mainClock.advanceTimeByFrame()
+        }
+        compose.runOnIdle {
+            sessions.value = replacement
+            if (redirect) app.signIn.step.value = SignInStep.SignedIn
+        }
+        repeat(4) { compose.mainClock.advanceTimeByFrame() }
+        compose.onNodeWithContentDescription("Enlarge cover", useUnmergedTree = true).assertIsDisplayed()
+        assertEquals(0, navigator.restarts)
+        assertEquals(replacement.signIn, navigator.sessionOwner)
+        assertEquals(listOf(expired), starts)
+        compose.mainClock.autoAdvance = true
+        compose.onNodeWithContentDescription("Enlarge cover", useUnmergedTree = true).assertDoesNotExist()
+        assertTrue(requests.any { it.session == replacement && it.url == rankedAnime.posterUrl })
+        assertEquals(listOf(expired), starts)
     }
 
     @Test
