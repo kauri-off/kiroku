@@ -82,7 +82,7 @@ internal val OwnTitleWrites: List<OwnWrite> =
 // The lifetime MAL gave the access token: the one part of a token answer that is stored.
 internal const val TOKEN_GRANTED = "token_granted"
 
-val RecordingRequests: Int = 11 + 3 * OwnTitleWrites.size
+val RecordingRequests: Int = 12 + 3 * OwnTitleWrites.size
 
 // Every answer the signed-in recorder stores, in the order of its requests; none of them is in the repository (section 11.1).
 internal val SignedInAnswers: List<String> =

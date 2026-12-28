@@ -36,6 +36,18 @@ class MangaMutationCaptureTest {
     }
 
     @Test
+    fun `validator rejects nonzero values on an otherwise planned add`() {
+        for (key in listOf("score", "num_chapters_read", "num_volumes_read")) {
+            val folder = example()
+            folder.resolve("$MANGA_REMOVED.204.txt").writeText("204\n")
+            val changed = PLANNED.replace(""""score":0""", """"$key":8""")
+            folder.resolve("manga_add_read.200.json").writeText(changed)
+            folder.resolve("$MANGA_BEFORE_EDIT.200.json").writeText(changed)
+            assertThrows(IllegalStateException::class.java) { validateMangaMutationCapture(folder) }
+        }
+    }
+
+    @Test
     fun `validator rejects incomplete contradictory or excessive evidence`() {
         val invalid =
             listOf<(File) -> Unit>(
@@ -71,7 +83,7 @@ class MangaMutationCaptureTest {
     fun `validator rejects off-form add and edit version contradictions and pre-edit drift`() {
         val invalid =
             listOf(
-                "manga_add" to """{"status":"plan_to_read","score":0}""",
+                "manga_add" to """{"status":"plan_to_read","score":8}""",
                 "manga_edit" to """{"score":7,"updated_at":"2026-11-25T10:03:00Z"}""",
                 MANGA_BEFORE_EDIT to PLANNED.replace("10:01", "10:00"),
             )
@@ -105,7 +117,7 @@ class MangaMutationCaptureTest {
         const val EDIT = """"status":"reading","score":7,"num_chapters_read":1,"num_volumes_read":1,"updated_at":"2026-11-25T10:02:00Z""""
         const val PRESENT = """{"pages":2,"complete":true,"present":true,"list_status":{$EDIT}}"""
         const val PLANNED =
-            """{"pages":2,"complete":true,"present":true,"list_status":{"status":"plan_to_read","score":8,"updated_at":"2026-11-25T10:01:00Z"}}"""
+            """{"pages":2,"complete":true,"present":true,"list_status":{"status":"plan_to_read","score":0,"updated_at":"2026-11-25T10:01:00Z"}}"""
     }
 }
 

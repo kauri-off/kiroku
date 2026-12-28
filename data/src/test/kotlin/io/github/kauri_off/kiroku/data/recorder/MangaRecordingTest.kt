@@ -604,6 +604,78 @@ class MangaRecordingTest {
         }
 
     @Test
+    fun `a status only add can be verified by a planned row with explicit zero defaults`() =
+        runBlocking {
+            val recorder = recorder()
+            override = { request ->
+                if (request.method == "PATCH" && writes.size == 1) {
+                    val defaults = listOf("score", "num_chapters_read", "num_volumes_read").associateWith { JsonPrimitive(0) }
+                    values = JsonObject(planned + defaults)
+                    json(planned.toString())
+                } else {
+                    null
+                }
+            }
+
+            recorder.record(checked(recorder)).join()
+
+            assertEquals(listOf("PATCH", "PATCH", "DELETE"), writes.map { it.method })
+            validateMangaMutationCapture((recorder.state.value as Recording.Recorded).folder)
+            assertFalse(journal.exists())
+        }
+
+    @Test
+    fun `unacknowledged score cannot become add proof`() = runBlocking { changedPlannedRow("score") }
+
+    @Test
+    fun `unacknowledged chapter progress cannot become add proof`() = runBlocking { changedPlannedRow("num_chapters_read") }
+
+    @Test
+    fun `unacknowledged volume progress cannot become add proof`() = runBlocking { changedPlannedRow("num_volumes_read") }
+
+    private suspend fun changedPlannedRow(field: String) {
+        val recorder = recorder()
+        val title = checked(recorder)
+        val changed = JsonObject(planned + (field to JsonPrimitive(8)))
+        override = { request ->
+            if (request.method == "PATCH" && writes.size == 1) {
+                values = changed
+                json(planned.toString())
+            } else {
+                null
+            }
+        }
+        recorder.record(title).join()
+
+        assertEquals(listOf("PATCH"), writes.map { it.method })
+        assertConflict(recorder, "manga_add_read", listOf("PATCH"))
+        assertEquals(changed, values)
+    }
+
+    @Test
+    fun `a stale planned checkpoint with nonzero progress cannot authorize recovery`() =
+        runBlocking {
+            val recorder = recorder()
+            override = { request -> if (request.method == "DELETE") MockResponse(code = 204) else null }
+            recorder.record(checked(recorder)).join()
+            val left = checkNotNull(Journal(journal).read())
+            val changed = JsonObject(planned + ("score" to JsonPrimitive(8)) + ("updated_at" to JsonPrimitive(UPDATED)))
+            Journal(journal).write(left.copy(mangaProof = changed))
+            values = changed
+            override = { null }
+            val before = writes.size
+
+            val reopened = recorder()
+            assertEquals(before, writes.size)
+            assertEquals(ListAfter.Unresolved, (reopened.state.value as Recording.Leftover).list)
+            reopened.recheck().join()
+            reopened.remove().join()
+            assertEquals(before, writes.size)
+            assertEquals(changed, values)
+            assertTrue(journal.exists())
+        }
+
+    @Test
     fun `an add acknowledgement and read-back cannot disagree on score or authorize edit or cleanup`() =
         runBlocking {
             val recorder = recorder()

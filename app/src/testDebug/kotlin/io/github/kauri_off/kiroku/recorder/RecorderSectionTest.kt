@@ -154,7 +154,7 @@ class RecorderSectionTest {
         compose.onNodeWithText("Kiroku will add this title to your list on MyAnimeList", substring = true).assertExists()
         val requests = "It sends\u00A0$RecordingRequests\u00A0requests, two seconds apart, which takes about two minutes"
         compose.onNodeWithText(requests).assertExists()
-        assertEquals(65, RecordingRequests)
+        assertEquals(66, RecordingRequests)
         assertEquals(emptyList<RecorderEvent>(), events)
 
         compose.onNodeWithText("Cancel").performClick()

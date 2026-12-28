@@ -32,7 +32,8 @@ internal class Journal(
         val mangaExplicitRemoval: Boolean = false,
         val animeProof: String? = null,
     ) {
-        val removableMangaProof: JsonObject? get() = mangaProof.takeUnless { mangaPendingEdit }
+        val removableMangaProof: JsonObject?
+            get() = mangaProof?.takeIf { row -> !mangaPendingEdit && MangaWrites.any { (_, form) -> row.matches(form) } }
     }
 
     class Unreadable : IOException()
@@ -69,7 +70,7 @@ internal class Journal(
             if (PROOF in values || LEGACY_PROOF in values) {
                 if (media != RecorderMedia.Manga) throw Unreadable()
                 val row = (values[PROOF] ?: values[LEGACY_PROOF]) as? JsonObject ?: throw Unreadable()
-                if (MANGA_VERSION !in row || row.projectMangaCheckpoint() != row || MangaWrites.none { (_, form) -> row.matches(form) }) {
+                if (MANGA_VERSION !in row || row.projectMangaCheckpoint() != row || MangaWrites.none { (_, form) -> row.includes(form) }) {
                     throw Unreadable()
                 }
                 row.takeIf { PROOF in values }

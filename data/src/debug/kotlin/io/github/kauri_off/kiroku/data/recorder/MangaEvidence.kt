@@ -37,10 +37,18 @@ internal fun JsonObject.projectMangaValues(
 private val ProjectionInteger = Regex("-?(?:0|[1-9][0-9]*)")
 
 internal fun JsonObject.agreeWith(form: Map<String, String>): Boolean =
-    form.all { (key, value) -> key !in this || (get(key) as? JsonPrimitive)?.content == value }
+    all { (key, value) ->
+        when {
+            key == MANGA_VERSION -> true
+            key in form -> (value as? JsonPrimitive)?.content == form[key]
+            else -> key in Numbers && value == JsonPrimitive(0)
+        }
+    }
 
-internal fun JsonObject.matches(form: Map<String, String>): Boolean =
-    "status" in this && form.all { (key, value) -> (get(key) as? JsonPrimitive)?.content == value }
+internal fun JsonObject.includes(form: Map<String, String>): Boolean =
+    form.all { (key, value) -> (get(key) as? JsonPrimitive)?.content == value }
+
+internal fun JsonObject.matches(form: Map<String, String>): Boolean = keys.containsAll(form.keys) && agreeWith(form)
 
 internal fun mangaReply(
     name: String,
