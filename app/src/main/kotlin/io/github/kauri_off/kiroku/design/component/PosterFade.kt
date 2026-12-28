@@ -12,7 +12,7 @@ import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.times
-import androidx.compose.ui.unit.toIntSize
+import androidx.compose.ui.unit.roundToIntSize
 import coil3.compose.AsyncImagePainter.State
 import coil3.decode.DataSource
 import kotlinx.coroutines.CoroutineScope
@@ -37,7 +37,7 @@ internal class PosterFade(
                 is State.Success -> success(state)
                 is State.Empty -> state
             }
-        shown = if (!row && state is State.Success) state.painter else result.painter
+        shown = result.painter
         return result
     }
 
@@ -99,7 +99,7 @@ private class FadingIn(
         val source = painter.intrinsicSize
         if (source.isUnspecified) return with(painter) { draw(size, alpha) }
         val scaled = source * ContentScale.Crop.computeScaleFactor(source, size)
-        val offset = Alignment.Center.align(scaled.toIntSize(), size.toIntSize(), layoutDirection)
+        val offset = Alignment.Center.align(scaled.roundToIntSize(), size.roundToIntSize(), layoutDirection)
         translate(offset.x.toFloat(), offset.y.toFloat()) { with(painter) { draw(scaled, alpha) } }
     }
 

@@ -1,5 +1,6 @@
 package io.github.kauri_off.kiroku.design
 
+import android.graphics.Bitmap
 import android.graphics.Color
 import androidx.activity.ComponentActivity
 import androidx.compose.material3.MaterialTheme
@@ -22,6 +23,8 @@ import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.AndroidComposeTestRule
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import coil3.asImage
+import coil3.decode.DataSource
 import coil3.memory.MemoryCache
 import coil3.request.SuccessResult
 import io.github.kauri_off.kiroku.core.fixtures.Fixtures
@@ -30,6 +33,7 @@ import io.github.kauri_off.kiroku.design.component.PosterSize
 import io.github.kauri_off.kiroku.design.theme.KirokuTheme
 import io.github.kauri_off.kiroku.list.FixtureListScreen
 import io.github.kauri_off.kiroku.list.ListFixtureStates
+import io.github.kauri_off.kiroku.standin.StandInPosters
 import io.github.kauri_off.kiroku.wiring.Pictures
 import io.github.kauri_off.kiroku.wiring.Pictures.Companion.BLUE
 import io.github.kauri_off.kiroku.wiring.Pictures.Companion.GREEN
@@ -193,6 +197,30 @@ class PosterFadeTest {
         assertTrue(Integer.toHexString(blend), Color.red(blend) > 0 && Color.blue(blend) > 0 && Color.green(blend) > 0)
         compose.mainClock.advanceTimeBy(MotionBounds.CHANGE)
         assertEquals(GREEN, centre())
+        assertIdle()
+    }
+
+    @Test
+    @Config(qualifiers = "en-w411dp-h891dp-xhdpi")
+    fun aCachedPatternKeepsItsExactCropWhenTheReplacementStarts() {
+        val cached = pictures.server.url("/cached.png").toString()
+        val pattern = Bitmap.createBitmap(StandInPosters.draw(42L), 0, 0, 225, 317)
+        pictures.loader.memoryCache!![MemoryCache.Key(cached)] = MemoryCache.Value(pattern.asImage())
+        val next = pictures.picture("/next.png", BLUE)
+        rowUrl = cached
+        compose.mainClock.autoAdvance = false
+        compose.setContent { Themed { Poster(rowUrl, PosterSize.Row, Modifier.testTag(POSTER), rowKey = 1L) } }
+        compose.mainClock.advanceTimeByFrame()
+        arrive(cached)
+        assertEquals(DataSource.MEMORY_CACHE, (pictures.result(cached) as SuccessResult).dataSource)
+        val before = compose.onNodeWithTag(POSTER).captureToImage().asAndroidBitmap()
+        assertEquals(144 to 208, before.width to before.height)
+
+        changeRow(next)
+        arrive(next)
+        assertTrue(before.sameAs(compose.onNodeWithTag(POSTER).captureToImage().asAndroidBitmap()))
+        compose.mainClock.advanceTimeBy(MotionBounds.CHANGE)
+        assertEquals(BLUE, centre())
         assertIdle()
     }
 
