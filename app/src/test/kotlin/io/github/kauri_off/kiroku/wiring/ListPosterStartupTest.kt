@@ -2,6 +2,7 @@ package io.github.kauri_off.kiroku.wiring
 
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.setContent
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -26,24 +27,42 @@ import io.github.kauri_off.kiroku.core.model.Session
 import io.github.kauri_off.kiroku.core.model.SessionOwner
 import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.model.owner
+import io.github.kauri_off.kiroku.core.repository.BrowseList
+import io.github.kauri_off.kiroku.core.repository.BrowseSession
 import io.github.kauri_off.kiroku.core.repository.ListRepository
 import io.github.kauri_off.kiroku.core.repository.MangaCatalogue
 import io.github.kauri_off.kiroku.core.repository.MangaListReader
 import io.github.kauri_off.kiroku.core.repository.MangaRepository
+import io.github.kauri_off.kiroku.core.repository.NoRecentTitles
 import io.github.kauri_off.kiroku.core.repository.Page
 import io.github.kauri_off.kiroku.core.repository.Ranked
+import io.github.kauri_off.kiroku.core.repository.RecentTitleScope
+import io.github.kauri_off.kiroku.core.repository.RecentTitles
+import io.github.kauri_off.kiroku.core.repository.SearchRepository
 import io.github.kauri_off.kiroku.core.repository.SessionRepository
 import io.github.kauri_off.kiroku.core.repository.StoredManga
+import io.github.kauri_off.kiroku.core.repository.UserRepository
+import io.github.kauri_off.kiroku.core.user.NamedListState
+import io.github.kauri_off.kiroku.core.user.PublicMangaLists
+import io.github.kauri_off.kiroku.core.user.UserListState
 import io.github.kauri_off.kiroku.design.composeRule
 import io.github.kauri_off.kiroku.design.registered
 import io.github.kauri_off.kiroku.design.theme.KirokuTheme
 import io.github.kauri_off.kiroku.list.ListMode
+import io.github.kauri_off.kiroku.manga.MangaTitleKey
+import io.github.kauri_off.kiroku.manga.PublicMangaListKey
 import io.github.kauri_off.kiroku.manga.mangaEntry
 import io.github.kauri_off.kiroku.manga.mangaFixture
+import io.github.kauri_off.kiroku.profile.ProfileNotBuilt
+import io.github.kauri_off.kiroku.profile.ProfileNotBuiltKey
+import io.github.kauri_off.kiroku.search.BrowseKey
 import io.github.kauri_off.kiroku.search.MangaRankingKey
+import io.github.kauri_off.kiroku.shell.ActivityNavigation
 import io.github.kauri_off.kiroku.shell.AppRoute
 import io.github.kauri_off.kiroku.shell.Destination
+import io.github.kauri_off.kiroku.shell.OpenedPage
 import io.github.kauri_off.kiroku.shell.ShellNavigator
+import io.github.kauri_off.kiroku.shell.rememberShellNavigator
 import io.github.kauri_off.kiroku.title.TitleKey
 import io.github.kauri_off.kiroku.title.TitleSummary
 import kotlinx.coroutines.CompletableDeferred
@@ -55,6 +74,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -74,9 +94,11 @@ class ListPosterStartupTest {
     private val compose = composeRule()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val demo = TestGraph.over(scope)
-    private val navigator = ShellNavigator(Destination.entries.associateWith { mutableStateListOf(it.root) })
+    private var navigator = ShellNavigator(Destination.entries.associateWith { mutableStateListOf(it.root) })
     private val sessionReady = CompletableDeferred<Session>()
+    private val mangaListRead = CompletableDeferred<Unit>()
     private val title = FixtureAnime.exactToWatch
+    private val rankedAnime = FixtureAnime.exactCaughtUp
     private val url = checkNotNull(title.posterUrl)
     private val starts = CopyOnWriteArrayList<Session?>()
     private val successes = CopyOnWriteArrayList<Session?>()
@@ -148,7 +170,7 @@ class ListPosterStartupTest {
         assertNull(navigator.hadSession)
         assertEquals(emptyList<Session?>(), starts)
         compose.runOnIdle { sessionReady.complete(Fixtures.reference.session) }
-        compose.waitUntil(5_000) { Fixtures.reference.session in viewerLoads }
+        awaitViewer(Fixtures.reference.session)
         compose.onNodeWithContentDescription("Cover of ${title.titles.romaji}").assertIsDisplayed()
         assertEquals(setOf(Fixtures.reference.session), starts.toSet())
     }
@@ -177,7 +199,7 @@ class ListPosterStartupTest {
     fun anOpenCoverEnablesExportsAfterTheGuestLoaderTakesOver() {
         openRankedCover()
         compose.runOnIdle { sessionReady.complete(Session.SignedOut) }
-        compose.waitUntil(5_000) { Session.SignedOut in viewerLoads }
+        awaitViewer(Session.SignedOut)
         compose.onNodeWithContentDescription("Cover of ${mangaFixture.titles.romaji}").assertIsDisplayed()
         compose.onNodeWithContentDescription("Download image").assertIsEnabled()
         compose.onNodeWithContentDescription("Share image").assertIsEnabled()
@@ -247,6 +269,185 @@ class ListPosterStartupTest {
         assertLoadedOnce(Fixtures.reference.session)
     }
 
+    @Test
+    fun aPublicAnimeGallerySurvivesRecreationWithoutASessionAnswer() = recreateRanking(ListMode.Anime)
+
+    @Test
+    fun aPublicMangaGallerySurvivesRecreationWithoutASessionAnswer() = recreateRanking(ListMode.Manga)
+
+    private fun recreateRanking(mode: ListMode) {
+        val graph = graph()
+        val ranking = if (mode == ListMode.Anime) BrowseKey(BrowseList.TopRated) else MangaRankingKey
+        val name = if (mode == ListMode.Anime) rankedAnime.titles.romaji else mangaFixture.titles.romaji
+        attach(graph, OpenedPage(Destination.Search, ranking))
+        compose.onNodeWithText("1.\u00a0$name").performClick()
+        compose.onNodeWithContentDescription("Enlarge cover").performClick()
+        compose.onNodeWithContentDescription("Cover of $name").assertIsDisplayed()
+
+        recreate(graph)
+        if (mode == ListMode.Anime) {
+            assertNull((navigator.stack.last() as TitleKey).opened)
+        } else {
+            assertNull((navigator.stack.last() as MangaTitleKey).opened)
+        }
+        compose.onNodeWithContentDescription("Close cover").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Cover of $name").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Close cover").performClick()
+        compose.onNodeWithContentDescription("Enlarge cover").performClick()
+        compose.onNodeWithContentDescription("Cover of $name").assertIsDisplayed()
+        assertEquals(listOf(null, null, null), viewerLoads)
+        assertNull(navigator.hadSession)
+    }
+
+    @Test
+    fun aRestoredKeyWithoutItsViewModelsCannotUseThePreviousPublicOpening() {
+        val summary = TitleSummary(title, null, null, null)
+        attach(graph(), OpenedPage(Destination.Search, TitleKey(title.id.value, summary)))
+        assertLoadedOnce(null)
+        compose.runOnIdle { compose.activity.viewModelStore.clear() }
+        recreate(graph(earlyRows = true))
+        assertNull((navigator.stack.last() as TitleKey).opened)
+        compose.onNodeWithContentDescription("Enlarge cover").assertIsDisplayed()
+        assertNull(navigator.hadSession)
+        assertEquals(listOf(null), starts)
+        compose.runOnIdle { sessionReady.complete(Fixtures.reference.session) }
+        compose.waitForIdle()
+        assertEquals(Fixtures.reference.session, successes.last())
+    }
+
+    @Test
+    fun aTitleOpenedFromSuggestionsCannotUsePublicImages() {
+        val graph = graph()
+        val suggestions = BrowseKey(BrowseList.Suggestions, Fixtures.reference.session.signIn.value)
+        attach(graph, OpenedPage(Destination.Search, suggestions))
+        compose.runOnIdle { navigator.open(TitleKey(title.id.value, TitleSummary(title, null, null, null))) }
+        checkProtectedTitle(graph)
+    }
+
+    @Test
+    fun aRecentTitleCannotUsePublicImages() {
+        val scope = RecentTitleScope(null, "history")
+        val graph =
+            object : AppGraph by graph() {
+                override val recentTitles =
+                    object : RecentTitles by NoRecentTitles {
+                        override fun observeScope() = flowOf(scope)
+                    }
+            }
+        val key = TitleKey(title.id.value, TitleSummary(title, null, null, null), recentOwner = scope.key)
+        attach(graph, OpenedPage(Destination.Search, key))
+        checkProtectedTitle(graph)
+    }
+
+    private fun checkProtectedTitle(graph: AppGraph) {
+        compose.onNodeWithContentDescription("Enlarge cover").performClick()
+        compose.onNodeWithContentDescription("Close cover").assertIsDisplayed()
+        recreate(graph)
+        compose.onNodeWithContentDescription("Close cover").assertIsDisplayed()
+        assertEquals(emptyList<Session?>(), starts)
+    }
+
+    @Test
+    fun aPersonalGalleryStillWaitsAfterRecreationAndClosesOnSignOut() {
+        val graph = graph()
+        val entry = Fixtures.reference.entries.first()
+        val summary = TitleSummary(entry.anime, entry, null, Fixtures.reference.session)
+        attach(graph, OpenedPage(Destination.List, TitleKey(entry.anime.id.value, summary)))
+        navigator.hadSession = true
+        navigator.sessionOwner = Fixtures.reference.session.signIn
+        compose.onNodeWithContentDescription("Enlarge cover").performClick()
+        recreate(graph)
+        assertNull((navigator.stack.last() as TitleKey).opened)
+        compose.onNodeWithContentDescription("Close cover").assertIsDisplayed()
+        assertEquals(emptyList<Session?>(), starts)
+        compose.runOnIdle { sessionReady.complete(Session.SignedOut) }
+        compose.waitForIdle()
+        compose.onNodeWithContentDescription("Close cover").assertDoesNotExist()
+        assertEquals(1, navigator.restarts)
+        assertEquals(emptyList<Session?>(), starts)
+    }
+
+    @Test
+    fun aRetainedPersonalMangaGalleryWaitsForTheRestoredSessionBeforeReplacement() {
+        val graph = graph()
+        sessionReady.complete(Fixtures.reference.session)
+        attach(graph)
+        compose.onNodeWithText("Manga").performClick()
+        compose.onNodeWithText(mangaEntry.titles.romaji).performClick()
+        compose.onNodeWithContentDescription("Enlarge cover").performClick()
+        compose.onNodeWithContentDescription("Close cover").assertIsDisplayed()
+        awaitViewer(Fixtures.reference.session)
+        val next = CompletableDeferred<Session>()
+        val restored =
+            object : AppGraph by graph {
+                override val session =
+                    object : SessionRepository by graph.session {
+                        override fun observeSession() = flow { emit(next.await()) }
+                    }
+            }
+        starts.clear()
+        recreate(restored)
+        assertNull((navigator.stack.last() as MangaTitleKey).opened)
+        compose.onNodeWithContentDescription("Close cover").assertIsDisplayed()
+        assertEquals(emptyList<Session?>(), starts)
+        val replacement = Session.SignedIn(SignInId("replacement"))
+        compose.runOnIdle { next.complete(replacement) }
+        compose.waitForIdle()
+        assertEquals(1, navigator.restarts)
+        compose.onNodeWithContentDescription("Close cover").assertDoesNotExist()
+        assertEquals(listOf(replacement), starts)
+        assertEquals(listOf(Fixtures.reference.session), viewerLoads)
+    }
+
+    @Test
+    fun anotherUsersAnimeListShowsPostersBeforeAndAfterRecreationWithoutASessionAnswer() {
+        val graph = graph()
+        val page = ProfileNotBuiltKey(ProfileNotBuilt.UserList, Fixtures.reference.otherUserName)
+        attach(graph, OpenedPage(Destination.Profile, page))
+        compose.onNodeWithText(title.titles.romaji).assertIsDisplayed()
+        assertLoadedOnce(null)
+        recreate(graph)
+        compose.onNodeWithText(title.titles.romaji).assertIsDisplayed()
+        assertEquals(listOf(null, null), successes)
+        assertNull(navigator.hadSession)
+    }
+
+    @Test
+    fun anotherUsersMangaListWaitsForItsOwnSessionRead() {
+        val graph = graph()
+        attach(graph, OpenedPage(Destination.Profile, PublicMangaListKey(Fixtures.reference.otherUserName)))
+        assertTrue(mangaListRead.isCompleted)
+        compose.onNodeWithText(mangaEntry.titles.romaji).assertDoesNotExist()
+        assertEquals(emptyList<Session?>(), starts)
+        compose.runOnIdle { sessionReady.complete(Session.SignedOut) }
+        compose.onNodeWithText(mangaEntry.titles.romaji).assertIsDisplayed()
+        assertLoadedOnce(Session.SignedOut)
+    }
+
+    private fun attach(
+        graph: AppGraph,
+        start: OpenedPage? = null,
+    ) {
+        compose.activityRule.scenario.onActivity { activity ->
+            val navigation = ActivityNavigation(activity.savedStateRegistry)
+            activity.setContent {
+                navigator = rememberShellNavigator(start, navigation)
+                KirokuTheme(dark = false, dynamicColor = false) { AppRoute(graph, navigator) }
+            }
+        }
+        compose.waitForIdle()
+    }
+
+    private fun recreate(graph: AppGraph) {
+        compose.activityRule.scenario.recreate()
+        attach(graph)
+        assertTrue(navigator.restoredNavigation)
+    }
+
+    private fun awaitViewer(session: Session) {
+        compose.waitUntil(5_000) { compose.runOnIdle { session in viewerLoads } }
+    }
+
     private fun assertLoadedOnce(expected: Session?) {
         compose.waitForIdle()
         assertEquals(listOf(expected), starts)
@@ -257,68 +458,93 @@ class ListPosterStartupTest {
         singleton: Boolean = false,
         earlyRows: Boolean = false,
     ) {
-        val firstCollector = AtomicBoolean(true)
-        SingletonImageLoader.setUnsafe(loader(null))
-        val graph =
-            object : AppGraph by demo {
-                override val session =
-                    object : SessionRepository by demo.session {
-                        override fun observeSession() =
-                            flow {
-                                val wait = !earlyRows || firstCollector.getAndSet(false)
-                                emit(if (wait) sessionReady.await() else Fixtures.reference.session)
-                            }
-                    }
-                override val list =
-                    object : ListRepository by demo.list {
-                        override fun observeEntries() = flowOf(Fixtures.reference.entries.filter { it.anime.id == title.id })
-
-                        override fun observeSyncedAt() = flowOf(demo.clock.instant())
-                    }
-                override val manga =
-                    object : MangaRepository {
-                        override fun observeOwner() = flow { emit(SessionOwner(sessionReady.await().owner)) }
-
-                        override suspend fun stored(
-                            id: MangaId,
-                            owner: SessionOwner,
-                        ) = Outcome.Success(StoredManga(mangaFixture, demo.clock.instant()))
-
-                        override suspend fun refresh(
-                            id: MangaId,
-                            owner: SessionOwner,
-                            canDispatch: () -> Boolean,
-                        ): Outcome<StoredManga>? = error("Fresh manga")
-                    }
-                override val mangaCatalogue =
-                    object : MangaCatalogue {
-                        override suspend fun search(
-                            query: String,
-                            offset: Int,
-                            includeAdult: Boolean,
-                        ): Outcome<Page<MangaDetails>> = error("Unexpected search")
-
-                        override suspend fun ranking(
-                            offset: Int,
-                            includeAdult: Boolean,
-                            canDispatch: () -> Boolean,
-                        ) = Outcome.Success(Page(listOf(Ranked(1, mangaFixture)), null))
-                    }
-                override val mangaList =
-                    object : MangaListReader {
-                        override suspend fun stored(owner: SignInId) =
-                            Outcome.Success(MangaListSnapshot(owner, listOf(mangaEntry.copy(posterUrl = url)), demo.clock.instant()))
-
-                        override suspend fun refresh(
-                            owner: SignInId,
-                            canDispatch: () -> Boolean,
-                        ): Outcome<MangaListSnapshot>? = error("Fresh list")
-                    }
-
-                override fun imageLoaderFor(session: Session) = if (singleton) null else loader(session)
-            }
+        val graph = graph(singleton, earlyRows)
         compose.setContent { KirokuTheme(dark = false, dynamicColor = false) { AppRoute(graph, navigator) } }
         compose.waitForIdle()
+    }
+
+    private fun graph(
+        singleton: Boolean = false,
+        earlyRows: Boolean = false,
+    ): AppGraph {
+        val firstCollector = AtomicBoolean(true)
+        SingletonImageLoader.setUnsafe(loader(null))
+        return object : AppGraph by demo {
+            override val session =
+                object : SessionRepository by demo.session {
+                    override fun observeSession() =
+                        flow {
+                            val wait = !earlyRows || firstCollector.getAndSet(false)
+                            emit(if (wait) sessionReady.await() else Fixtures.reference.session)
+                        }
+                }
+            override val list =
+                object : ListRepository by demo.list {
+                    override fun observeEntries() = flowOf(Fixtures.reference.entries.filter { it.anime.id == title.id })
+
+                    override fun observeSyncedAt() = flowOf(demo.clock.instant())
+                }
+            override val search =
+                object : SearchRepository by demo.search {
+                    override fun openBrowse(list: BrowseList) =
+                        BrowseSession { _, _ -> Outcome.Success(Page(listOf(Ranked(1, rankedAnime)), null)) }
+                }
+            override val user =
+                object : UserRepository by demo.user {
+                    override fun observeList(name: String) = flowOf(UserListState.Whole(Fixtures.reference.entries.take(1), null))
+                }
+            override val publicMangaLists =
+                object : PublicMangaLists {
+                    override fun observeList(name: String) =
+                        flow {
+                            emit(NamedListState.Whole(listOf(mangaEntry), null))
+                            mangaListRead.complete(Unit)
+                        }
+
+                    override suspend fun refreshList(name: String): Outcome<Unit> = error("Fresh public list")
+                }
+            override val manga =
+                object : MangaRepository {
+                    override fun observeOwner() = flow { emit(SessionOwner(sessionReady.await().owner)) }
+
+                    override suspend fun stored(
+                        id: MangaId,
+                        owner: SessionOwner,
+                    ) = Outcome.Success(StoredManga(mangaFixture, demo.clock.instant()))
+
+                    override suspend fun refresh(
+                        id: MangaId,
+                        owner: SessionOwner,
+                        canDispatch: () -> Boolean,
+                    ): Outcome<StoredManga>? = error("Fresh manga")
+                }
+            override val mangaCatalogue =
+                object : MangaCatalogue {
+                    override suspend fun search(
+                        query: String,
+                        offset: Int,
+                        includeAdult: Boolean,
+                    ): Outcome<Page<MangaDetails>> = error("Unexpected search")
+
+                    override suspend fun ranking(
+                        offset: Int,
+                        includeAdult: Boolean,
+                        canDispatch: () -> Boolean,
+                    ) = Outcome.Success(Page(listOf(Ranked(1, mangaFixture)), null))
+                }
+            override val mangaList =
+                object : MangaListReader {
+                    override suspend fun stored(owner: SignInId) =
+                        Outcome.Success(MangaListSnapshot(owner, listOf(mangaEntry.copy(posterUrl = url)), demo.clock.instant()))
+
+                    override suspend fun refresh(
+                        owner: SignInId,
+                        canDispatch: () -> Boolean,
+                    ): Outcome<MangaListSnapshot>? = error("Fresh list")
+                }
+
+            override fun imageLoaderFor(session: Session) = if (singleton) null else loader(session)
+        }
     }
 
     private fun loader(session: Session?): ImageLoader {

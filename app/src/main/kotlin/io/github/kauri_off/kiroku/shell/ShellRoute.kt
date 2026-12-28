@@ -9,6 +9,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDecorator
 import androidx.navigation3.runtime.EntryProviderScope
 import androidx.navigation3.runtime.NavEntry
@@ -25,6 +26,8 @@ import io.github.kauri_off.kiroku.design.component.LocalRouteImages
 import io.github.kauri_off.kiroku.design.theme.Spacing
 import io.github.kauri_off.kiroku.manga.MangaTitleKey
 import io.github.kauri_off.kiroku.notShown
+import io.github.kauri_off.kiroku.profile.ProfileNotBuilt
+import io.github.kauri_off.kiroku.profile.ProfileNotBuiltKey
 import io.github.kauri_off.kiroku.search.BrowseKey
 import io.github.kauri_off.kiroku.search.MangaRankingKey
 import io.github.kauri_off.kiroku.search.MangaSearchKey
@@ -74,8 +77,7 @@ fun ShellRoute(
             val stack =
                 navigator.stackOf(destination).mapIndexed { depth, key ->
                     if (key is TitleKey && key.suggestionsOwner != null) suggestionsOwner = SignInId(key.suggestionsOwner)
-                    val waitForImages = awaitingSession && (suggestionsOwner != null || !key.hasPublicImages())
-                    val entry = provider(key).scopedTo(key, destination, depth, navigator, images, waitForImages, suggestionsOwner)
+                    val entry = provider(key).scopedTo(key, destination, depth, navigator, images, awaitingSession, suggestionsOwner)
                     if (key is BrowseKey && key.list == BrowseList.Suggestions) suggestionsOwner = key.owner?.let(::SignInId)
                     entry
                 }
@@ -100,14 +102,19 @@ fun ShellRoute(
     }
 }
 
+@Composable
 private fun NavKey.hasPublicImages(): Boolean =
     when (this) {
         SearchRoot, MangaSearchKey, MangaRankingKey -> true
         is BrowseKey -> list != BrowseList.Suggestions
-        is MangaTitleKey -> recentOwner == null && opened?.let { it.owner == null } == true
-        is TitleKey -> recentOwner == null && opened?.let { it.entry == null && it.session == null } == true
+        is ProfileNotBuiltKey -> screen == ProfileNotBuilt.UserList && name != null
+        is TitleKey -> recentOwner == null && publicTitleImages(opened?.let { it.entry == null && it.session == null } == true)
+        is MangaTitleKey -> recentOwner == null && publicTitleImages(opened?.let { it.owner == null } == true)
         else -> false
     }
+
+@Composable
+private fun publicTitleImages(publicSummary: Boolean): Boolean = viewModel { TitleImageOrigin(publicSummary) }.publicSummary
 
 // Each entry's saved state and view models belong to its place in one stack since the last restart, never to its key alone.
 // Only the entry on top draws the snackbar host, also while Back's transition shows the one under it.
@@ -117,7 +124,7 @@ private fun NavEntry<NavKey>.scopedTo(
     depth: Int,
     navigator: ShellNavigator,
     images: ImageLoader?,
-    waitForImages: Boolean,
+    awaitingSession: Boolean,
     suggestionsOwner: SignInId?,
 ): NavEntry<NavKey> {
     val entry = this
@@ -129,6 +136,8 @@ private fun NavEntry<NavKey>.scopedTo(
         val stack = navigator.stackOf(destination)
         val inStack = destination in navigator.visible && stack.getOrNull(depth) == key
         val onTop = inStack && navigator.visible.last() == destination && stack.lastIndex == depth
+        val publicImages = key.hasPublicImages()
+        val waitForImages = awaitingSession && (suggestionsOwner != null || !publicImages)
         CompositionLocalProvider(
             LocalOnTop provides onTop,
             LocalRouteImages provides images,
