@@ -11,6 +11,7 @@ import androidx.work.impl.WorkManagerImpl
 import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.WorkManagerTestInitHelper
 import java.util.concurrent.Executor
+import kotlin.coroutines.CoroutineContext
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
@@ -20,14 +21,17 @@ object TestScheduledWork {
     // [tasks] runs scheduled work's own tasks (its records), for a test that holds them; by default they run at once.
     fun install(
         context: Context,
+        workers: CoroutineContext? = null,
         tasks: Executor? = null,
     ) = WorkManagerTestInitHelper.initializeTestWorkManager(
         context,
         Configuration
             .Builder()
             .setExecutor(SynchronousExecutor())
-            .apply { tasks?.let(::setTaskExecutor) }
-            .setMinimumLoggingLevel(Log.WARN)
+            .apply {
+                workers?.let(::setWorkerCoroutineContext)
+                tasks?.let(::setTaskExecutor)
+            }.setMinimumLoggingLevel(Log.WARN)
             .build(),
     )
 

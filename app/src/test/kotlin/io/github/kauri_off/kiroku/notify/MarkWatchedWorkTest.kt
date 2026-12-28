@@ -13,6 +13,7 @@ import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.await
 import androidx.work.testing.TestListenableWorkerBuilder
+import androidx.work.testing.WorkManagerTestInitHelper
 import io.github.kauri_off.kiroku.R
 import io.github.kauri_off.kiroku.core.error.DataError
 import io.github.kauri_off.kiroku.core.error.Outcome
@@ -54,9 +55,11 @@ import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 // The tap kept by scheduled work (N9): the receiver hands it over, each try schedules the next while it waits, each tap's
 // waiting ends a day after it, and a sign-out ends them all. On Android 11, where the system runs such work as a foreground
@@ -77,7 +80,7 @@ class MarkWatchedWorkTest {
     private val mark = MarkWatched(SOURCE, title.id, 4, said, signIn)
 
     @Before
-    fun scheduledWork() = TestScheduledWork.install(application, tasks)
+    fun scheduledWork() = TestScheduledWork.install(application, Dispatchers.IO, tasks)
 
     @After
     fun noScheduledWork() {
@@ -464,22 +467,98 @@ class MarkWatchedWorkTest {
         assertEquals(WorkInfo.State.ENQUEUED, work.getWorkInfoById(secondEnd.id).get()!!.state)
     }
 
+    private fun overdue(): Pair<WorkInfo, WorkInfo> {
+        val endsAt = Instant.now().plusMillis(500)
+        val tap = Tap(mark, endsAt.minus(MarkWatchedTries.WAITED_AT_MOST))
+        runBlocking { MarkWatchedWork.tapped(application, tap).forEach { it.await() } }
+        val retry = work.getWorkInfosByTag(MarkWatchedWork.tapTag(tap)).get().single()
+        val end = work.getWorkInfosByTag(MarkWatchedWork.endTag(tap)).get().single()
+        until { !Instant.now().isBefore(endsAt) }
+        return end to retry
+    }
+
+    @Test
+    @Config(sdk = [35])
+    fun `a deadline that cannot read the session leaves the overdue retry to report without writing`() {
+        runBlocking { application.shown.post(title, said, signIn, alert = true) }
+        val action = shown()!!.actions.single().actionIntent
+        val (end, retry) = overdue()
+        app.unreadable = true
+
+        assertEquals(WorkInfo.State.SUCCEEDED, ran(end.id).state)
+        assertEquals(action, shown()!!.actions.single().actionIntent)
+        app.unreadable = false
+        assertEquals(WorkInfo.State.SUCCEEDED, ran(retry.id).state)
+
+        assertTrue(app.sent.isEmpty())
+        assertEquals("Could not save: episode\u00A04\u00A0watched", shown()?.text())
+    }
+
+    @Test
+    @Config(sdk = [35])
+    fun `a retry interrupted after racing the deadline can replay without losing the failure`() = raceDeadline(interrupt = true)
+
+    @Test
+    @Config(sdk = [35])
+    fun `a retry that starts while the deadline decides does not report twice`() = raceDeadline(interrupt = false)
+
+    private fun raceDeadline(interrupt: Boolean) {
+        runBlocking { application.shown.post(title, said, signIn, alert = true) }
+        val (end, retry) = overdue()
+        val sawWaiting = CountDownLatch(1)
+        val continueDeadline = CountDownLatch(1)
+        val retryStarted = CountDownLatch(1)
+        val continueRetry = CountDownLatch(1)
+        application.lookups += {
+            sawWaiting.countDown()
+            check(continueDeadline.await(WAIT_SECONDS, TimeUnit.SECONDS))
+        }
+        application.lookups += {
+            retryStarted.countDown()
+            if (interrupt) check(continueRetry.await(WAIT_SECONDS, TimeUnit.SECONDS))
+        }
+        try {
+            TestScheduledWork.run(application, end)
+            until { sawWaiting.count == 0L }
+            TestScheduledWork.run(application, retry)
+            until { retryStarted.count == 0L }
+            continueDeadline.countDown()
+            until { work.getWorkInfoById(end.id).get()!!.state == WorkInfo.State.SUCCEEDED }
+            if (interrupt) {
+                val driver = checkNotNull(WorkManagerTestInitHelper.getTestDriver(application))
+                driver.stopRunningWorkWithReason(retry.id, WorkInfo.STOP_REASON_CONSTRAINT_CONNECTIVITY)
+            }
+        } finally {
+            continueDeadline.countDown()
+            continueRetry.countDown()
+        }
+        if (interrupt) {
+            until { work.getWorkInfoById(retry.id).get()!!.state == WorkInfo.State.ENQUEUED }
+            assertEquals(WorkInfo.State.SUCCEEDED, ran(retry.id).state)
+        } else {
+            until { work.getWorkInfoById(retry.id).get()!!.state == WorkInfo.State.SUCCEEDED }
+        }
+
+        assertTrue(app.sent.isEmpty())
+        assertEquals("Could not save: episode\u00A04\u00A0watched", shown()?.text())
+        assertEquals(1, application.reports.get())
+    }
+
     @Test
     fun `the deadline and the overdue retry report once in either order and leave the following tap runnable`() {
         for (deadlineFirst in listOf(true, false)) {
-            val endsAt = Instant.now().plusMillis(500)
-            val tap = Tap(mark, endsAt.minus(MarkWatchedTries.WAITED_AT_MOST))
-            runBlocking { MarkWatchedWork.tapped(application, tap).forEach { it.await() } }
-            val retry = work.getWorkInfosByTag(MarkWatchedWork.tapTag(tap)).get().single()
-            val end = work.getWorkInfosByTag(MarkWatchedWork.endTag(tap)).get().single()
+            val (end, retry) = overdue()
             tapped()
             val next = tries().single { it.state == WorkInfo.State.BLOCKED }
-            until { !Instant.now().isBefore(endsAt) }
             val (first, last) = if (deadlineFirst) end to retry else retry to end
 
             assertEquals(WorkInfo.State.SUCCEEDED, ran(first.id).state)
             assertEquals("Could not save: episode\u00A04\u00A0watched", shown()?.text())
             application.getSystemService(NotificationManager::class.java).cancelAll()
+            if (deadlineFirst) {
+                runBlocking { work.pruneWork().await() }
+                assertNull(work.getWorkInfoById(end.id).get())
+            }
             assertEquals(WorkInfo.State.SUCCEEDED, ran(last.id).state)
 
             assertNull(shown())
@@ -680,6 +759,7 @@ class TapsApplication :
     Application(),
     WithoutScreenOwner,
     HeldRunsOwner {
+    val reports = AtomicInteger()
     val shown by lazy {
         EpisodeNotifications(
             this,
@@ -688,11 +768,18 @@ class TapsApplication :
             kotlin.time.Duration.ZERO,
             mayRestore = { true },
         ) { owner, fromNotification ->
-            if (app.unreadable) fromNotification else app.session.owner == owner
+            val allowed = if (app.unreadable) fromNotification else app.session.owner == owner
+            if (allowed) reports.incrementAndGet()
+            allowed
         }
     }
     val app: ScriptedList by lazy { ScriptedList(shown) }
-    override val withoutScreen: WithoutScreen get() = app
+    val lookups = ConcurrentLinkedQueue<() -> Unit>()
+    override val withoutScreen: WithoutScreen
+        get() {
+            lookups.poll()?.invoke()
+            return app
+        }
     override val heldRuns = HeldRuns(CoroutineScope(SupervisorJob() + Dispatchers.Default)) { null }
 }
 

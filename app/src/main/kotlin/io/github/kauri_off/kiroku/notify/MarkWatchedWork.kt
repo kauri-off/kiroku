@@ -17,6 +17,7 @@ import androidx.work.Operation
 import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import androidx.work.WorkQuery
 import androidx.work.WorkerParameters
 import androidx.work.await
 import io.github.kauri_off.kiroku.R
@@ -153,6 +154,8 @@ object MarkWatchedWork {
     private val SAID_NOTIFY_AT = notShown("said.notifyAt")
 }
 
+private val REPORTED = notShown("mark-watched-reported")
+
 // One try of a tap; another is scheduled when it has to wait.
 class MarkWatchedWorker(
     context: Context,
@@ -161,6 +164,7 @@ class MarkWatchedWorker(
     override suspend fun doWork(): Result {
         val tap = with(MarkWatchedWork) { inputData.tap() } ?: return Result.success()
         val app = applicationContext.withoutScreen ?: return Result.success()
+        if (alreadyReported(tap)) return Result.success()
         val tried = MarkWatchedTries(app, DeviceClock, reportUnexpected).attempt(tap.mark, tap.tappedAt, tap.tried)
         if (tried is Tried.Again) {
             app.enqueueTap(tap.mark.owner) {
@@ -168,6 +172,17 @@ class MarkWatchedWorker(
             }
         }
         return Result.success()
+    }
+
+    private suspend fun alreadyReported(tap: Tap): Boolean {
+        if (REPORTED in tags) return true
+        val retry = MarkWatchedWork.tapTag(tap)
+        if (retry !in tags) return false
+        val end = MarkWatchedWork.endTag(tap)
+        val query = WorkQuery.fromTags(retry, end)
+        val work = WorkManager.getInstance(applicationContext)
+        val jobs = work.getWorkInfosFlow(query).first { jobs -> jobs.none { end in it.tags && it.state == WorkInfo.State.RUNNING } }
+        return jobs.any { REPORTED in it.tags }
     }
 
     // Before Android 12 the system runs expedited work as a foreground service, which shows this while it runs.
@@ -188,24 +203,24 @@ class WaitingEndWorker(
         val work = WorkManager.getInstance(applicationContext)
         val tries = work.getWorkInfosByTagFlow(MarkWatchedWork.tapTag(tap)).first()
         val waiting = tries.filterNot { it.state.isFinished }
-        if (waiting.isEmpty() || waiting.any { it.state == WorkInfo.State.RUNNING }) return Result.success()
+        if (waiting.isEmpty() || waiting.any { it.state == WorkInfo.State.RUNNING || REPORTED in it.tags }) return Result.success()
         val app = applicationContext.withoutScreen ?: return Result.success()
-        if (app.notSaved?.source != tap.mark.source) return Result.success()
-        // Emptying the retry keeps its successors in order. A retry already running owns the result.
+        if (!MarkWatchedTries(app, DeviceClock, reportUnexpected).gaveUp(tap.mark)) return Result.success()
+        // The retry outlives the deadline's WorkManager record, which can be pruned while offline.
         for (retry in waiting) {
-            val empty =
+            val reported =
                 OneTimeWorkRequest
                     .Builder(MarkWatchedWorker::class.java)
                     .setId(retry.id)
+                    .setInputData(inputData)
                     .setConstraints(retry.constraints)
                     .setInitialDelay(Duration.ofMillis(retry.initialDelayMillis))
                     .addTag(MarkWatchedWork.sourceTag(tap.mark.source))
                     .addTag(MarkWatchedWork.tapTag(tap))
+                    .addTag(REPORTED)
                     .build()
-            val updated = withContext(Dispatchers.IO) { work.updateWork(empty).get() }
-            if (updated != WorkManager.UpdateResult.APPLIED_IMMEDIATELY) return Result.success()
+            withContext(Dispatchers.IO) { work.updateWork(reported).get() }
         }
-        MarkWatchedTries(app, DeviceClock, reportUnexpected).gaveUp(tap.mark)
         return Result.success()
     }
 }

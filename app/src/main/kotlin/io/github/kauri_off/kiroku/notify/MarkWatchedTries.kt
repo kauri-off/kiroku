@@ -103,16 +103,16 @@ class MarkWatchedTries(
     }
 
     // The waiting ended with nothing saved, without another try: what the tap's notification is to say, if it is still its user's.
-    suspend fun gaveUp(mark: MarkWatched) {
-        val notice = notice(mark) ?: return
-        if (session()?.owner != mark.owner) return
+    suspend fun gaveUp(mark: MarkWatched): Boolean {
+        val notice = notice(mark) ?: return false
+        if (session()?.owner != mark.owner) return false
         val anime =
             try {
                 app.titleOnList(mark.title)
             } catch (_: DataException) {
                 null
             }
-        if (session()?.owner == mark.owner) notSaved(notice, mark, anime)
+        return session()?.owner == mark.owner && notice.couldNotSave(mark, anime)
     }
 
     private fun notice(mark: MarkWatched): NotSavedNotice? = app.notSaved?.takeIf { it.source == mark.source }
