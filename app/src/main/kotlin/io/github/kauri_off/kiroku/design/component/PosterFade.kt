@@ -37,7 +37,7 @@ internal class PosterFade(
                 is State.Success -> if (fades(state)) state.copy(painter = FadingIn(shown, state.painter, motionScheme, scope)) else state
                 is State.Empty -> state
             }
-        shown = result.painter
+        shown = if (state is State.Success) state.painter else result.painter
         return result
     }
 
@@ -53,7 +53,7 @@ internal class PosterFade(
 
 // [over] at its own size and place, fading in over [under] cropped to the same place; once in, [over] alone.
 private class FadingIn(
-    private val under: Painter?,
+    private var under: Painter?,
     private val over: Painter,
     private val motionScheme: MotionScheme,
     private val scope: CoroutineScope,
@@ -80,7 +80,11 @@ private class FadingIn(
 
     override fun onRemembered() {
         if (running != null || shown.value == 1f) return
-        running = scope.launch(start = CoroutineStart.UNDISPATCHED) { shown.animateTo(1f, motionScheme.fastEffectsSpec()) }
+        running =
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                shown.animateTo(1f, motionScheme.fastEffectsSpec())
+                under = null
+            }
     }
 
     override fun onForgotten() {

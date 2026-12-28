@@ -84,6 +84,7 @@ fun AnimeRow(
     colors: ListItemColors = ListItemDefaults.colors(),
     overline: String? = null,
     posterRetryKey: Any? = null,
+    posterRowKey: Long? = null,
 ) {
     require(lines.size <= MAX_SUPPORTING_LINES)
     // With large text the score leaves the trailing slot for the end of the first line, so the title keeps its width.
@@ -91,7 +92,7 @@ fun AnimeRow(
     ListItem(
         onClick = onClick,
         modifier = modifier,
-        leadingContent = { Poster(posterUrl, PosterSize.Row, retryKey = posterRetryKey) },
+        leadingContent = { Poster(posterUrl, PosterSize.Row, retryKey = posterRetryKey, rowKey = posterRowKey) },
         overlineContent = overline?.let { { Text(it) } },
         trailingContent = trailing?.takeIf { scoreBelow == null }?.let { { Trailing(it) } },
         supportingContent =

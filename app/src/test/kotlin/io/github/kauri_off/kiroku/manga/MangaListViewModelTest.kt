@@ -547,6 +547,7 @@ class MangaListViewModelTest {
                 runCurrent()
                 admission = CompletableDeferred()
                 answer = response
+                val attempt = (vm.state.value.content as MangaListContent.Ready).posterAttempt
                 vm.refresh()
                 runCurrent()
                 assertEquals(true, (vm.state.value.content as MangaListContent.Ready).refreshing)
@@ -563,7 +564,9 @@ class MangaListViewModelTest {
                 val updated = snapshot.copy(entries = listOf(mangaEntry.copy(chaptersRead = 26)))
                 response.complete(Outcome.Success(updated))
                 runCurrent()
-                assertEquals(updated.entries, (vm.state.value.content as MangaListContent.Ready).entries)
+                val ready = vm.state.value.content as MangaListContent.Ready
+                assertEquals(updated.entries, ready.entries)
+                assertEquals(attempt + 1, ready.posterAttempt)
                 assertEquals(1, fetches)
             } finally {
                 response.complete(Outcome.Failure(DataError.NoConnection))

@@ -711,6 +711,7 @@ private fun Rows(
                     title = row.title,
                     posterUrl = row.posterUrl,
                     posterRetryKey = scroll,
+                    posterRowKey = row.id.value.takeIf { owner == ListOwner.Me },
                     onClick = { if (pressIsCurrent()) onEvent(ListEvent.Open(row.id)) },
                     overline = if (showStatus) statusName(row.status) else null,
                     lines =

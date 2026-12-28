@@ -93,6 +93,7 @@ internal sealed interface MangaListContent {
         val canEdit: Boolean = false,
         val streaming: Boolean = false,
         val confirmedStatuses: Set<MangaReadingStatus> = emptySet(),
+        val posterAttempt: Int = 0,
     ) : MangaListContent {
         val pages: Map<MangaReadingStatus, List<MangaListEntry>> = entries.groupBy(MangaListEntry::status)
         val statuses: List<MangaReadingStatus> =
@@ -387,6 +388,7 @@ private fun MangaRows(
                         showStatus,
                         publicList,
                         byChaptersRead,
+                        posterAttempt = content.posterAttempt.takeUnless { publicList },
                         open = { onEvent(MangaListEvent.Open(entry)) },
                         edit = if (content.canEdit && !publicList) ({ onEvent(MangaListEvent.Edit(entry)) }) else null,
                     )
@@ -405,6 +407,7 @@ private fun MangaListRow(
     showStatus: Boolean,
     publicList: Boolean,
     byChaptersRead: Boolean,
+    posterAttempt: Int?,
     open: () -> Unit,
     edit: (() -> Unit)?,
 ) {
@@ -413,7 +416,9 @@ private fun MangaListRow(
         onClick = open,
         onLongClick = edit,
         onLongClickLabel = edit?.let { stringResource(R.string.list_edit) },
-        leadingContent = { Poster(entry.posterUrl, PosterSize.Row) },
+        leadingContent = {
+            Poster(entry.posterUrl, PosterSize.Row, retryKey = posterAttempt, rowKey = entry.id.value.takeUnless { publicList })
+        },
         trailingContent = { Icon(painterResource(R.drawable.ic_chevron_right), contentDescription = null) },
         overlineContent = if (showStatus) ({ Text(entry.status.displayName()) }) else null,
         supportingContent =

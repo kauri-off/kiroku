@@ -71,6 +71,7 @@ fun Poster(
     modifier: Modifier = Modifier,
     large: String? = null,
     retryKey: Any? = null,
+    rowKey: Long? = null,
 ) {
     val scale = size.scale()
     val surface = MaterialTheme.colorScheme.surfaceContainerHighest
@@ -80,11 +81,12 @@ fun Poster(
             .clip(MaterialTheme.shapes.medium)
             .background(surface)
     val loader = routeImageLoader()
-    key(loader, url, large) {
-        val retry = if (retryKey != null && (url != null || large != null)) remember { PosterRetry(retryKey) } else null
+    val row = rowKey.takeIf { url != null && large == null }
+    key(loader, row ?: url, large) {
+        val retry = if (retryKey != null && (url != null || large != null)) remember(url) { PosterRetry(retryKey) } else null
         if (retry != null) SideEffect { retry.refresh(retryKey) }
         if (large == null) {
-            key(retry?.generation) { MediumPoster(url, drawn, loader, retry) }
+            MediumPoster(url, drawn, loader, retry, keepPrevious = row != null)
         } else {
             LargePoster(url, large, drawn, loader, retry)
         }
@@ -130,30 +132,33 @@ private fun MediumPoster(
     modifier: Modifier,
     loader: ImageLoader,
     retry: PosterRetry?,
+    keepPrevious: Boolean,
 ) {
     val surface = MaterialTheme.colorScheme.surfaceContainerHighest
     val scope = rememberCoroutineScope()
     val motionScheme = MaterialTheme.motionScheme
-    val fade = remember(surface, motionScheme, scope) { PosterFade(ColorPainter(surface), motionScheme, scope) }
-    AsyncImage(
-        url,
-        null,
-        loader,
-        modifier,
-        transform = fade,
-        onState =
-            retry?.let { attempt ->
-                { state ->
-                    when (state) {
-                        is AsyncImagePainter.State.Loading -> attempt.started()
-                        is AsyncImagePainter.State.Success -> attempt.finished(preferredFailed = false)
-                        is AsyncImagePainter.State.Error -> attempt.finished(preferredFailed = true)
-                        AsyncImagePainter.State.Empty -> Unit
+    val fade = remember(surface, motionScheme, scope) { PosterFade(ColorPainter(surface), motionScheme, scope) { keepPrevious } }
+    key(url, retry?.generation) {
+        AsyncImage(
+            url,
+            null,
+            loader,
+            modifier,
+            transform = fade,
+            onState =
+                retry?.let { attempt ->
+                    { state ->
+                        when (state) {
+                            is AsyncImagePainter.State.Loading -> attempt.started()
+                            is AsyncImagePainter.State.Success -> attempt.finished(preferredFailed = false)
+                            is AsyncImagePainter.State.Error -> attempt.finished(preferredFailed = true)
+                            AsyncImagePainter.State.Empty -> Unit
+                        }
                     }
-                }
-            },
-        contentScale = ContentScale.Crop,
-    )
+                },
+            contentScale = ContentScale.Crop,
+        )
+    }
 }
 
 @OptIn(ExperimentalCoilApi::class)

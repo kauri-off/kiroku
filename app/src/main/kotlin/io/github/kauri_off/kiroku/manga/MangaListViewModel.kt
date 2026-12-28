@@ -125,6 +125,7 @@ internal class MangaListViewModel(
                             ),
                         language = titles,
                         refreshing = current.refreshing,
+                        posterAttempt = current.orderPass,
                         canEdit = editing?.signedIn == true && account is Session.SignedIn,
                         confirmedStatuses = statuses,
                     )

@@ -261,6 +261,30 @@ class PosterFadeOffTest {
     val pictures = Pictures()
 
     @Test
+    fun aReplacementAppearsWholeOverTheRowPosterAsSoonAsItArrives() {
+        var url by mutableStateOf(pictures.picture("/first.png", RED))
+        val next = pictures.picture("/next.png", BLUE, held = true)
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            KirokuTheme(dark = false, dynamicColor = false) {
+                Poster(url, PosterSize.Row, Modifier.testTag(PosterFadeTest.POSTER), rowKey = 1L)
+            }
+        }
+        compose.mainClock.advanceTimeByFrame()
+        pictures.await(compose, url)
+        compose.runOnUiThread {
+            url = next
+            Snapshot.sendApplyNotifications()
+        }
+        compose.mainClock.advanceTimeByFrame()
+        assertEquals(RED, centre())
+        pictures.release()
+        pictures.await(compose, next)
+        assertEquals(BLUE, centre())
+        assertTrue(Recomposer.runningRecomposers.value.none { it.hasPendingWork })
+    }
+
+    @Test
     fun `the picture is complete at once and nothing animates`() {
         val url = pictures.picture("/medium/1.png", RED)
         compose.mainClock.autoAdvance = false
@@ -269,8 +293,12 @@ class PosterFadeOffTest {
         }
         compose.mainClock.advanceTimeByFrame()
         pictures.await(compose, url)
-        val image = compose.onNodeWithTag(PosterFadeTest.POSTER).captureToImage().asAndroidBitmap()
-        assertEquals(RED, image.getPixel(image.width / 2, image.height / 2))
+        assertEquals(RED, centre())
         assertTrue(Recomposer.runningRecomposers.value.none { it.hasPendingWork })
+    }
+
+    private fun centre(): Int {
+        val image = compose.onNodeWithTag(PosterFadeTest.POSTER).captureToImage().asAndroidBitmap()
+        return image.getPixel(image.width / 2, image.height / 2)
     }
 }
