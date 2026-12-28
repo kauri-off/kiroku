@@ -192,6 +192,40 @@ class MangaListScreenTest {
     }
 
     @Test
+    @Config(qualifiers = "en-w840dp-h891dp")
+    fun removingTheSourceOfAFarTapKeepsTheDestination() =
+        removeSourceDuringTap("Planned", "plan_to_read", "Rain at the Edge of Town", "The Lantern District")
+
+    @Test
+    fun removingTheSourceOfAnAdjacentTapKeepsTheDestination() =
+        removeSourceDuringTap("Dropped", "dropped", "No titles in Dropped", "A second reading")
+
+    private fun removeSourceDuringTap(
+        label: String,
+        code: String,
+        destination: String,
+        outgoing: String,
+    ) {
+        val remaining = mangaListFixture()
+        val status = MangaReadingStatus("rereading")
+        val extra = mangaEntry.copy(id = MangaId(99), titles = Titles("A second reading"), status = status, posterUrl = null)
+        show(mangaListFixture(remaining.entries + extra), status)
+        compose.onNodeWithText("Rereading").assertIsSelected()
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithText(label).assertIsDisplayed().performClick()
+        compose.mainClock.advanceTimeBy(48)
+        compose.onNodeWithText(label).assertIsSelected()
+        assertEquals(status, state.tab)
+        compose.onNodeWithText(outgoing).assertIsDisplayed()
+        compose.runOnUiThread { state = state.copy(content = remaining) }
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
+        assertEquals(MangaReadingStatus(code), state.tab)
+        compose.onNodeWithText(label).assertIsSelected()
+        compose.onNodeWithText(destination).assertIsDisplayed()
+    }
+
+    @Test
     fun removingTheTargetOfATabTapDoesNotSelectAStalePage() {
         val extra = mangaEntry.copy(id = MangaId(99), status = MangaReadingStatus("rereading"), posterUrl = null)
         show(mangaListFixture(listOf(mangaEntry, extra)))

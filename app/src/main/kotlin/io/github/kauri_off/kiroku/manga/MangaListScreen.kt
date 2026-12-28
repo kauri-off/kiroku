@@ -168,9 +168,15 @@ internal fun rememberMangaListMotion(
 ): ListTabMotion {
     val statuses = content.statuses
     val previous = remember { MangaPager() }
+    val index =
+        remember(statuses, tab) {
+            val tapped = previous.motion?.tapTarget?.let { previous.statuses.getOrNull(it) }
+            content.pageIndex(tapped?.takeIf { it in statuses } ?: tab)
+        }
     val count = rememberUpdatedState(statuses.size)
-    val pager = remember(statuses) { previous.reusable(statuses) ?: PagerState(currentPage = content.pageIndex(tab)) { count.value } }
+    val pager = remember(statuses) { previous.reusable(statuses) ?: PagerState(currentPage = index) { count.value } }
     val motion = key(pager) { rememberListTabMotion(pager) }
+    LaunchedEffect(motion, index) { motion.show(index) }
     SideEffect {
         if (previous.motion === motion && statuses.size > previous.statuses.size) motion.composeAll()
         previous.statuses = statuses
@@ -330,7 +336,6 @@ private fun MangaPages(
     padding: PaddingValues,
     publicList: Boolean,
 ) {
-    val index = content.pageIndex(state.tab)
     val selection = rememberUpdatedState(state.tab)
     val statuses = rememberUpdatedState(content.statuses)
     val events = rememberUpdatedState(onEvent)
@@ -340,7 +345,6 @@ private fun MangaPages(
             if (status != selection.value) events.value(MangaListEvent.SelectTab(status))
         }
     }
-    LaunchedEffect(motion, index) { motion.show(index) }
     // Compose can query the previous key map with the new page count.
     ListStatusPager(motion, key = { content.statuses.getOrNull(it)?.code ?: it }) { page ->
         val status = content.statuses.getOrNull(page) ?: return@ListStatusPager
