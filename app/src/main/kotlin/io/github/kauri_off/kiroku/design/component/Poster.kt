@@ -6,7 +6,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.ProvidedValue
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -36,7 +38,20 @@ import coil3.request.ImageRequest
 import io.github.kauri_off.kiroku.design.theme.Sizes
 
 internal val LocalRouteImages = staticCompositionLocalOf<ImageLoader?> { null }
-internal val LocalAwaitingImageSession = staticCompositionLocalOf { false }
+internal val LocalAwaitingImageSession = compositionLocalOf { false }
+
+@Composable
+internal fun routeImages(loader: ImageLoader?): ProvidedValue<ImageLoader?> {
+    val current = remember { mutableStateOf<ImageLoader?>(null) }
+    val initial = remember { LocalRouteImages providesComputed { current.value } }
+    val binding =
+        remember(loader) {
+            val previous = Snapshot.withoutReadObservation { current.value }
+            if (previous == null) initial else LocalRouteImages provides loader
+        }
+    current.value = loader
+    return binding
+}
 
 @Composable
 internal fun routeImageLoader(): ImageLoader? {

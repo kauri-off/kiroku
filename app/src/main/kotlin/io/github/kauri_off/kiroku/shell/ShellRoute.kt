@@ -21,7 +21,7 @@ import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.repository.BrowseList
 import io.github.kauri_off.kiroku.design.component.LocalAwaitingImageSession
 import io.github.kauri_off.kiroku.design.component.LocalOnTop
-import io.github.kauri_off.kiroku.design.component.LocalRouteImages
+import io.github.kauri_off.kiroku.design.component.routeImages
 import io.github.kauri_off.kiroku.design.theme.Spacing
 import io.github.kauri_off.kiroku.notShown
 import io.github.kauri_off.kiroku.profile.ProfileNotBuilt
@@ -63,6 +63,17 @@ fun ShellRoute(
     images: ImageLoader? = null,
     awaitingSession: Boolean = false,
 ) {
+    CompositionLocalProvider(routeImages(images), LocalAwaitingImageSession provides awaitingSession) {
+        ShellContent(navigator, snackbars, entries)
+    }
+}
+
+@Composable
+private fun ShellContent(
+    navigator: ShellNavigator,
+    snackbars: SnackbarHostState,
+    entries: ShellEntries,
+) {
     val decorators =
         listOf(
             rememberSaveableStateHolderNavEntryDecorator<NavKey>(),
@@ -75,7 +86,7 @@ fun ShellRoute(
             val stack =
                 navigator.stackOf(destination).mapIndexed { depth, key ->
                     if (key is TitleKey && key.suggestionsOwner != null) suggestionsOwner = SignInId(key.suggestionsOwner)
-                    val entry = provider(key).scopedTo(key, destination, depth, navigator, images, awaitingSession, suggestionsOwner)
+                    val entry = provider(key).scopedTo(key, destination, depth, navigator, suggestionsOwner)
                     if (key is BrowseKey && key.list == BrowseList.Suggestions) suggestionsOwner = key.owner?.let(::SignInId)
                     entry
                 }
@@ -125,8 +136,6 @@ private fun NavEntry<NavKey>.scopedTo(
     destination: Destination,
     depth: Int,
     navigator: ShellNavigator,
-    images: ImageLoader?,
-    awaitingSession: Boolean,
     suggestionsOwner: SignInId?,
 ): NavEntry<NavKey> {
     val entry = this
@@ -138,14 +147,17 @@ private fun NavEntry<NavKey>.scopedTo(
         val stack = navigator.stackOf(destination)
         val inStack = destination in navigator.visible && stack.getOrNull(depth) == key
         val onTop = inStack && navigator.visible.last() == destination && stack.lastIndex == depth
-        val waitForImages = awaitingSession && (suggestionsOwner != null || !key.hasPublicImages())
         CompositionLocalProvider(
             LocalOnTop provides onTop,
-            LocalRouteImages provides images,
-            LocalAwaitingImageSession provides waitForImages,
             LocalSuggestionsOwner provides suggestionsOwner,
         ) {
-            NoInputWhileLeaving(inStack) { entry.Content() }
+            NoInputWhileLeaving(inStack) {
+                if (suggestionsOwner == null && key.hasPublicImages()) {
+                    CompositionLocalProvider(LocalAwaitingImageSession provides false) { entry.Content() }
+                } else {
+                    entry.Content()
+                }
+            }
         }
     }
 }

@@ -41,7 +41,7 @@ import io.github.kauri_off.kiroku.core.model.Titles
 import io.github.kauri_off.kiroku.core.repository.ListRepository
 import io.github.kauri_off.kiroku.core.repository.MangaListReader
 import io.github.kauri_off.kiroku.design.MotionBounds
-import io.github.kauri_off.kiroku.design.component.LocalRouteImages
+import io.github.kauri_off.kiroku.design.component.routeImages
 import io.github.kauri_off.kiroku.design.composeRule
 import io.github.kauri_off.kiroku.design.registered
 import io.github.kauri_off.kiroku.design.theme.KirokuTheme
@@ -535,7 +535,7 @@ class ListPosterRefreshTest {
         row = current
         compose.setContent {
             val shown = checkNotNull(row)
-            CompositionLocalProvider(LocalRouteImages provides shown.loader) {
+            CompositionLocalProvider(routeImages(shown.loader)) {
                 KirokuTheme(dark = false, dynamicColor = false) {
                     placeholder = MaterialTheme.colorScheme.surfaceContainerHighest.toArgb()
                     ListScreen(shown.pane(), rememberHostShowing(null), onMode = {})

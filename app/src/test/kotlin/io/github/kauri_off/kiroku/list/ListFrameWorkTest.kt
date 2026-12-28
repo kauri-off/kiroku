@@ -32,11 +32,13 @@ import io.github.kauri_off.kiroku.core.fixtures.FixtureTime
 import io.github.kauri_off.kiroku.core.fixtures.Fixtures
 import io.github.kauri_off.kiroku.core.model.AnimeId
 import io.github.kauri_off.kiroku.core.model.ListStatus
+import io.github.kauri_off.kiroku.core.model.Session
 import io.github.kauri_off.kiroku.design.composeRule
 import io.github.kauri_off.kiroku.design.registered
 import io.github.kauri_off.kiroku.design.theme.KirokuTheme
 import io.github.kauri_off.kiroku.shell.AppRoute
 import io.github.kauri_off.kiroku.text.label
+import io.github.kauri_off.kiroku.wiring.AppGraph
 import io.github.kauri_off.kiroku.wiring.MainDispatcherRule
 import io.github.kauri_off.kiroku.wiring.MovingClock
 import io.github.kauri_off.kiroku.wiring.TestGraph
@@ -145,7 +147,7 @@ class ListFrameWorkTest {
     }
 
     // The frames from the first that composes a page until every page is composed, as the pages each composed.
-    private fun firstFrames(): List<Int> {
+    private fun firstFrames(graph: AppGraph = this.graph): List<Int> {
         Composer.setTracer(tracer)
         compose.mainClock.autoAdvance = false
         compose.setContent { KirokuTheme(dark = false, dynamicColor = false) { AppRoute(graph) } }
@@ -241,6 +243,23 @@ class ListFrameWorkTest {
         val pages = firstFrames()
         assertEquals("pages composed per frame: $pages", listOf(1, 1, 1, 1, 1), pages.filter { it > 0 })
         assertEquals("pages composed per frame: $pages", 1, pages.first())
+    }
+
+    @Test
+    fun `installing the session loader does not recompose pages at startup`() {
+        val loader = graph.newImageLoader(compose.activity)
+        val sessions = mutableListOf<Session>()
+        val scoped =
+            object : AppGraph by graph {
+                override fun imageLoaderFor(session: Session) = loader.also { sessions.add(session) }
+            }
+        try {
+            val pages = firstFrames(scoped)
+            assertEquals(listOf(Fixtures.reference.session), sessions)
+            assertEquals("pages composed per frame: $pages", listOf(1, 1, 1, 1, 1), pages.filter { it > 0 })
+        } finally {
+            loader.shutdown()
+        }
     }
 
     @Test
