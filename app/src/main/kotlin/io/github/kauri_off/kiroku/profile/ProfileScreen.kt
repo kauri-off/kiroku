@@ -53,7 +53,6 @@ import io.github.kauri_off.kiroku.core.model.UserProfile
 import io.github.kauri_off.kiroku.core.model.UserStatistics
 import io.github.kauri_off.kiroku.design.component.BarTitle
 import io.github.kauri_off.kiroku.design.component.ListReadProgress
-import io.github.kauri_off.kiroku.design.component.LocalRouteImages
 import io.github.kauri_off.kiroku.design.component.PageBlock
 import io.github.kauri_off.kiroku.design.component.RefreshBox
 import io.github.kauri_off.kiroku.design.component.ScreenScaffold
@@ -68,6 +67,7 @@ import io.github.kauri_off.kiroku.design.component.StatNumbers
 import io.github.kauri_off.kiroku.design.component.StateAction
 import io.github.kauri_off.kiroku.design.component.headingRoom
 import io.github.kauri_off.kiroku.design.component.pageBlocks
+import io.github.kauri_off.kiroku.design.component.routeImageLoader
 import io.github.kauri_off.kiroku.design.theme.Sizes
 import io.github.kauri_off.kiroku.design.theme.Spacing
 import io.github.kauri_off.kiroku.notShown
@@ -321,7 +321,7 @@ private fun Avatar(url: String?) {
             AsyncImage(
                 model = url,
                 contentDescription = null,
-                imageLoader = LocalRouteImages.current ?: return@Box,
+                imageLoader = routeImageLoader() ?: return@Box,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )

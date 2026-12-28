@@ -50,11 +50,11 @@ import io.github.kauri_off.kiroku.R
 import io.github.kauri_off.kiroku.core.model.TitlePicture
 import io.github.kauri_off.kiroku.design.component.BarTitle
 import io.github.kauri_off.kiroku.design.component.LocalOnTop
-import io.github.kauri_off.kiroku.design.component.LocalRouteImages
 import io.github.kauri_off.kiroku.design.component.Poster
 import io.github.kauri_off.kiroku.design.component.PosterSize
 import io.github.kauri_off.kiroku.design.component.ScreenSnackbarHost
 import io.github.kauri_off.kiroku.design.component.ScreenState
+import io.github.kauri_off.kiroku.design.component.routeImageLoader
 import io.github.kauri_off.kiroku.design.theme.DialogSystemBarAppearance
 import io.github.kauri_off.kiroku.design.theme.Sizes
 import io.github.kauri_off.kiroku.design.theme.Spacing
@@ -141,7 +141,7 @@ internal fun CoverViewer(
         pager.requestScrollToPage(destination)
     }
 
-    val loader = LocalRouteImages.current
+    val loader = routeImageLoader()
     val loaded = remember(loader) { mutableStateMapOf<GalleryPage, LoadedImageSource>() }
     val gallery = pages.size > 1
     val snackbars = remember { SnackbarHostState() }

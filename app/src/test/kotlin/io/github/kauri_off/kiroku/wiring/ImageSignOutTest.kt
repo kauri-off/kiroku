@@ -39,7 +39,7 @@ import io.github.kauri_off.kiroku.data.network.Device
 import io.github.kauri_off.kiroku.data.network.MalHosts
 import io.github.kauri_off.kiroku.data.sandbox.Sandbox
 import io.github.kauri_off.kiroku.data.sandbox.SandboxMal
-import io.github.kauri_off.kiroku.design.component.LocalRouteImages
+import io.github.kauri_off.kiroku.design.component.routeImageLoader
 import io.github.kauri_off.kiroku.design.composeRule
 import io.github.kauri_off.kiroku.design.registered
 import io.github.kauri_off.kiroku.design.theme.KirokuTheme
@@ -341,7 +341,7 @@ class ImageSignOutTest {
                     images = session?.let(graph::imageLoaderFor),
                     entries = { _, _ ->
                         entry<ListRoot> {
-                            val loader = LocalRouteImages.current
+                            val loader = routeImageLoader()
                             SideEffect { captured = loader }
                         }
                         entry<SearchRoot> {}
