@@ -106,10 +106,12 @@ class Demo(
             unexpected,
         )
 
+    val notificationStore = InMemoryNotificationStore()
+
     // On the real rules over a record in memory; built at its first use and following the list from its first run.
     val notifications: NotificationEngine by lazy {
         NotificationEngine(
-            InMemoryNotificationStore(),
+            notificationStore,
             alarm,
             shown,
             list,

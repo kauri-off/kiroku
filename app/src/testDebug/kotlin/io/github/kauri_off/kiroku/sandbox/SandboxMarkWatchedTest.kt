@@ -699,6 +699,38 @@ class SandboxMarkWatchedTest {
     }
 
     @Test
+    fun `a dismissed post before its record can report failure only while that same action is due`() {
+        val first = ready()
+        waited { first.withoutScreen.notificationRuns!!.run(RunTrigger.AppOpened) }
+        val next = first.coming().single { it.anime.id == soon }
+        val watched = first.entry(soon).values.watchedEpisodes
+        val said = Shown(next.episode, next.episode - watched, watched + 1, next.airsAt, next.notifyAt)
+        val shown = EpisodeNotifications(context, SOURCE, { TitleLanguage.Romaji })
+        time.ahead += Duration.between(now(), next.notifyAt).plusSeconds(1)
+        val owner = first.signIn()
+        waited { shown.post(next.anime, said, owner, alert = true) }
+        val mark = action()
+        dismiss()
+        val graph = started()
+        val before = graph.asked()
+        val tries = graph.tries()
+        waited {
+            tries.gaveUp(mark.copy(said = said.copy(airedAt = said.airedAt.minusSeconds(1))))
+            tries.gaveUp(mark.copy(said = said.copy(notifyAt = said.notifyAt.minusSeconds(1))))
+            tries.gaveUp(mark.copy(said = said.copy(episode = said.episode - 1)))
+            tries.gaveUp(mark.copy(episode = said.marks + 1))
+            tries.gaveUp(mark.copy(episode = said.marks + 1, said = said.copy(marks = said.marks + 1)))
+        }
+        assertEquals(null, posted(soon))
+
+        waited { tries.gaveUp(mark) }
+
+        assertEquals(emptyList<String>(), graph.requests(before))
+        assertEquals(COULD_NOT_SAVE.format(mark.episode), posted(soon)?.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString())
+        assertEquals(said, shown().getValue(soon))
+    }
+
+    @Test
     fun `a late terminal answer cannot restore the withdrawn announcement`() {
         val graph = announced()
         val mark = action()
