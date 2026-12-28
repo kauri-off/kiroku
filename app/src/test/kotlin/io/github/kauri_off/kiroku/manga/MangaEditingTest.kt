@@ -1047,17 +1047,22 @@ class MangaEditingTest {
         }
 
     @Test
-    fun aListRefreshRepairsTheSnapshotAfterObservationStops() =
+    fun aListRefreshRepairsTheSnapshotAndRestartsObservation() =
         runTest {
             val backend = Backend()
             backend.observations = flowOf(Outcome.Success(backend.cache.value), Outcome.Failure(DataError.StorageError))
             val subject = start(backend)
             subject.event(MangaEditSheetEvent.Dismissed)
+            backend.observations = null
             backend.cache.value = snapshot(owner, entry.copy(chaptersRead = 24))
             subject.editing.listRefreshed(backend.cache.value)
             runCurrent()
             subject.editing.open(owner, entry.id, entry.titles.romaji)
             assertEquals("24", subject.open.form.chapters)
+            subject.event(MangaEditSheetEvent.Dismissed)
+            backend.cache.value = snapshot(owner, entry.copy(chaptersRead = 25))
+            runCurrent()
+            assertEquals(backend.cache.value, subject.editing.state.value.snapshot)
         }
 
     @Test
