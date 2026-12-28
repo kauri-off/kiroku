@@ -160,6 +160,93 @@ class PosterFadeTest {
         assertIdle()
     }
 
+    @Test
+    fun aRowKeepsFadingWhileTheNextPictureLoadsAndFails() {
+        val next = pictures.failing("/next.png", held = true)
+        rowWithReplacement()
+        compose.mainClock.advanceTimeBy(2 * FRAME)
+        val before = centre()
+        assertTrue(Color.blue(before) in 1..254)
+        changeRow(next)
+        val waiting = centre()
+        assertTrue(Integer.toHexString(waiting), Color.blue(waiting) in (Color.blue(before) + 1)..254)
+        pictures.release()
+        arrive(next)
+        assertEquals(waiting, centre())
+        compose.mainClock.advanceTimeBy(MotionBounds.CHANGE)
+        assertEquals(BLUE, centre())
+        assertIdle()
+    }
+
+    @Test
+    fun aRowFadesFromTheVisibleBlendWhenAnotherPictureArrives() {
+        val next = pictures.picture("/next.png", GREEN, held = true)
+        rowWithReplacement()
+        compose.mainClock.advanceTimeBy(2 * FRAME)
+        changeRow(next)
+        val waiting = centre()
+        pictures.release()
+        arrive(next)
+        assertEquals(waiting, centre())
+        compose.mainClock.advanceTimeBy(2 * FRAME)
+        val blend = centre()
+        assertTrue(Integer.toHexString(blend), Color.red(blend) > 0 && Color.blue(blend) > 0 && Color.green(blend) > 0)
+        compose.mainClock.advanceTimeBy(MotionBounds.CHANGE)
+        assertEquals(GREEN, centre())
+        assertIdle()
+    }
+
+    @Test
+    fun aPortraitKeepsItsTopBandAsASquareFadesIn() {
+        rowWithReplacement()
+        assertEquals(GREEN, top())
+        compose.mainClock.advanceTimeBy(2 * FRAME)
+        val blend = top()
+        assertTrue(Integer.toHexString(blend), Color.red(blend) == 0 && Color.green(blend) in 1..254 && Color.blue(blend) in 1..254)
+        compose.mainClock.advanceTimeBy(MotionBounds.CHANGE)
+        assertEquals(BLUE, top())
+        assertIdle()
+    }
+
+    @Test
+    fun reversingToTheCachedPortraitStopsEveryOverlappingFade() {
+        val next = pictures.picture("/next.png", GREEN)
+        rowWithReplacement()
+        compose.mainClock.advanceTimeBy(2 * FRAME)
+        changeRow(next)
+        arrive(next)
+        compose.mainClock.advanceTimeBy(2 * FRAME)
+        assertTrue(Color.green(centre()) in 1..254)
+        changeRow(portrait)
+        assertEquals(RED, centre())
+        assertEquals(GREEN, top())
+        assertIdle()
+    }
+
+    private val portrait by lazy { pictures.picture("/portrait.png", RED, band = GREEN) }
+    private var rowUrl by mutableStateOf("")
+
+    private fun rowWithReplacement() {
+        rowUrl = portrait
+        val square = pictures.picture("/square.png", BLUE, width = 300, height = 300)
+        compose.mainClock.autoAdvance = false
+        compose.setContent { Themed { Poster(rowUrl, PosterSize.Row, Modifier.testTag(POSTER), rowKey = 1L) } }
+        compose.mainClock.advanceTimeByFrame()
+        arrive(portrait)
+        compose.mainClock.advanceTimeBy(MotionBounds.CHANGE)
+        assertEquals(RED, centre())
+        assertEquals(GREEN, top())
+
+        changeRow(square)
+        arrive(square)
+        assertEquals(RED, centre())
+    }
+
+    private fun changeRow(next: String) {
+        compose.runOnUiThread { applied { rowUrl = next } }
+        compose.mainClock.advanceTimeByFrame()
+    }
+
     @OptIn(InternalComposeTracingApi::class)
     @Test
     fun `pictures arriving on the List compose no row and no page`() {

@@ -13,11 +13,13 @@ import androidx.compose.ui.semantics.getOrNull
 import io.github.kauri_off.kiroku.design.MotionBounds
 import io.github.kauri_off.kiroku.manga.MangaListState
 import io.github.kauri_off.kiroku.manga.mangaListFixture
+import io.github.kauri_off.kiroku.screenshots.RemoteImages
 import io.github.kauri_off.kiroku.screenshots.ScreenshotRegistry
 import io.github.kauri_off.kiroku.screenshots.Transition
 import io.github.kauri_off.kiroku.screenshots.WindowSize
 import io.github.kauri_off.kiroku.screenshots.case
 import io.github.kauri_off.kiroku.screenshots.contentCase
+import io.github.kauri_off.kiroku.screenshots.rowPosterTransition
 import io.github.kauri_off.kiroku.screenshots.shown
 import io.github.kauri_off.kiroku.shell.Destination
 import io.github.kauri_off.kiroku.shell.ShellMessage
@@ -49,8 +51,18 @@ class ListScreenshots : ScreenshotRegistry() {
     override val empty = shown(screen(ListFixtureStates.empty))
     override val error = shown(screen(ListFixtureStates.error))
 
+    @Composable
+    private fun ReplacingPoster(url: String?) {
+        val state = ListFixtureStates.watching
+        val rows = checkNotNull(state.page).rows
+        val first = rows.first()
+        val updated = listOf(first.copy(posterUrl = url ?: first.posterUrl)) + rows.drop(1)
+        FixtureListScreen(state.copy(content = ListFixtureStates.tabs(override = ListFixtureStates.watchingPage(updated))))
+    }
+
     override val cases =
         listOf(
+            case("poster-replaced") { ReplacingPoster(RemoteImages.SQUARE) },
             case("anime-mode", window = compact, largeText = true) { MyListMode() },
             case("manga-mode", window = compact, largeText = true) { MyListMode(manga = true) },
             case("anime-mode-wide", window = WindowSize(840, 600), largeText = true) { MyListMode() },
@@ -102,6 +114,7 @@ class ListScreenshots : ScreenshotRegistry() {
     // "+1" completes the top title: its row fades out and the rows below close up, a change inside the list.
     override val transitions =
         listOf(
+            rowPosterTransition("watching") { ReplacingPoster(it) },
             Transition(
                 "manga-mode",
                 start = "anime-mode",

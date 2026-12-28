@@ -137,7 +137,7 @@ private fun MediumPoster(
     val surface = MaterialTheme.colorScheme.surfaceContainerHighest
     val scope = rememberCoroutineScope()
     val motionScheme = MaterialTheme.motionScheme
-    val fade = remember(surface, motionScheme, scope) { PosterFade(ColorPainter(surface), motionScheme, scope) { keepPrevious } }
+    val fade = remember(surface, motionScheme, scope) { PosterFade(ColorPainter(surface), motionScheme, scope, row = keepPrevious) }
     key(url, retry?.generation) {
         AsyncImage(
             url,
