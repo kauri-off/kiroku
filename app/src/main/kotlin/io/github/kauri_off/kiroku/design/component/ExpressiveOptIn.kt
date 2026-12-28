@@ -37,16 +37,20 @@ fun RefreshBox(
     onRefresh: () -> Unit,
     modifier: Modifier = Modifier,
     contentAlignment: Alignment = Alignment.TopStart,
+    enabled: Boolean = true,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val state = rememberPullToRefreshState()
     PullToRefreshBox(
-        isRefreshing = isRefreshing,
-        onRefresh = onRefresh,
+        isRefreshing = enabled && isRefreshing,
+        onRefresh = { if (enabled) onRefresh() },
+        enabled = enabled,
         modifier = modifier,
         state = state,
         contentAlignment = contentAlignment,
-        indicator = { PullToRefreshDefaults.LoadingIndicator(state, isRefreshing, Modifier.align(Alignment.TopCenter)) },
+        indicator = {
+            if (enabled) PullToRefreshDefaults.LoadingIndicator(state, isRefreshing, Modifier.align(Alignment.TopCenter))
+        },
         content = content,
     )
 }

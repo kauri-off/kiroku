@@ -19,6 +19,7 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
@@ -51,6 +52,8 @@ import io.github.kauri_off.kiroku.list.ListOwner
 import io.github.kauri_off.kiroku.list.ListPane
 import io.github.kauri_off.kiroku.list.ListRoute
 import io.github.kauri_off.kiroku.list.ListScreen
+import io.github.kauri_off.kiroku.list.ListState
+import io.github.kauri_off.kiroku.manga.MangaListEvent
 import io.github.kauri_off.kiroku.manga.MangaListState
 import io.github.kauri_off.kiroku.manga.mangaEntry
 import io.github.kauri_off.kiroku.manga.mangaListFixture
@@ -218,6 +221,89 @@ class ListPosterRefreshTest {
         compose.mainClock.advanceTimeBy(MotionBounds.CHANGE)
         assertEquals(BLUE, pixel())
         assertEquals(2, pictures.asked.count { it.first == failed })
+    }
+
+    @Test
+    fun expiringDuringAMangaPullKeepsVisiblePostersAndScroll() = expireManga(filtered = false)
+
+    @Test
+    fun expiringDuringAFilteredMangaPullKeepsVisiblePostersAndScroll() = expireManga(filtered = true)
+
+    private fun expireManga(filtered: Boolean) {
+        val old = pictures.picture("/old.png", RED)
+        val stable = pictures.picture("/stable.png", BLUE)
+        val failed = pictures.failing("/next.png")
+        val events = mutableListOf<MangaListEvent>()
+        val books = (1L..16L).map { mangaEntry.copy(id = MangaId(it), titles = Titles("Paper $it"), posterUrl = null) }
+
+        fun screen(
+            url: String,
+            refreshing: Boolean = false,
+            expired: Boolean = false,
+        ): MangaListState {
+            val entries = books.toMutableList()
+            entries[1] = entries[1].copy(titles = Titles(TITLE), posterUrl = url)
+            entries[2] = entries[2].copy(posterUrl = stable)
+            return MangaListState(
+                SignInId("first"),
+                mangaListFixture(entries).copy(refreshing = refreshing, canEdit = !expired),
+                sessionExpired = expired,
+                filter = ListState.Typed("Paper".takeIf { filtered }),
+                matches = entries.takeIf { filtered },
+            )
+        }
+
+        var state by mutableStateOf(screen(old))
+        compose.setContent {
+            KirokuTheme(dark = false, dynamicColor = false) {
+                ListScreen(ListPane.Manga(state, { events += it }), rememberHostShowing(null), onMode = {})
+            }
+        }
+        pictures.await(compose, old)
+        pictures.await(compose, stable)
+        locatePoster()
+        compose.runOnIdle { state = screen(failed) }
+        pictures.await(compose, failed)
+        assertTrue(pictures.result(failed) is ErrorResult)
+        assertEquals(RED, pixel())
+        pull()
+        assertEquals(listOf(MangaListEvent.Refresh), events)
+        compose.runOnIdle { state = screen(failed, refreshing = true) }
+        val scroll = SemanticsProperties.VerticalScrollAxisRange
+        val list = compose.onNode(SemanticsMatcher.keyIsDefined(scroll) and hasAnyDescendant(hasText(TITLE)))
+        list.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 20f) }
+        val position = list.fetchSemanticsNode().config[scroll].value()
+        assertTrue(position > 0)
+        assertEquals(RED, pixel())
+        assertEquals(BLUE, pixel("Paper 3"))
+
+        compose.mainClock.autoAdvance = false
+        compose.runOnUiThread {
+            pictures.loader.memoryCache!!.clear()
+            state = screen(failed, refreshing = true, expired = true)
+            Snapshot.sendApplyNotifications()
+        }
+        repeat(4) {
+            compose.mainClock.advanceTimeByFrame()
+            assertEquals(RED, pixel())
+            assertEquals(BLUE, pixel("Paper 3"))
+        }
+        compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.ProgressBarRangeInfo)).assertDoesNotExist()
+        compose.mainClock.autoAdvance = true
+        compose.runOnIdle { state = screen(failed, expired = true) }
+        compose.onNodeWithText("Session expired").assertExists()
+        assertEquals(RED, pixel())
+        assertEquals(BLUE, pixel("Paper 3"))
+        assertEquals(position, list.fetchSemanticsNode().config[scroll].value())
+        assertEquals(1, attempts(old))
+        assertEquals(1, attempts(failed))
+        assertEquals(1, attempts(stable))
+        pull()
+        assertEquals(listOf(MangaListEvent.Refresh), events)
+        val book = compose.onNodeWithText(TITLE)
+        assertFalse(SemanticsActions.OnLongClick in book.fetchSemanticsNode().config)
+        book.performClick()
+        assertEquals(MangaId(2), (events.last() as MangaListEvent.Open).entry.id)
     }
 
     @Test
@@ -486,9 +572,9 @@ class ListPosterRefreshTest {
 
     private fun awaitRequest(url: String) = compose.waitUntil(5_000) { pictures.received.any { it.url.toString() == url } }
 
-    private fun pixel() = capture().let { it.getPixel(x, it.height / 2) }
+    private fun pixel(title: String = TITLE) = capture(title).let { it.getPixel(x, it.height / 2) }
 
-    private fun capture() = compose.onNode(hasText(TITLE) and hasClickAction()).captureToImage().asAndroidBitmap()
+    private fun capture(title: String = TITLE) = compose.onNode(hasText(title) and hasClickAction()).captureToImage().asAndroidBitmap()
 
     private companion object {
         const val TITLE = "Paper Gardens"

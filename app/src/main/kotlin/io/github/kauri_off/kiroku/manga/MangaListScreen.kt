@@ -1,6 +1,5 @@
 package io.github.kauri_off.kiroku.manga
 
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
@@ -204,7 +203,6 @@ internal fun MangaListBody(
     padding: PaddingValues,
     publicList: Boolean = false,
 ) {
-    val refresh = { onEvent(MangaListEvent.Refresh) }
     val body = Modifier.padding(padding)
     when (val content = state.content) {
         MangaListContent.Loading -> ScreenState(ScreenState.Loading, body)
@@ -243,7 +241,12 @@ internal fun MangaListBody(
                         rememberMangaScroll(rows, content.streaming, forgetWhenEmpty = publicList && !content.streaming)
                     }
                 }
-            val pages: @Composable () -> Unit = {
+            RefreshBox(
+                isRefreshing = content.refreshing,
+                onRefresh = { onEvent(MangaListEvent.Refresh) },
+                modifier = Modifier.belowBars(padding).fillMaxSize(),
+                enabled = publicList || !state.sessionExpired,
+            ) {
                 if (motion == null) {
                     val matches = state.matches.takeIf { state.filter.session == state.activeFilterSession }
                     key(state.activeFilterSession, state.filter.text, content.language.name) {
@@ -273,12 +276,6 @@ internal fun MangaListBody(
                 } else {
                     MangaPages(state, content, motion, scrolls, onEvent, pagePadding, publicList)
                 }
-            }
-            val pagerBody = Modifier.belowBars(padding).fillMaxSize()
-            if (state.sessionExpired && !publicList) {
-                Box(pagerBody) { pages() }
-            } else {
-                RefreshBox(content.refreshing, refresh, pagerBody) { pages() }
             }
         }
     }
