@@ -27,6 +27,7 @@ import io.github.kauri_off.kiroku.search.RecordTitleVisit
 import io.github.kauri_off.kiroku.search.recentOpeningIsCurrent
 import io.github.kauri_off.kiroku.shell.LocalSuggestionsOwner
 import io.github.kauri_off.kiroku.shell.ShellMessages
+import io.github.kauri_off.kiroku.shell.TitleImages
 import io.github.kauri_off.kiroku.wiring.AppGraph
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
@@ -94,8 +95,9 @@ fun TitleRoute(
     val context = LocalContext.current
     val state by title.state.collectAsScreenState()
     val recordableOwner = owner ?: key.opened?.session?.owner
+    val shown = state as? TitleState.Shown
     val anime =
-        (state as? TitleState.Shown)
+        shown
             ?.page
             ?.anime
             ?.takeIf { recordableOwner == null || state.session?.owner == recordableOwner }
@@ -110,9 +112,8 @@ fun TitleRoute(
     )
     var coverOpen by rememberSaveable(key.id) { mutableStateOf(false) }
     CountAsShown(title.shown)
-    TitleScreen(
-        state = (state as? TitleState.Shown)?.copy(coverOpen = coverOpen) ?: state,
-        onEvent = { event ->
+    val onEvent: (TitleEvent) -> Unit =
+        { event ->
             when (event) {
                 TitleEvent.Back -> links.back()
                 TitleEvent.OpenCover -> coverOpen = true
@@ -134,9 +135,11 @@ fun TitleRoute(
                 TitleEvent.SignIn -> links.signIn()
                 else -> title.onEvent(event)
             }
-        },
-        snackbars = snackbars,
-    )
+        }
+    val unowned = shown != null && shown.session == null && shown.page.entry == null
+    TitleImages(unowned, key.recentOwner) {
+        TitleScreen(shown?.copy(coverOpen = coverOpen) ?: state, onEvent, snackbars)
+    }
     EditSheetRoute(editor, messages, takes = { it == id })
 }
 

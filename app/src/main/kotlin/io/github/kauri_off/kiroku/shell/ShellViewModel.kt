@@ -30,7 +30,3 @@ class ShellViewModel(
         }
     }
 }
-
-internal class TitleImageOrigin(
-    val publicSummary: Boolean,
-) : ViewModel()

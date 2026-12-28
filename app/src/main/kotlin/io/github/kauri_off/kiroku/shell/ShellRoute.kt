@@ -9,7 +9,6 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
-import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDecorator
 import androidx.navigation3.runtime.EntryProviderScope
 import androidx.navigation3.runtime.NavEntry
@@ -24,7 +23,6 @@ import io.github.kauri_off.kiroku.design.component.LocalAwaitingImageSession
 import io.github.kauri_off.kiroku.design.component.LocalOnTop
 import io.github.kauri_off.kiroku.design.component.LocalRouteImages
 import io.github.kauri_off.kiroku.design.theme.Spacing
-import io.github.kauri_off.kiroku.manga.MangaTitleKey
 import io.github.kauri_off.kiroku.notShown
 import io.github.kauri_off.kiroku.profile.ProfileNotBuilt
 import io.github.kauri_off.kiroku.profile.ProfileNotBuiltKey
@@ -102,19 +100,23 @@ fun ShellRoute(
     }
 }
 
-@Composable
 private fun NavKey.hasPublicImages(): Boolean =
     when (this) {
         SearchRoot, MangaSearchKey, MangaRankingKey -> true
         is BrowseKey -> list != BrowseList.Suggestions
         is ProfileNotBuiltKey -> screen == ProfileNotBuilt.UserList && name != null
-        is TitleKey -> recentOwner == null && publicTitleImages(opened?.let { it.entry == null && it.session == null } == true)
-        is MangaTitleKey -> recentOwner == null && publicTitleImages(opened?.let { it.owner == null } == true)
         else -> false
     }
 
 @Composable
-private fun publicTitleImages(publicSummary: Boolean): Boolean = viewModel { TitleImageOrigin(publicSummary) }.publicSummary
+internal fun TitleImages(
+    unowned: Boolean,
+    recentOwner: String?,
+    content: @Composable () -> Unit,
+) {
+    val allowFallback = unowned && recentOwner == null && LocalSuggestionsOwner.current == null
+    CompositionLocalProvider(LocalAwaitingImageSession provides (LocalAwaitingImageSession.current && !allowFallback), content = content)
+}
 
 // Each entry's saved state and view models belong to its place in one stack since the last restart, never to its key alone.
 // Only the entry on top draws the snackbar host, also while Back's transition shows the one under it.
@@ -136,8 +138,7 @@ private fun NavEntry<NavKey>.scopedTo(
         val stack = navigator.stackOf(destination)
         val inStack = destination in navigator.visible && stack.getOrNull(depth) == key
         val onTop = inStack && navigator.visible.last() == destination && stack.lastIndex == depth
-        val publicImages = key.hasPublicImages()
-        val waitForImages = awaitingSession && (suggestionsOwner != null || !publicImages)
+        val waitForImages = awaitingSession && (suggestionsOwner != null || !key.hasPublicImages())
         CompositionLocalProvider(
             LocalOnTop provides onTop,
             LocalRouteImages provides images,

@@ -7,6 +7,9 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -26,6 +29,7 @@ import io.github.kauri_off.kiroku.core.model.MangaListSnapshot
 import io.github.kauri_off.kiroku.core.model.Session
 import io.github.kauri_off.kiroku.core.model.SessionOwner
 import io.github.kauri_off.kiroku.core.model.SignInId
+import io.github.kauri_off.kiroku.core.model.TitleLanguage
 import io.github.kauri_off.kiroku.core.model.owner
 import io.github.kauri_off.kiroku.core.repository.BrowseList
 import io.github.kauri_off.kiroku.core.repository.BrowseSession
@@ -50,6 +54,7 @@ import io.github.kauri_off.kiroku.design.registered
 import io.github.kauri_off.kiroku.design.theme.KirokuTheme
 import io.github.kauri_off.kiroku.list.ListMode
 import io.github.kauri_off.kiroku.manga.MangaTitleKey
+import io.github.kauri_off.kiroku.manga.MangaTitleSummary
 import io.github.kauri_off.kiroku.manga.PublicMangaListKey
 import io.github.kauri_off.kiroku.manga.mangaEntry
 import io.github.kauri_off.kiroku.manga.mangaFixture
@@ -70,6 +75,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import org.junit.Assert.assertEquals
@@ -100,9 +106,18 @@ class ListPosterStartupTest {
     private val title = FixtureAnime.exactToWatch
     private val rankedAnime = FixtureAnime.exactCaughtUp
     private val url = checkNotNull(title.posterUrl)
-    private val starts = CopyOnWriteArrayList<Session?>()
-    private val successes = CopyOnWriteArrayList<Session?>()
-    private val viewerLoads = CopyOnWriteArrayList<Session?>()
+    private val requests = CopyOnWriteArrayList<CoverRequest>()
+    private val loaded = CopyOnWriteArrayList<CoverRequest>()
+    private val starts get() = requests.filter { it.url == url }.map { it.session }
+    private val successes get() = loaded.filter { it.url == url }.map { it.session }
+    private val viewerLoads get() = loaded.filter { it.viewer }.map { it.session }
+
+    private data class CoverRequest(
+        val url: String,
+        val session: Session?,
+        val viewer: Boolean,
+    )
+
     private val loaders = mutableListOf<ImageLoader>()
 
     @get:Rule
@@ -300,6 +315,74 @@ class ListPosterStartupTest {
     }
 
     @Test
+    fun anAnimeReadBeforeShellValidationCannotExposeTheStoredCover() = accountCover(ListMode.Anime, restore = false)
+
+    @Test
+    fun aMangaReadBeforeShellValidationCannotExposeTheStoredCover() = accountCover(ListMode.Manga, restore = false)
+
+    @Test
+    fun aPublicAnimeOpeningCannotExposeTheStoredCoverAfterRecreation() = accountCover(ListMode.Anime, restore = true)
+
+    @Test
+    fun aPublicMangaOpeningCannotExposeTheStoredCoverAfterRecreation() = accountCover(ListMode.Manga, restore = true)
+
+    private fun accountCover(
+        mode: ListMode,
+        restore: Boolean,
+    ) {
+        val graph = graph()
+        val shellReady = CompletableDeferred<Session>()
+        val firstCollector = AtomicBoolean(true)
+        val delayed =
+            object : AppGraph by graph {
+                override val session =
+                    object : SessionRepository by graph.session {
+                        override fun observeSession() =
+                            flow {
+                                if (firstCollector.getAndSet(false)) emit(shellReady.await()) else emitAll(graph.session.observeSession())
+                            }
+                    }
+            }
+        val publicUrl = checkNotNull(rankedAnime.posterUrl)
+        val key =
+            when (mode) {
+                ListMode.Anime -> {
+                    val summary = title.copy(posterUrl = publicUrl, titles = rankedAnime.titles)
+                    TitleKey(title.id.value, TitleSummary(summary, null, null, null))
+                }
+                ListMode.Manga -> {
+                    val summary = mangaFixture.copy(posterUrl = publicUrl, titles = rankedAnime.titles)
+                    MangaTitleKey(MangaTitleSummary(summary, TitleLanguage.Romaji))
+                }
+            }
+        val name = if (mode == ListMode.Anime) title.titles.romaji else mangaFixture.titles.romaji
+        attach(if (restore) graph else delayed, OpenedPage(Destination.Search, key))
+        compose.onNodeWithContentDescription("Enlarge cover").performClick()
+        compose.onNodeWithContentDescription("Cover of ${rankedAnime.titles.romaji}").assertIsDisplayed()
+        assertTrue(CoverRequest(publicUrl, null, viewer = false) in loaded)
+        assertTrue(CoverRequest(publicUrl, null, viewer = true) in loaded)
+        val account = Fixtures.reference.session
+        compose.runOnIdle { sessionReady.complete(account) }
+        if (restore) {
+            awaitViewer(account)
+            compose.onNodeWithContentDescription("Cover of $name").assertIsDisplayed()
+            assertTrue(CoverRequest(url, account, viewer = true) in loaded)
+            requests.clear()
+            loaded.clear()
+            recreate(delayed)
+        }
+        compose.onNode(hasText(name) and hasAnyAncestor(isDialog())).assertIsDisplayed()
+        assertEquals(emptyList<CoverRequest>(), requests.filter { it.url == url })
+        if (restore) assertEquals(emptyList<CoverRequest>(), requests.filter { it.url == publicUrl })
+        compose.runOnIdle { shellReady.complete(account) }
+        awaitViewer(account)
+        compose.onNodeWithContentDescription("Cover of $name").assertIsDisplayed()
+        assertTrue(CoverRequest(url, account, viewer = false) in loaded)
+        assertTrue(CoverRequest(url, account, viewer = true) in loaded)
+        assertTrue(requests.none { it.url == url && it.session == null })
+    }
+
+    @Test
     fun aRestoredKeyWithoutItsViewModelsCannotUseThePreviousPublicOpening() {
         val summary = TitleSummary(title, null, null, null)
         attach(graph(), OpenedPage(Destination.Search, TitleKey(title.id.value, summary)))
@@ -385,7 +468,7 @@ class ListPosterStartupTest {
                         override fun observeSession() = flow { emit(next.await()) }
                     }
             }
-        starts.clear()
+        requests.clear()
         recreate(restored)
         assertNull((navigator.stack.last() as MangaTitleKey).opened)
         compose.onNodeWithContentDescription("Close cover").assertIsDisplayed()
@@ -445,7 +528,7 @@ class ListPosterStartupTest {
     }
 
     private fun awaitViewer(session: Session) {
-        compose.waitUntil(5_000) { compose.runOnIdle { session in viewerLoads } }
+        compose.waitUntil(5_000) { compose.runOnIdle { CoverRequest(url, session, viewer = true) in loaded } }
     }
 
     private fun assertLoadedOnce(expected: Session?) {
@@ -550,16 +633,17 @@ class ListPosterStartupTest {
     private fun loader(session: Session?): ImageLoader {
         val listener =
             object : EventListener() {
+                private fun ImageRequest.cover() = CoverRequest(data.toString(), session, extras[captureCoverIdentity] == true)
+
                 override fun onStart(request: ImageRequest) {
-                    if (request.data == url) starts.add(session)
+                    requests.add(request.cover())
                 }
 
                 override fun onSuccess(
                     request: ImageRequest,
                     result: SuccessResult,
                 ) {
-                    if (request.data == url) successes.add(session)
-                    if (request.extras[captureCoverIdentity] == true) viewerLoads.add(session)
+                    loaded.add(request.cover())
                 }
             }
         return imageLoaderBuilder(compose.activity, null, standInPosters, exports = session != null)

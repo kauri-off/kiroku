@@ -1,5 +1,8 @@
 package io.github.kauri_off.kiroku.manga
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.kauri_off.kiroku.ShownLoads
@@ -59,7 +62,7 @@ internal class MangaTitleViewModel(
     private val observed = MutableStateFlow(ConnectionObservation())
     private val page = MutableStateFlow(Page())
     private var load: Job? = null
-    private var owner: SessionOwner? = null
+    private var owner by mutableStateOf<SessionOwner?>(null)
     private var watchingOwner = false
     private var connectionWatch: Job? = null
     private var retryOwed = false
@@ -88,6 +91,7 @@ internal class MangaTitleViewModel(
     val shown = loads.shown
 
     private val initialSummary = opened?.takeIf { it.owner == null }
+    val hasUnownedSummary: Boolean get() = initialSummary != null && owner == null
 
     val state =
         combine(
