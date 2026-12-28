@@ -5,11 +5,11 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import io.github.kauri_off.kiroku.PublicListReads
 import io.github.kauri_off.kiroku.ShownLoads
 import io.github.kauri_off.kiroku.WhileShown
 import io.github.kauri_off.kiroku.core.error.DataError
 import io.github.kauri_off.kiroku.core.error.DataException
-import io.github.kauri_off.kiroku.core.error.Outcome
 import io.github.kauri_off.kiroku.core.list.TabSort
 import io.github.kauri_off.kiroku.core.list.defaultDirection
 import io.github.kauri_off.kiroku.core.list.defaultSort
@@ -22,14 +22,17 @@ import io.github.kauri_off.kiroku.core.model.ListStatus
 import io.github.kauri_off.kiroku.core.model.Session
 import io.github.kauri_off.kiroku.core.model.TitleLanguage
 import io.github.kauri_off.kiroku.core.repository.Connection
+import io.github.kauri_off.kiroku.core.repository.OwnedEntries
 import io.github.kauri_off.kiroku.core.repository.SessionRepository
 import io.github.kauri_off.kiroku.core.repository.UserLists
 import io.github.kauri_off.kiroku.core.user.UserListProgress
 import io.github.kauri_off.kiroku.core.user.UserListState
 import io.github.kauri_off.kiroku.core.user.ofUser
 import io.github.kauri_off.kiroku.notShown
+import io.github.kauri_off.kiroku.title.TitleEntries
 import io.github.kauri_off.kiroku.title.TitleSummary
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
@@ -49,8 +52,8 @@ import java.time.Clock
 // Of the person's own list it gets only its entries, to read, and of the shell only a way to say a refresh failed.
 class UserListViewModel(
     private val name: String,
-    private val lists: UserLists,
-    private val ownEntries: Flow<List<ListEntry>>,
+    lists: UserLists,
+    private val ownEntries: Flow<OwnedEntries>,
     private val session: SessionRepository,
     connection: Connection,
     private val clock: Clock,
@@ -102,7 +105,7 @@ class UserListViewModel(
     private val now = clock.instant()
 
     // The person's own entries once read, so a title page opens on his own status; unknown until then.
-    @Volatile private var own: Map<AnimeId, ListEntry>? = null
+    @Volatile private var own = TitleEntries()
 
     // The filter field's text, held as Compose state so the field reads each keystroke in the same frame.
     val filterInput: ListState.Typed get() = typed.value
@@ -110,6 +113,7 @@ class UserListViewModel(
     val filter: String? get() = filterInput.text
 
     private val loads = ShownLoads(viewModelScope, connection, whenShown = { startReading() }, again = { refresh(Asked.Again) })
+    private val publicLists = PublicListReads(lists, loads) { load?.isActive == true }
 
     // Collected while the page is shown; nothing is read before then.
     val shown: StateFlow<Unit> get() = loads.shown
@@ -133,19 +137,9 @@ class UserListViewModel(
                 launch {
                     ownEntries
                         .catch { if (it !is DataException) throw it }
-                        .collect { entries -> own = entries.associateBy { it.anime.id } }
+                        .collect { entries -> own = TitleEntries(entries) }
                 }
-                // The end of a read again is the refresh's to report, so a failed pull stays owed whatever arrives first.
-                var readAgain = false
-                lists.observeList(name).collect { read ->
-                    when (read) {
-                        is UserListState.None -> loads.ended(read.error)
-                        is UserListState.Whole -> if (read.again == null && !readAgain) loads.ended(null)
-                        is UserListState.Reading -> Unit
-                    }
-                    readAgain = read is UserListState.Whole && read.again != null
-                    model.update { it.copy(read = read) }
-                }
+                publicLists.reportListReads(name).collect { read -> model.update { it.copy(read = read) } }
             }
     }
 
@@ -170,31 +164,33 @@ class UserListViewModel(
         }
     }
 
-    // What a row shows of [id], with the person's own entry for it, for the title page it opens; none while his own
-    // entries are not known, so the page waits for its store rather than show him without the title.
     fun summaryOf(id: AnimeId): TitleSummary? {
-        val own = own ?: return null
+        val current = model.value
         val entries =
-            when (val read = model.value.read) {
+            when (val read = current.read) {
                 is UserListState.Reading -> read.entries
                 is UserListState.Whole -> read.entries
                 is UserListState.None, null -> return null
             }
         val anime = entries.firstOrNull { it.anime.id == id }?.anime ?: return null
-        return TitleSummary(anime, own[id], airing = null, session = model.value.session)
+        val entry = own.forSession(current.session).entries[id]
+        return TitleSummary(anime, entry, airing = null, session = current.session, language = state.value.language)
     }
 
     // A pull, a Retry or the connection back: the list is read again, or the read under way joined.
     private fun refresh(asked: Asked) {
         if (load?.isActive == true) return
         val held = model.value.read is UserListState.Whole
-        load =
-            viewModelScope.launch {
-                loads.started()
-                val error = (lists.refreshList(name) as? Outcome.Failure)?.error
-                loads.ended(error)
+        loads.started()
+        val job =
+            viewModelScope.launch(start = CoroutineStart.LAZY) {
+                val error = publicLists.refreshList(name)
                 if (error != null && held && asked != Asked.Retry && !error.ofUser) refreshFailed(error)
+                load = null
+                loads.ended(error)
             }
+        load = job
+        job.start()
     }
 
     private fun build(
@@ -222,6 +218,7 @@ class UserListViewModel(
             sortSheetOpen = model.sortSheetOpen,
             filter = input.text,
             filterSession = input.session,
+            language = model.language,
             sessionExpired = model.session is Session.Expired,
             now = now,
             reading =
@@ -274,7 +271,15 @@ class UserListViewModel(
         entries: List<ListEntry>,
         whole: Boolean,
     ): Orders {
-        val last = orders
+        val last =
+            orders?.takeIf {
+                when {
+                    it.whole != whole -> false
+                    it.over === entries -> true
+                    whole || it.over.size > entries.size -> false
+                    else -> entries.subList(0, it.over.size) == it.over
+                }
+            }
         val statuses =
             last
                 ?.ids
@@ -284,38 +289,21 @@ class UserListViewModel(
         val sorts = statuses.associateWith { sortOf(model, it) }
         if (last != null &&
             last.over === entries &&
-            last.whole == whole &&
             last.sorts == sorts &&
             last.language == model.language
         ) {
             return last
         }
         val ids =
-            when {
-                whole && (last == null || !last.whole || last.over !== entries) ->
-                    statuses.associateWith {
-                        sorted(
-                            entries,
-                            it,
-                            sorts,
-                            model.language,
-                        )
-                    }
-                else -> {
-                    val known =
-                        last
-                            ?.ids
-                            ?.values
-                            ?.flatten()
-                            ?.toHashSet()
-                            .orEmpty()
-                    val joined = entries.filter { it.anime.id !in known }.groupBy({ it.status }, { it.anime.id })
-                    statuses.associateWith { status ->
-                        if (last != null && (last.sorts[status] != sorts[status] || last.language != model.language)) {
-                            sorted(entries, status, sorts, model.language)
-                        } else {
-                            last?.ids?.get(status).orEmpty() + joined[status].orEmpty()
-                        }
+            if (whole && last == null) {
+                statuses.associateWith { sorted(entries, it, sorts, model.language) }
+            } else {
+                val joined = entries.subList(last?.over?.size ?: 0, entries.size).groupBy({ it.status }, { it.anime.id })
+                statuses.associateWith { status ->
+                    if (last != null && (last.sorts[status] != sorts[status] || last.language != model.language)) {
+                        sorted(entries, status, sorts, model.language)
+                    } else {
+                        last?.ids?.get(status).orEmpty() + joined[status].orEmpty()
                     }
                 }
             }

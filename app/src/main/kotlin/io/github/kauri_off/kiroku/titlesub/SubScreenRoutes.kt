@@ -8,8 +8,10 @@ import androidx.navigation3.runtime.NavKey
 import io.github.kauri_off.kiroku.CountAsShown
 import io.github.kauri_off.kiroku.collectAsScreenState
 import io.github.kauri_off.kiroku.core.model.AnimeId
+import io.github.kauri_off.kiroku.core.model.owner
 import io.github.kauri_off.kiroku.shell.LocalSuggestionsOwner
 import io.github.kauri_off.kiroku.title.TitleSummary
+import io.github.kauri_off.kiroku.title.titleSession
 import io.github.kauri_off.kiroku.wiring.AppGraph
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
@@ -70,7 +72,15 @@ fun RelatedRoute(
                 owner,
             )
         }
-    val state by related.state.collectAsScreenState()
+    val active = titleSession(graph)
+    val current = related.state.collectAsScreenState().value
+    val state =
+        if (current is RelatedState.Shown && current.session?.owner != active?.owner) {
+            val groups = current.groups.map { group -> group.copy(rows = group.rows.map { it.copy(entry = null) }) }
+            current.copy(groups = groups, session = null)
+        } else {
+            current
+        }
     CountAsShown(related.shown)
     RelatedScreen(
         state = state,

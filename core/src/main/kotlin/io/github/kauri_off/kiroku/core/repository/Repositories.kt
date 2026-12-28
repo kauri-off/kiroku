@@ -27,6 +27,7 @@ import io.github.kauri_off.kiroku.core.model.sameAsWritten
 import io.github.kauri_off.kiroku.core.notify.Coming
 import io.github.kauri_off.kiroku.core.notify.NotificationSettings
 import io.github.kauri_off.kiroku.core.notify.SentNotification
+import io.github.kauri_off.kiroku.core.user.UserListRead
 import io.github.kauri_off.kiroku.core.user.UserListState
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -547,11 +548,17 @@ interface OwnProfile {
 
 // Other users' lists as a screen sees them; whose list it is, is the name the person gave.
 interface UserLists {
+    // The last read that returned a whole list, a private list or an unknown user, if any. Never starts a read.
+    fun lastListRead(name: String): UserListRead?
+
     // Read once however many observe it, a part at a time while one does; a failed read is tried again when one comes.
     fun observeList(name: String): Flow<UserListState>
 
-    // The person asked: reads the list again, or joins the read under way; the list held stays unless the user's answer changed.
-    suspend fun refreshList(name: String): Outcome<Unit>
+    // Starts or joins a read and reports [lastListRead] as it was when that read began.
+    suspend fun refreshList(
+        name: String,
+        onRead: (UserListRead?) -> Unit = {},
+    ): Outcome<Unit>
 
     fun sameUser(
         a: String,

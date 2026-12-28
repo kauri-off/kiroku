@@ -3,6 +3,7 @@ package io.github.kauri_off.kiroku.titlesub
 import io.github.kauri_off.kiroku.core.error.DataError
 import io.github.kauri_off.kiroku.core.fixtures.FixtureAnime
 import io.github.kauri_off.kiroku.core.model.AnimeId
+import io.github.kauri_off.kiroku.core.model.TitleLanguage
 import io.github.kauri_off.kiroku.core.repository.ListWrite
 import io.github.kauri_off.kiroku.title.PageSummary
 import io.github.kauri_off.kiroku.title.TitleSummary
@@ -174,18 +175,28 @@ class RelatedViewModelTest {
             val shown = related(graph)
             showing(shown.state, shown.shown)
             advanceUntilIdle()
+            graph.preferences.setTitleLanguage(TitleLanguage.Japanese)
+            advanceUntilIdle()
             val summary = pageSummaryOf(graph)
             graph.readsHeld = true
             val related = related(graph, opened = summary)
             val details = details(graph, opened = summary)
+            val id = FixtureAnime.exactToWatch.id
             assertEquals(shown.state.value, related.state.value)
-            assertTrue(details.state.value is DetailsState.Shown)
+            assertEquals(TitleLanguage.Japanese, related.summaryOf(id)?.language)
+            val facts = (details.state.value as DetailsState.Shown).facts
+            assertTrue(facts.any { it is Fact.RomajiTitle })
+            assertTrue(facts.none { it is Fact.JapaneseTitle })
             showing(related.state, related.shown)
             showing(details.state, details.shown)
             runCurrent()
             assertEquals(shown.state.value, related.state.value)
-            assertTrue(details.state.value is DetailsState.Shown)
+            assertEquals(facts, (details.state.value as DetailsState.Shown).facts)
             graph.readsHeld = false
+            graph.preferences.setTitleLanguage(TitleLanguage.English)
+            advanceUntilIdle()
+            assertEquals(TitleLanguage.English, related.summaryOf(id)?.language)
+            assertTrue((details.state.value as DetailsState.Shown).facts.none { it is Fact.EnglishTitle })
             scope.cancel()
         }
 
@@ -250,6 +261,7 @@ class RelatedViewModelTest {
                             summary.entry,
                             summary.airing,
                             summary.session,
+                            summary.language,
                             PageSummary(fromRow, page.related, page.relatedAiring),
                         ),
                 )
@@ -273,6 +285,7 @@ class RelatedViewModelTest {
             entries[id],
             airing[id],
             graph.session.observeSession().first(),
+            graph.titleLanguage.first(),
             pageSummary(graph.anime.observeDetails(id).first()!!, entries, airing),
         )
     }

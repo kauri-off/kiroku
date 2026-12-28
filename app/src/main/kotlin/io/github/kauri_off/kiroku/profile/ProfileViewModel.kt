@@ -4,6 +4,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import io.github.kauri_off.kiroku.PublicListReads
 import io.github.kauri_off.kiroku.ShownLoads
 import io.github.kauri_off.kiroku.WhileShown
 import io.github.kauri_off.kiroku.core.error.DataError
@@ -30,6 +31,7 @@ import io.github.kauri_off.kiroku.shell.ShellMessage
 import io.github.kauri_off.kiroku.shell.ShellMessages
 import io.github.kauri_off.kiroku.stale
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -169,6 +171,7 @@ class ProfileViewModel(
             again = { refresh(Asked.Reconnect) },
             trackOutagesWhileShown = owner == ProfileOwner.Me,
         )
+    private val publicLists = PublicListReads(user, loads) { load?.isActive == true }
 
     // Collected while the Profile is shown; nothing is read for another user before then.
     val shown: StateFlow<Unit> get() = loads.shown
@@ -221,25 +224,16 @@ class ProfileViewModel(
     }
 
     // Asks for the list only once the screen was shown; a list not read whole yet shows how far it is, never statistics.
-    // The end of a read again is the refresh's to report, so a failed pull stays owed whatever arrives first.
     private fun otherContent(name: String): Flow<Built> =
         flow {
             emit(Built(ProfileContent.Loading))
             shownOnce.first { it }
-            var readAgain = false
-            // Recorded once, not at every part of a long read.
             var recorded = false
-            user.observeList(name).collect { list ->
+            publicLists.reportListReads(name).collect { list ->
                 if (!recorded && list.isOfUser()) {
                     recorded = true
                     opened.opened(name, user::sameUser)
                 }
-                when (list) {
-                    is UserListState.None -> loads.ended(list.error)
-                    is UserListState.Whole -> if (list.again == null && !readAgain) loads.ended(null)
-                    is UserListState.Reading -> Unit
-                }
-                readAgain = list is UserListState.Whole && list.again != null
                 emit(built(list))
             }
         }
@@ -274,10 +268,10 @@ class ProfileViewModel(
         val reconnectOwner = if (asked == Asked.Reconnect && isOwn.value) offlineReads?.owner else null
         reconnectingOwner = reconnectOwner
         val held = state.value.content is ProfileContent.Shown
-        load =
-            viewModelScope.launch {
+        loads.started()
+        val job =
+            viewModelScope.launch(start = CoroutineStart.LAZY) {
                 pulling.value = asked == Asked.Pull
-                loads.started()
                 val error =
                     if (isOwn.value || shownOwner != null) {
                         refreshOwn(asked, shownOwner)
@@ -286,19 +280,18 @@ class ProfileViewModel(
                         refreshList()
                     }
                 pulling.value = false
-                loads.ended(if (offlineReads != null) DataError.NoConnection else error)
                 if (error != null && held && asked != Asked.Retry && !error.ofUser && error != DataError.SessionExpired) {
                     messages.post(ShellMessage(ShellMessage.Text.RefreshFailed(error)))
                 }
+                val show = shownAfterReconnect
+                shownAfterReconnect = false
                 reconnectingOwner = null
-                if (shownAfterReconnect) {
-                    shownAfterReconnect = false
-                    if (reconnectOwner != null && loads.isShowing && isOwn.value) {
-                        load = null
-                        refresh(Asked.Shown, reconnectOwner)
-                    }
-                }
+                load = null
+                loads.ended(if (offlineReads != null) DataError.NoConnection else error)
+                if (show && reconnectOwner != null && loads.isShowing && isOwn.value) refresh(Asked.Shown, reconnectOwner)
             }
+        load = job
+        job.start()
     }
 
     private suspend fun refreshOwn(
@@ -343,7 +336,7 @@ class ProfileViewModel(
     // A pull, a Retry, or the connection back: the list is read again, or the read under way is joined.
     private suspend fun refreshList(): DataError? {
         val name = (owner as? ProfileOwner.Other)?.name ?: return null
-        return (user.refreshList(name) as? Outcome.Failure)?.error
+        return publicLists.refreshList(name)
     }
 
     private suspend fun storedProfile(): UserProfile? =

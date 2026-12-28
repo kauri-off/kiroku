@@ -5,6 +5,7 @@ import io.github.kauri_off.kiroku.core.model.UserProfile
 import io.github.kauri_off.kiroku.core.repository.UserRepository
 import io.github.kauri_off.kiroku.core.user.RemoteUserLists
 import io.github.kauri_off.kiroku.core.user.UserListKeeper
+import io.github.kauri_off.kiroku.core.user.UserListRead
 import io.github.kauri_off.kiroku.core.user.UserListState
 import io.github.kauri_off.kiroku.data.db.RoomProfileStore
 import io.github.kauri_off.kiroku.data.list.MalUserLists
@@ -54,9 +55,14 @@ internal class LiveUser(
 
     override suspend fun refreshOwnProfile(expectedOwner: SignInId?) = own().refreshOwnProfile(expectedOwner)
 
+    override fun lastListRead(name: String) = keeper.lastListRead(name)
+
     override fun observeList(name: String): Flow<UserListState> = keeper.observeList(name)
 
-    override suspend fun refreshList(name: String) = keeper.refreshList(name)
+    override suspend fun refreshList(
+        name: String,
+        onRead: (UserListRead?) -> Unit,
+    ) = keeper.refreshList(name, onRead)
 
     override fun sameUser(
         a: String,

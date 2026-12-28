@@ -55,6 +55,7 @@ import io.github.kauri_off.kiroku.core.repository.BrowseSession
 import io.github.kauri_off.kiroku.core.repository.ListRepository
 import io.github.kauri_off.kiroku.core.repository.ListWrite
 import io.github.kauri_off.kiroku.core.repository.NoSignIn
+import io.github.kauri_off.kiroku.core.repository.OwnedEntries
 import io.github.kauri_off.kiroku.core.repository.Page
 import io.github.kauri_off.kiroku.core.repository.Ranked
 import io.github.kauri_off.kiroku.core.repository.RecentTitle
@@ -76,6 +77,7 @@ import io.github.kauri_off.kiroku.shell.ShellMessages
 import io.github.kauri_off.kiroku.shell.rememberShellNavigator
 import io.github.kauri_off.kiroku.signin.SignInOwner
 import io.github.kauri_off.kiroku.title.TitleKey
+import io.github.kauri_off.kiroku.title.TitleSummary
 import io.github.kauri_off.kiroku.wiring.AppGraph
 import io.github.kauri_off.kiroku.wiring.DemoRecentTitles
 import io.github.kauri_off.kiroku.wiring.MainDispatcherRule
@@ -608,6 +610,174 @@ class SearchRouteTest {
         scope.launch { graph.preferences.setTitleLanguage(TitleLanguage.English) }
         settle()
         compose.onNode(inView(anime.titles.preferred(TitleLanguage.English))).assertExists()
+    }
+
+    @Test
+    fun `opening a result with an older list entry keeps the displayed episode total before reads answer`() {
+        val row = FixtureAnime.exactToWatch
+        val old = row.copy(malEpisodes = 12, meanScore = 7.5)
+        val entries = Fixtures.reference.entries.map { if (it.anime.id == row.id) it.copy(anime = old) else it }
+        val source =
+            object : AppGraph by graph {
+                override val list =
+                    object : ListRepository by graph.list {
+                        override fun observeOwnedEntries() = flowOf(OwnedEntries(Fixtures.reference.session.signIn, entries))
+                    }
+            }
+        search(source)
+        typeKag()
+        graph.readsHeld = true
+        compose.onNode(inView(row.titles.romaji) and hasText(watching) and hasClickAction()).performClick()
+        settle()
+        compose.onNodeWithText("Watched 12\u00A0of\u00A024", substring = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun `a search result opens in its displayed language`() {
+        val messages = ShellMessages(scope, graph.list)
+        var opened: TitleLanguage? = null
+        compose.setContent {
+            KirokuTheme(dark = false, dynamicColor = false) {
+                SearchRoute(null, graph, messages, remember { SnackbarHostState() }, { _, summary -> opened = summary?.language }, {}, {})
+            }
+        }
+        settle()
+        typeKag()
+        scope.launch { graph.preferences.setTitleLanguage(TitleLanguage.English) }
+        settle()
+        compose.onNode(inView(checkNotNull(FixtureAnime.exactToWatch.titles.english)) and hasClickAction()).performClick()
+        settle()
+        assertEquals(TitleLanguage.English, opened)
+    }
+
+    @Test
+    fun `a retained Search title never replays progress for a replacement session while reads are held`() {
+        val active = MutableStateFlow<Session>(Fixtures.reference.session)
+        val source =
+            object : AppGraph by graph {
+                override val session =
+                    object : SessionRepository by graph.session {
+                        override fun observeSession() = active
+                    }
+            }
+        search(source)
+        typeKag()
+        val name = FixtureAnime.exactToWatch.titles.romaji
+        compose.onNode(inView(name) and hasClickAction()).performClick()
+        settle()
+        val progress = "Watched 12\u00A0of\u00A024"
+        compose.onNodeWithText(progress, substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Profile").performClick()
+        settle()
+        main.scheduler.advanceTimeBy(5_001)
+        graph.readsHeld = true
+        active.value = Session.SignedIn(SignInId("replacement"))
+        settle()
+        compose.onNodeWithText("Search").performClick()
+        settle()
+        compose.onNodeWithText(name).assertIsDisplayed()
+        compose.onNodeWithText(progress, substring = true).assertDoesNotExist()
+        graph.readsHeld = false
+        settle()
+        compose.onNodeWithText(progress, substring = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun `a translated search result opens without the previous owner's progress while the new list is late`() {
+        val active = MutableStateFlow<Session>(Fixtures.reference.session)
+        val source =
+            object : AppGraph by graph {
+                override val session =
+                    object : SessionRepository by graph.session {
+                        override fun observeSession() = active
+                    }
+            }
+        val messages = ShellMessages(scope, graph.list)
+        var opened: TitleSummary? = null
+        compose.setContent {
+            KirokuTheme(dark = false, dynamicColor = false) {
+                SearchRoute(null, source, messages, remember { SnackbarHostState() }, { _, summary -> opened = summary }, {}, {})
+            }
+        }
+        settle()
+        typeKag()
+        compose.onNode(inView(watching)).assertExists()
+        active.value = Session.SignedIn(SignInId("replacement"))
+        scope.launch { graph.preferences.setTitleLanguage(TitleLanguage.English) }
+        settle()
+        val name = checkNotNull(FixtureAnime.exactToWatch.titles.english)
+        compose.onNode(inView(name) and hasClickAction()).performClick()
+        val summary = checkNotNull(opened)
+        assertEquals(active.value, summary.session)
+        assertEquals(name, summary.title)
+        assertEquals(null, summary.entry)
+        compose.onNode(inView(watching)).assertDoesNotExist()
+    }
+
+    @Test
+    fun `an English search result opens with its name and progress even if the list has no translation`() = openResult(null)
+
+    @Test
+    fun `an English search result opens with its name and progress even if the list has an older translation`() = openResult("Library II")
+
+    @Test
+    fun `a Romaji search result opens with the displayed name over an older list name`() =
+        openResult("Library II", language = TitleLanguage.Romaji)
+
+    @Test
+    fun `an English search that falls back to Romaji opens with that name even when the list has English`() =
+        openResult("Library II", resultTitle = null)
+
+    private fun openResult(
+        listTitle: String?,
+        language: TitleLanguage = TitleLanguage.English,
+        resultTitle: String? = FixtureAnime.exactToWatch.titles.english,
+    ) {
+        val full = FixtureAnime.exactToWatch
+        val anime = full.copy(titles = full.titles.copy(english = resultTitle))
+        val older = full.copy(titles = full.titles.copy(romaji = "Toshokan", english = listTitle), malEpisodes = null, meanScore = null)
+        val fixtures = Fixtures.reference
+        val entries = fixtures.entries.map { if (it.anime.id == anime.id) it.copy(anime = older) else it }
+        val catalogue = fixtures.anime.map { if (it.id == anime.id) anime else it }
+        val source = TestGraph(Demo(fixtures.copy(entries = entries, anime = catalogue), scope))
+        scope.launch { source.preferences.setTitleLanguage(language) }
+        search(source)
+        typeKag()
+        val name = anime.titles.preferred(language)
+        source.readsHeld = true
+        compose.onNode(inView(name) and hasText(watching) and hasClickAction()).performClick()
+        settle()
+        compose.onNodeWithText(name).assertIsDisplayed()
+        compose.onNodeWithText("Watched 12\u00A0of\u00A024", substring = true).assertIsDisplayed()
+        source.readsHeld = false
+        settle()
+        assertEquals(anime.id, source.requested.first())
+        compose.onNodeWithText(name).assertIsDisplayed()
+    }
+
+    @Test
+    fun `a browse result opens in its displayed language`() {
+        val messages = ShellMessages(scope, graph.list)
+        var opened: TitleLanguage? = null
+        scope.launch { graph.preferences.setTitleLanguage(TitleLanguage.Japanese) }
+        compose.setContent {
+            KirokuTheme(dark = false, dynamicColor = false) {
+                BrowseRoute(
+                    BrowseKey(BrowseList.TopAiring),
+                    graph,
+                    messages,
+                    remember { SnackbarHostState() },
+                    onBack = {},
+                    onOpenTitle = { _, summary -> opened = summary?.language },
+                    onSignIn = {},
+                )
+            }
+        }
+        settle()
+        val standIn = SearchFixtureStates.standIn(Fixtures.reference)
+        val first = standIn.browse(BrowseList.TopAiring).first().anime
+        compose.onNode(hasText(first.titles.preferred(TitleLanguage.Japanese), substring = true) and hasClickAction()).performClick()
+        assertEquals(TitleLanguage.Japanese, opened)
     }
 
     private val topAiring = SearchFixtureStates.browseRows(BrowseList.TopAiring).first().title

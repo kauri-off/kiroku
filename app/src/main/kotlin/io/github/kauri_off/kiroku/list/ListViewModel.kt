@@ -39,10 +39,12 @@ import io.github.kauri_off.kiroku.shell.ShellMessages
 import io.github.kauri_off.kiroku.stale
 import io.github.kauri_off.kiroku.title.TitleSummary
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -60,6 +62,7 @@ import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -114,6 +117,7 @@ class ListViewModel(
     // Section 6.2: airing is a part of the rows, read again at the next pull or Retry when it could not be read.
     private val airingReads = MutableStateFlow(0)
     private var syncing: Job? = null
+    private var syncingFor = 0
     private val lane = background.limitedParallelism(1)
 
     // The owner whose list is read, until a first one is known.
@@ -196,7 +200,17 @@ class ListViewModel(
                 ListState(ListOwner.Me, ListContent.Loading, model.value.tab, filter = typed.value.text, now = clock.instant()),
             )
 
-    private val loads = ShownLoads(viewModelScope, connection, ::syncIfStale, ::syncUnlessSyncing)
+    private enum class Check { Shown, OwnerChanged }
+
+    private var deferredCheck: Check? = null
+    private val loads =
+        ShownLoads(
+            viewModelScope,
+            connection,
+            { syncIfStale(Check.Shown) },
+            ::syncUnlessSyncing,
+            shownAgain = { deferredCheck?.let { check -> viewModelScope.launch { syncIfStale(check) } } },
+        )
 
     // Collected while the List is shown; showing it syncs a stale list.
     val shown: StateFlow<Unit> get() = loads.shown
@@ -236,12 +250,24 @@ class ListViewModel(
         }
     }
 
+    private fun deferIfHidden(check: Check): Boolean {
+        deferredCheck = check.takeUnless { loads.isShowing }
+        return deferredCheck != null
+    }
+
     // A sync's end refreshes the stale airing data by itself; a list that needs no sync leaves that to its screen.
-    private suspend fun syncIfStale() {
+    private suspend fun syncIfStale(check: Check) {
+        if (deferIfHidden(check)) return
+        val owners = model.value.owners
+        val previous = syncing
+        if (syncingFor == owners && previous?.isActive == true) return
+        if (check == Check.OwnerChanged && session.observeSession().first() !is Session.SignedIn) return
         val stale = list.stale(clock.instant())
-        if (stale) syncUnlessSyncing()
+        if (stale && check == Check.Shown && readFor !== NOBODY_YET && session.observeSession().first().owner != readFor) return
+        if (owners != model.value.owners || syncing !== previous) return
+        if (deferIfHidden(check)) return
+        if (stale) startSync(fromUser = false)
         if (!settled && noAiringStored()) {
-            val owners = model.value.owners
             viewModelScope.launch { orderedAtStart(owners, stale) }
             return
         }
@@ -287,7 +313,23 @@ class ListViewModel(
         }
 
     private fun startSync(fromUser: Boolean) {
-        syncing = viewModelScope.launch { sync(fromUser) }
+        val owners = model.value.owners
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) { sync(fromUser, owners) }
+        syncingFor = owners
+        syncing = job
+        job.start()
+    }
+
+    private suspend fun syncEnded(
+        error: DataError?,
+        owners: Int,
+    ) {
+        if (error != DataError.NoConnection) return loads.ended(error)
+        val job = currentCoroutineContext().job
+        viewModelScope.launch {
+            job.join()
+            if (syncing === job && !job.isCancelled && model.value.owners == owners) loads.ended(error)
+        }
     }
 
     private fun syncUnlessSyncing() {
@@ -302,8 +344,9 @@ class ListViewModel(
             .map { it.owner }
             .distinctUntilChanged()
             .flatMapLatest { owner ->
-                if (readFor !== NOBODY_YET && readFor != owner) forgetOwner()
+                val previous = readFor
                 readFor = owner
+                if (previous !== NOBODY_YET && previous != owner) forgetOwner()
                 val schedules = airing.observeAiring().readAgainOnRetry(airingReads) { emptyMap() }
                 val read =
                     combine(list.observeOwnedEntries(), schedules, ::Pair).map { (owned, schedule) ->
@@ -351,11 +394,6 @@ class ListViewModel(
         settled = false
         entriesLoaded = false
         readEmpty = false
-        viewModelScope.launch {
-            filterBy(null)
-            saveTab()
-            if (session.observeSession().first() is Session.SignedIn && list.stale(clock.instant())) startSync(fromUser = false)
-        }
         model.update {
             it.copy(
                 entries = emptyMap(),
@@ -370,6 +408,12 @@ class ListViewModel(
                 refreshing = false,
                 owners = it.owners + 1,
             )
+        }
+        viewModelScope.launch {
+            loads.started()
+            filterBy(null)
+            saveTab()
+            syncIfStale(Check.OwnerChanged)
         }
     }
 
@@ -406,7 +450,7 @@ class ListViewModel(
         val model = model.value
         val entry = model.entries[id] ?: return null
         if (model.listOwner != model.session?.owner) return null
-        return TitleSummary(entry.anime, entry, model.airing[id], model.session, pageRead = id in pagesRead)
+        return TitleSummary(entry.anime, entry, model.airing[id], model.session, state.value.language, pageRead = id in pagesRead)
     }
 
     private fun build(
@@ -441,6 +485,7 @@ class ListViewModel(
             sortSheetOpen = model.sortSheetOpen,
             filter = input.text,
             filterSession = input.session,
+            language = model.language,
             posterAttempt = model.posterAttempt,
             refreshing = model.refreshing,
             sessionExpired = session is Session.Expired,
@@ -603,20 +648,20 @@ class ListViewModel(
     }
 
     // Pull-to-refresh, and a first sync with nothing ordered yet, order the list from what the sync brought.
-    private suspend fun sync(fromUser: Boolean) {
+    private suspend fun sync(
+        fromUser: Boolean,
+        owners: Int,
+    ) {
+        if (model.value.owners != owners) return
         model.update { it.copy(failure = null, refreshing = it.refreshing || fromUser) }
         loads.started()
-        val owners = model.value.owners
         // A pull asks for every tracked title's airing beside the sync; what is still asked after the wait goes on.
         val pulled = if (fromUser) viewModelScope.launch { airing.refresh() } else null
         downloads.incrementAndGet()
         try {
-            val result = list.sync()
-            loads.ended((result as? Outcome.Failure)?.error)
-            if (model.value.owners != owners) {
-                model.update { it.copy(refreshing = false) }
-                return
-            }
+            val result = list.sync(expectedOwner = readFor as? SignInId)
+            if (model.value.owners != owners || result == Outcome.Failure(DataError.ListEnded)) return
+            syncEnded((result as? Outcome.Failure)?.error, owners)
             // AniList is asked whatever MAL answered, an expired session included; offline the sync's repeat asks once it is back.
             if (result is Outcome.Failure && result.error != DataError.NoConnection) viewModelScope.launch { airing.refreshStale() }
             when (result) {
@@ -634,6 +679,7 @@ class ListViewModel(
         } finally {
             downloads.decrementAndGet()
         }
+        if (model.value.owners != owners) return
         model.update { it.copy(refreshing = false, refreshes = if (fromUser) it.refreshes + 1 else it.refreshes) }
         // A tab that went with the order gave way to another, which is the one to restore.
         saveTab()
@@ -655,6 +701,7 @@ class ListViewModel(
                 }
                 stored
             }
+        if (model.value.owners != owners) return
         if (stored) {
             ordered(owners, again = false) { if (noAiringStored()) airing.refreshStale() }
         } else if (model.value.orders != null && error != DataError.SessionExpired) {

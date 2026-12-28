@@ -16,6 +16,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.lifecycle.Lifecycle
+import androidx.navigation3.runtime.NavKey
 import coil3.EventListener
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
@@ -76,6 +77,8 @@ import io.github.kauri_off.kiroku.signin.FakeSignInGraph
 import io.github.kauri_off.kiroku.signin.SignInKey
 import io.github.kauri_off.kiroku.title.TitleKey
 import io.github.kauri_off.kiroku.title.TitleSummary
+import io.github.kauri_off.kiroku.titlesub.RecommendationsKey
+import io.github.kauri_off.kiroku.titlesub.RelatedKey
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -188,6 +191,9 @@ class ListPosterStartupTest {
     fun openingAPersonalTitleBeforeTheShellSessionKeepsTheCoverScoped() {
         show(earlyRows = true)
         compose.onNodeWithText(title.titles.romaji).performClick()
+        compose.onNodeWithText("Watched 12\u00A0of\u00A024", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Add to list").assertDoesNotExist()
+        compose.onNodeWithText("Watching").assertIsNotEnabled()
         compose.onNodeWithContentDescription("Enlarge cover").performClick()
         compose.onNodeWithContentDescription("Close cover").assertIsDisplayed()
         assertNull(navigator.hadSession)
@@ -199,9 +205,56 @@ class ListPosterStartupTest {
     }
 
     @Test
+    fun aRetainedTitleWaitsForProofWithoutOfferingAdd() =
+        retainedPage(TitleKey(title.id.value), title.titles.romaji, "Watched 12\u00A0of\u00A024")
+
+    @Test
+    fun retainedRelatedKeepsPublicRowsWhileWaitingForProof() =
+        retainedPage(RelatedKey(title.id.value), FixtureAnime.prequel.titles.romaji, "Completed")
+
+    @Test
+    fun retainedRecommendationsKeepsPublicRowsWhileWaitingForProof() =
+        retainedPage(RecommendationsKey(title.id.value), rankedAnime.titles.romaji, "Watching\u00A0· 8\u00A0/\u00A012")
+
+    private fun retainedPage(
+        key: NavKey,
+        name: String,
+        progress: String,
+    ) {
+        val account = Fixtures.reference.session
+        val graph = graph()
+        sessionReady.complete(account)
+        attach(graph, OpenedPage(Destination.Search, key))
+        val status = compose.onNodeWithText(progress, substring = true, useUnmergedTree = true)
+        status.assertIsDisplayed()
+        val shell = CompletableDeferred<Session>()
+        val local = CompletableDeferred<Session>()
+        val first = AtomicBoolean(true)
+        val delayed =
+            object : AppGraph by graph {
+                override val session =
+                    object : SessionRepository by graph.session {
+                        override fun observeSession() = flow { emit(if (first.getAndSet(false)) shell.await() else local.await()) }
+                    }
+            }
+        requests.clear()
+        recreate(delayed)
+        compose.onNodeWithText(name).assertIsDisplayed()
+        status.assertDoesNotExist()
+        compose.onNodeWithText("Add to list").assertDoesNotExist()
+        compose.runOnIdle { local.complete(account) }
+        status.assertIsDisplayed()
+        assertTrue(requests.isEmpty())
+        compose.runOnIdle { shell.complete(account) }
+        status.assertIsDisplayed()
+        assertTrue(requests.isNotEmpty())
+        assertTrue(requests.all { it.session == account })
+    }
+
+    @Test
     fun aPublicAnimeSummaryCanShowItsCoverWithoutASessionAnswer() {
         navigator.select(Destination.Search)
-        navigator.open(TitleKey(title.id.value, TitleSummary(title, null, null, null)))
+        navigator.open(TitleKey(title.id.value, TitleSummary(title, null, null, null, TitleLanguage.Romaji)))
         show()
         compose.onNodeWithContentDescription("Enlarge cover").performClick()
         compose.onNodeWithContentDescription("Cover of ${title.titles.romaji}").assertIsDisplayed()
@@ -290,7 +343,7 @@ class ListPosterStartupTest {
                     }
             }
         val entry = Fixtures.reference.entries.single { it.anime.id == title.id }
-        val summary = TitleSummary(title.copy(largePosterUrl = null), entry, null, sessions.value)
+        val summary = TitleSummary(title.copy(largePosterUrl = null), entry, null, sessions.value, TitleLanguage.Romaji)
         navigator.open(TitleKey(title.id.value, summary))
         val app = FakeSignInGraph(active)
         compose.setContent { KirokuTheme(dark = false, dynamicColor = false) { AppRoute(app, navigator) } }
@@ -433,7 +486,7 @@ class ListPosterStartupTest {
             when (mode) {
                 ListMode.Anime -> {
                     val summary = title.copy(posterUrl = publicUrl, titles = rankedAnime.titles)
-                    TitleKey(title.id.value, TitleSummary(summary, null, null, null))
+                    TitleKey(title.id.value, TitleSummary(summary, null, null, null, TitleLanguage.Romaji))
                 }
                 ListMode.Manga -> {
                     val summary = mangaFixture.copy(posterUrl = publicUrl, titles = rankedAnime.titles)
@@ -469,7 +522,7 @@ class ListPosterStartupTest {
 
     @Test
     fun aRestoredKeyWithoutItsViewModelsCannotUseThePreviousPublicOpening() {
-        val summary = TitleSummary(title, null, null, null)
+        val summary = TitleSummary(title, null, null, null, TitleLanguage.Romaji)
         attach(graph(), OpenedPage(Destination.Search, TitleKey(title.id.value, summary)))
         assertLoadedOnce(null)
         compose.runOnIdle { compose.activity.viewModelStore.clear() }
@@ -488,7 +541,7 @@ class ListPosterStartupTest {
         val graph = graph()
         val suggestions = BrowseKey(BrowseList.Suggestions, Fixtures.reference.session.signIn.value)
         attach(graph, OpenedPage(Destination.Search, suggestions))
-        compose.runOnIdle { navigator.open(TitleKey(title.id.value, TitleSummary(title, null, null, null))) }
+        compose.runOnIdle { navigator.open(TitleKey(title.id.value, TitleSummary(title, null, null, null, TitleLanguage.Romaji))) }
         checkProtectedTitle(graph)
     }
 
@@ -502,7 +555,7 @@ class ListPosterStartupTest {
                         override fun observeScope() = flowOf(scope)
                     }
             }
-        val key = TitleKey(title.id.value, TitleSummary(title, null, null, null), recentOwner = scope.key)
+        val key = TitleKey(title.id.value, TitleSummary(title, null, null, null, TitleLanguage.Romaji), recentOwner = scope.key)
         attach(graph, OpenedPage(Destination.Search, key))
         checkProtectedTitle(graph)
     }
@@ -519,7 +572,7 @@ class ListPosterStartupTest {
     fun aPersonalGalleryStillWaitsAfterRecreationAndClosesOnSignOut() {
         val graph = graph()
         val entry = Fixtures.reference.entries.first()
-        val summary = TitleSummary(entry.anime, entry, null, Fixtures.reference.session)
+        val summary = TitleSummary(entry.anime, entry, null, Fixtures.reference.session, TitleLanguage.Romaji)
         attach(graph, OpenedPage(Destination.List, TitleKey(entry.anime.id.value, summary)))
         navigator.hadSession = true
         navigator.sessionOwner = Fixtures.reference.session.signIn

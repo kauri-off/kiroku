@@ -10,7 +10,6 @@ import io.github.kauri_off.kiroku.core.error.Outcome
 import io.github.kauri_off.kiroku.core.model.Anime
 import io.github.kauri_off.kiroku.core.model.AnimeDetails
 import io.github.kauri_off.kiroku.core.model.AnimeId
-import io.github.kauri_off.kiroku.core.model.ListEntry
 import io.github.kauri_off.kiroku.core.model.Session
 import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.model.TitleLanguage
@@ -25,12 +24,16 @@ import io.github.kauri_off.kiroku.core.score.ScoreDistributionRepository
 import io.github.kauri_off.kiroku.readAgainOnRetry
 import io.github.kauri_off.kiroku.recommendationsNeedRefresh
 import io.github.kauri_off.kiroku.stale
+import io.github.kauri_off.kiroku.title.TitleEntries
+import io.github.kauri_off.kiroku.title.TitleRead
 import io.github.kauri_off.kiroku.title.TitleSummary
 import io.github.kauri_off.kiroku.title.airingOf
 import io.github.kauri_off.kiroku.title.entriesOf
 import io.github.kauri_off.kiroku.title.knownAiring
 import io.github.kauri_off.kiroku.title.knownEntries
+import io.github.kauri_off.kiroku.title.observeTitle
 import io.github.kauri_off.kiroku.title.withRead
+import io.github.kauri_off.kiroku.title.withRowTitles
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -65,12 +68,13 @@ abstract class SubScreenViewModel(
         val failure: DataError?,
         // The title's own store could not be read.
         val storeFailure: DataError? = null,
+        val opening: TitleSummary? = null,
     ) {
-        constructor(opened: TitleSummary) : this(opened.anime, opened.page?.details, opened.session, null)
+        constructor(opened: TitleSummary) : this(opened.anime, opened.page?.details, opened.session, null, opening = opened)
     }
 
     private class Stored(
-        val anime: Anime? = null,
+        val title: TitleRead = TitleRead(),
         val details: AnimeDetails? = null,
         val failure: DataError? = null,
     )
@@ -85,12 +89,21 @@ abstract class SubScreenViewModel(
 
     // A store that cannot be read fails the screen, as on the title page.
     private val stored =
-        combine(anime.observeAnime(id), anime.observeDetails(id)) { anime, details -> Stored(anime, details) }
-            .readAgainOnRetry(retries) { Stored(failure = it) }
+        combine(
+            anime.observeTitle(id, opened?.takeIf { it.headingLanguage != it.language }, clock, retries),
+            anime.observeDetails(id),
+        ) { title, details -> Stored(title, details) }.readAgainOnRetry(retries) { Stored(failure = it) }
 
     protected val title: Flow<Title> =
         combine(stored, session.observeSession(), failure) { stored, session, failure ->
-            Title(stored.anime ?: opened?.anime, stored.details ?: opened?.page?.details, session, failure, stored.failure)
+            Title(
+                stored.title.anime.withRowTitles(opened?.anime),
+                stored.details ?: opened?.page?.details,
+                session,
+                failure,
+                stored.failure,
+                stored.title.opening,
+            )
         }
 
     private val loads =
@@ -189,17 +202,12 @@ class RelatedViewModel(
     opened: TitleSummary? = null,
     owner: SignInId? = null,
 ) : SubScreenViewModel(id, anime, session, connection, clock, opened) {
-    private class ListRead(
-        val entries: Map<AnimeId, ListEntry> = emptyMap(),
-        val failure: DataError? = null,
-    )
-
     private class Sources(
         val title: Title,
-        val list: ListRead,
+        val list: TitleEntries,
         val airing: Map<AnimeId, Airing>,
     ) {
-        constructor(opened: TitleSummary) : this(Title(opened), ListRead(opened.knownEntries()), opened.knownAiring())
+        constructor(opened: TitleSummary) : this(Title(opened), TitleEntries(opened.knownEntries()), opened.knownAiring())
     }
 
     // Of the list and the airing, only the related titles; a list that cannot be read fails the screen.
@@ -213,16 +221,20 @@ class RelatedViewModel(
                     .toSet()
             }) { ids ->
                 combine(
-                    list.entriesOf(ids, owner).map { ListRead(it) }.readAgainOnRetry(retries) { ListRead(failure = it) },
+                    list.entriesOf(ids, owner).readAgainOnRetry(retries) { TitleEntries(failure = it) },
                     airing.airingOf(ids).readAgainOnRetry(retries) { emptyMap() },
                     ::Pair,
                 )
-            }.map { (title, around) -> Sources(title, around.first, around.second) }
+            }.map { (title, around) -> Sources(title, around.first.forSession(title.session), around.second) }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(), opened?.let(::Sources))
 
     val state: StateFlow<RelatedState> =
         combine(sources.filterNotNull(), titleLanguage, ::build)
-            .stateIn(viewModelScope, WhileShown, sources.value?.let { build(it, TitleLanguage.Romaji) } ?: RelatedState.Loading(null))
+            .stateIn(
+                viewModelScope,
+                WhileShown,
+                sources.value?.let { build(it, opened?.language ?: TitleLanguage.Romaji) } ?: RelatedState.Loading(null),
+            )
 
     fun onEvent(event: RelatedEvent) {
         if (event == RelatedEvent.Retry) retry()
@@ -230,16 +242,16 @@ class RelatedViewModel(
 
     // What the screen shows of a related title, for its page.
     fun summaryOf(id: AnimeId): TitleSummary? {
+        val language = (state.value as? RelatedState.Shown)?.language ?: return null
         val sources = sources.value ?: return null
         if (sources.list.failure != null) return null
         val entry = sources.list.entries[id]
-        // A related row knows less of a title than its list entry does.
-        val anime =
-            entry?.anime ?: sources.title.details
+        val row =
+            sources.title.details
                 ?.related
                 ?.firstOrNull { it.anime.id == id }
-                ?.anime ?: return null
-        return TitleSummary(anime, entry, sources.airing[id], sources.title.session)
+                ?.anime ?: entry?.anime ?: return null
+        return TitleSummary(row, entry, sources.airing[id], sources.title.session, language)
     }
 
     private fun build(
@@ -278,7 +290,7 @@ class DetailsViewModel(
 ) : SubScreenViewModel(id, anime, session, connection, clock, opened) {
     val state: StateFlow<DetailsState> =
         combine(title, titleLanguage, ::build)
-            .stateIn(viewModelScope, WhileShown, opened?.let { build(Title(it), TitleLanguage.Romaji) } ?: DetailsState.Loading(null))
+            .stateIn(viewModelScope, WhileShown, opened?.let { build(Title(it), it.language) } ?: DetailsState.Loading(null))
 
     fun onEvent(event: DetailsEvent) {
         if (event == DetailsEvent.Retry) retry()
@@ -292,9 +304,10 @@ class DetailsViewModel(
         val details = title.details
         val failure = title.failure
         val storeFailure = title.storeFailure
+        val heading = title.opening?.takeIf { it.language == language }?.headingLanguage ?: language
         return when {
             storeFailure != null -> DetailsState.Failed(storeFailure, title.session)
-            anime != null && details != null -> detailsState(anime, details, language, title.session, clock)
+            anime != null && details != null -> detailsState(anime, details, heading, title.session, clock)
             failure != null -> DetailsState.Failed(failure, title.session)
             else -> DetailsState.Loading(title.session)
         }

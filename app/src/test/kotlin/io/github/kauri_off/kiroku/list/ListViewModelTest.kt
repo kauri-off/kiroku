@@ -46,6 +46,8 @@ import io.github.kauri_off.kiroku.premiereOn
 import io.github.kauri_off.kiroku.shell.ShellMessage
 import io.github.kauri_off.kiroku.shell.ShellMessages
 import io.github.kauri_off.kiroku.title.TitlePage
+import io.github.kauri_off.kiroku.title.TitleState
+import io.github.kauri_off.kiroku.title.TitleViewModel
 import io.github.kauri_off.kiroku.wiring.MainDispatcherRule
 import io.github.kauri_off.kiroku.wiring.MovingClock
 import io.github.kauri_off.kiroku.wiring.TestGraph
@@ -68,6 +70,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -192,6 +195,49 @@ class ListViewModelTest {
             assertEquals(expected.map { it.anime.id }, s.ids())
             assertEquals(expected.map { it.anime.titles.preferred(TitleLanguage.English) }, s.page().rows.map { it.title })
             assertTrue(before != s.page().rows.map { it.title })
+        }
+
+    @Test
+    fun `a title opens in the row language before the store and preferences answer`() =
+        test { s ->
+            val graph = s.graph
+            val anime = FixtureAnime.exactToWatch
+            val before = s.page().rows.single { it.id == anime.id }
+            graph.preferences.setTitleLanguage(TitleLanguage.English)
+            advanceUntilIdle()
+            val row = s.page().rows.single { it.id == anime.id }
+            assertEquals(anime.titles.romaji, before.title)
+            assertEquals(anime.titles.english, row.title)
+            val summary = checkNotNull(s.list.summaryOf(row.id))
+            val language = CompletableDeferred<Unit>()
+            graph.readsHeld = true
+            val title =
+                TitleViewModel(
+                    row.id,
+                    graph.anime,
+                    graph.list,
+                    graph.airing,
+                    graph.session,
+                    graph.connection,
+                    graph.clock,
+                    graph.titleLanguage.onStart { language.await() },
+                    SavedStateHandle(),
+                    s.messages,
+                    summary,
+                )
+
+            fun heading() = (title.state.value as TitleState.Shown).page.title
+            assertEquals(row.title, heading())
+            showing(title.state, title.shown)
+            runCurrent()
+            assertEquals(row.title, heading())
+            graph.readsHeld = false
+            language.complete(Unit)
+            advanceUntilIdle()
+            assertEquals(row.title, heading())
+            graph.preferences.setTitleLanguage(TitleLanguage.Japanese)
+            advanceUntilIdle()
+            assertEquals(anime.titles.japanese, heading())
         }
 
     private suspend fun Subject.values(anime: Anime) =
@@ -1156,6 +1202,85 @@ class ListViewModelTest {
             assertEquals(listOf(tracked), source.requests.drop(asked))
         }
     }
+
+    @Test
+    fun `a second reconnect during failure handling retries once after the pull settles`() {
+        val lane = SyncLast(dispatcher)
+        test(demo = { Demo(set, it).apply { server.offline.value = true } }, background = lane) { s ->
+            val server = s.graph.demo.server
+            lane.release()
+            runCurrent()
+            assertEquals(1, s.graph.syncs)
+            server.offline.value = false
+            runCurrent()
+            lane.release()
+            runCurrent()
+            assertEquals(2, s.graph.syncs)
+            assertEquals(1, server.listDownloads)
+
+            server.offline.value = true
+            server.latency = 100.milliseconds
+            runCurrent()
+            s.list.onEvent(ListEvent.Refresh)
+            runCurrent()
+            lane.release()
+            runCurrent()
+            assertTrue(s.state.refreshing)
+            advanceTimeBy(server.latency)
+            runCurrent()
+            assertTrue(lane.deferred > 0)
+            server.offline.value = false
+            runCurrent()
+            assertTrue(s.state.refreshing)
+            assertEquals(3, s.graph.syncs)
+            lane.release()
+            runCurrent()
+            assertEquals(4, s.graph.syncs)
+            advanceUntilIdle()
+            lane.release()
+            runCurrent()
+            assertFalse(s.state.refreshing)
+            assertEquals(2, server.listDownloads)
+            server.offline.value = true
+            runCurrent()
+            server.offline.value = false
+            runCurrent()
+            assertEquals(4, s.graph.syncs)
+        }
+    }
+
+    @Test
+    fun `a reconnect before failure handling ends waits for a hidden List to be shown again`() {
+        val lane = SyncLast(dispatcher)
+        test(demo = { Demo(set, it).apply { server.offline.value = true } }, background = lane) { s ->
+            assertTrue(lane.deferred > 0)
+            s.graph.connectionSays.value = true
+            runCurrent()
+            s.screen.cancel()
+            runCurrent()
+            lane.release()
+            runCurrent()
+            assertEquals(1, s.graph.syncs)
+            s.screen = showing(s.list.state, s.list.shown)
+            runCurrent()
+            assertEquals(2, s.graph.syncs)
+            lane.release()
+            runCurrent()
+            assertEquals(2, s.graph.syncs)
+        }
+    }
+
+    @Test
+    fun `a signed out List owes no retry for the previous owner`() =
+        test(demo = { Demo(set, it).apply { server.offline.value = true } }) { s ->
+            assertEquals(1, s.graph.syncs)
+            s.graph.session.signOut()
+            runCurrent()
+            assertEquals(ListContent.SignedOut, s.state.content)
+            s.graph.demo.server.offline.value = false
+            runCurrent()
+            assertEquals(1, s.graph.syncs)
+        }
 
     @Test
     fun `with the session expired the List shown asks for its stale airing`() =

@@ -4,6 +4,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
@@ -82,6 +83,8 @@ import io.github.kauri_off.kiroku.wiring.AppGraph
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
 
+internal val LocalActiveSession = compositionLocalOf<Session?> { null }
+
 @Composable
 internal fun shellViewModel(graph: AppGraph): ShellViewModel =
     viewModel { ShellViewModel(graph.list, graph.mangaListEditor, graph.session.observeSession()) }
@@ -146,6 +149,7 @@ fun AppRoute(
     if (links != null) LinkTurns(links, navigator, mangaEditing)
     val origin = navigator.mangaEditOrigin()
     CompositionLocalProvider(
+        LocalActiveSession provides session,
         LocalMessageCovers provides covers,
         LocalMangaEditing provides mangaEditing,
         LocalMangaEditOrigin provides origin,

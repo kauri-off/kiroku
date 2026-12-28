@@ -55,7 +55,8 @@ class RecommendationsViewModelTest {
         runTest(dispatcher) {
             val scope = foregroundScope()
             val graph = TestGraph.over(scope)
-            val opened = TitleSummary(anime, null, null, fixture.session, pageSummary(details, emptyMap(), emptyMap()))
+            val page = pageSummary(details, emptyMap(), emptyMap())
+            val opened = TitleSummary(anime, null, null, fixture.session, TitleLanguage.Japanese, page)
             val vm = recommendations(graph, opened = opened)
             runCurrent()
             advanceUntilIdle()
@@ -63,6 +64,8 @@ class RecommendationsViewModelTest {
             assertEquals(0, graph.refreshes)
             assertEquals(details.recommendations.map { it.id }, shown(vm).rows.map { it.id })
             assertEquals(recommended, vm.summaryOf(recommended.id)?.anime)
+            assertEquals(recommended.titles.japanese, shown(vm).rows.first { it.id == recommended.id }.title)
+            assertEquals(TitleLanguage.Japanese, vm.summaryOf(recommended.id)?.language)
 
             graph.anime.refresh(anime.id)
             showing(vm.state, vm.shown)
@@ -166,7 +169,8 @@ class RecommendationsViewModelTest {
                 }
             val list =
                 object : ListSource by graph.list {
-                    override fun observeEntriesOf(ids: Set<AnimeId>) = graph.list.observeEntriesOf(ids).onStart { release.await() }
+                    override fun observeOwnedEntriesOf(ids: Set<AnimeId>) =
+                        graph.list.observeOwnedEntriesOf(ids).onStart { release.await() }
                 }
             val vm = recommendations(graph, repository = repository, list = list, onRefreshFailed = { errors += it })
             showing(vm.state, vm.shown)
@@ -284,6 +288,7 @@ class RecommendationsViewModelTest {
             graph.preferences.setTitleLanguage(TitleLanguage.English)
             runCurrent()
             assertEquals(other.titles.preferred(TitleLanguage.English), shown(vm).rows.single().title)
+            assertEquals(TitleLanguage.English, vm.summaryOf(other.id)?.language)
             assertEquals(1, responses.size)
 
             graph.preferences.setAdultInSearch(false)

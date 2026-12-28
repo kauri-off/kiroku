@@ -40,6 +40,7 @@ data class ListState(
     val matches: List<ListRow>? = null,
     val filterSession: Int = 0,
     val listOwner: SignInId? = null,
+    val language: TitleLanguage = TitleLanguage.Romaji,
     val posterAttempt: Int = 0,
 ) {
     init {

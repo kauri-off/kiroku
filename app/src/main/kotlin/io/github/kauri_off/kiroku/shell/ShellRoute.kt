@@ -132,10 +132,12 @@ private fun NavKey.hasPublicImages(): Boolean =
 internal fun TitleImages(
     unowned: Boolean,
     recentOwner: String?,
+    awaitingOwner: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val allowFallback = unowned && recentOwner == null && LocalSuggestionsOwner.current == null
-    CompositionLocalProvider(LocalAwaitingImageSession provides (LocalAwaitingImageSession.current && !allowFallback), content = content)
+    val wait = (LocalAwaitingImageSession.current && !allowFallback) || (awaitingOwner && LocalOnTop.current)
+    CompositionLocalProvider(LocalAwaitingImageSession provides wait, content = content)
 }
 
 // Each entry's saved state and view models belong to its place in one stack since the last restart, never to its key alone.

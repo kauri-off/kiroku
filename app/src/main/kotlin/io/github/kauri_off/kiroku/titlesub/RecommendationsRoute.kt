@@ -10,10 +10,12 @@ import io.github.kauri_off.kiroku.core.model.AnimeId
 import io.github.kauri_off.kiroku.core.model.owner
 import io.github.kauri_off.kiroku.edit.EditSheetRoute
 import io.github.kauri_off.kiroku.edit.editSheetViewModel
+import io.github.kauri_off.kiroku.shell.LocalActiveSession
 import io.github.kauri_off.kiroku.shell.LocalSuggestionsOwner
 import io.github.kauri_off.kiroku.shell.ShellMessage
 import io.github.kauri_off.kiroku.shell.ShellMessages
 import io.github.kauri_off.kiroku.title.TitleSummary
+import io.github.kauri_off.kiroku.title.titleSession
 import io.github.kauri_off.kiroku.wiring.AppGraph
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
@@ -59,7 +61,16 @@ fun RecommendationsRoute(
             )
         }
     val editor = editSheetViewModel(graph, messages)
-    val state = recommendations.state.collectAsScreenState().value
+    val active = titleSession(graph)
+    val current = recommendations.state.collectAsScreenState().value
+    val content = current.content
+    val state =
+        when {
+            content is RecommendationsContent.Shown && current.session?.owner != active?.owner ->
+                current.copy(content = content.copy(rows = content.rows.map { it.copy(entry = null) }), session = null)
+            LocalActiveSession.current == null -> current.copy(session = null)
+            else -> current
+        }
     CountAsShown(recommendations.shown)
     RecommendationsScreen(
         state = state,

@@ -12,6 +12,7 @@ import io.github.kauri_off.kiroku.core.repository.UserLists
 import io.github.kauri_off.kiroku.core.user.UserListState.None
 import io.github.kauri_off.kiroku.core.user.UserListState.Reading
 import io.github.kauri_off.kiroku.core.user.UserListState.Whole
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -28,6 +29,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -129,6 +131,64 @@ class UserListKeeperTest {
         }
 
     @Test
+    fun `only a successful read replaces the held entries even for an empty list`() =
+        runTest {
+            val source = ScriptedUserLists().apply { has("viewer", listOf(UserListPart(emptyList()))) }
+            val keeper = keeper(source)
+            assertEquals(null, keeper.lastListRead("viewer"))
+            assertEquals(0, keeper.holding)
+            val held = (shown(keeper, "viewer") as Whole).entries
+            val read = checkNotNull(keeper.lastListRead("VIEWER"))
+            source.failure = DataError.NoConnection
+            val failed = refresh(keeper, "viewer")
+            settle()
+            assertEquals(Outcome.Failure(DataError.NoConnection), failed.await())
+            assertSame(held, (shown(keeper, "viewer") as Whole).entries)
+            assertSame(read, keeper.lastListRead("viewer"))
+            source.failure = null
+            val success = refresh(keeper, "viewer")
+            assertSame(read, keeper.lastListRead("viewer"))
+            val joined = backgroundScope.async { keeper.refreshList("VIEWER") { assertSame(read, it) } }
+            settle()
+            assertEquals(Outcome.Success(Unit), success.await())
+            assertEquals(Outcome.Success(Unit), joined.await())
+            assertEquals(3, source.asked.size)
+            assertNotSame(held, (shown(keeper, "viewer") as Whole).entries)
+            assertNotSame(read, checkNotNull(keeper.lastListRead("viewer")))
+            keeper.forget()
+            assertEquals(null, keeper.lastListRead("viewer"))
+        }
+
+    @Test
+    fun `a continuous observer that misses progress still sees an identical successful refresh`() =
+        runTest {
+            for (entries in listOf(emptyList(), entries(0..2))) {
+                val source = ScriptedUserLists().apply { has("viewer", listOf(UserListPart(entries))) }
+                val keeper = keeper(source)
+                val resume = CompletableDeferred<Unit>()
+                val seen = mutableListOf<Whole>()
+                backgroundScope.launch {
+                    keeper.observeList("viewer").collect {
+                        if (it is Whole) {
+                            seen += it
+                            resume.await()
+                        }
+                    }
+                }
+                step()
+                assertEquals(1, seen.size)
+                val refreshed = refresh(keeper, "viewer")
+                step()
+                assertEquals(Outcome.Success(Unit), refreshed.await())
+                resume.complete(Unit)
+                runCurrent()
+                assertEquals(2, seen.size)
+                assertEquals(seen.first(), seen.last())
+                assertNotSame(seen.first().entries, seen.last().entries)
+            }
+        }
+
+    @Test
     fun `progress follows each part, with the total where the source names one`() =
         runTest {
             val source = ScriptedUserLists().apply { has("viewer", first.map { it.copy(total = 8) }) }
@@ -166,6 +226,28 @@ class UserListKeeperTest {
             settle()
             assertEquals(Outcome.Failure(DataError.PrivateList), asked.await())
             assertEquals(listOf("quiet", "nobody", "quiet"), source.asked)
+        }
+
+    @Test
+    fun `each answer about the user replaces the previous read and an offline failure keeps it`() =
+        runTest {
+            val source = ScriptedUserLists()
+            val keeper = keeper(source)
+            for (answer in listOf(DataError.PrivateList, DataError.UnknownUser)) {
+                val previous = keeper.lastListRead("viewer")
+                source.failure = answer
+                val asked = refresh(keeper, "viewer")
+                settle()
+                assertEquals(Outcome.Failure(answer), asked.await())
+                val read = checkNotNull(keeper.lastListRead("VIEWER"))
+                assertNotSame(previous, read)
+
+                source.failure = DataError.NoConnection
+                val offline = backgroundScope.async { keeper.refreshList("viewer") { assertSame(read, it) } }
+                settle()
+                assertEquals(Outcome.Failure(DataError.NoConnection), offline.await())
+                assertSame(read, keeper.lastListRead("viewer"))
+            }
         }
 
     @Test

@@ -2,6 +2,7 @@ package io.github.kauri_off.kiroku.statistics
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import io.github.kauri_off.kiroku.PublicListReads
 import io.github.kauri_off.kiroku.ShownLoads
 import io.github.kauri_off.kiroku.WhileShown
 import io.github.kauri_off.kiroku.core.error.DataError
@@ -19,6 +20,7 @@ import io.github.kauri_off.kiroku.core.user.UserListProgress
 import io.github.kauri_off.kiroku.core.user.UserListState
 import io.github.kauri_off.kiroku.readAgainOnRetry
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
@@ -44,7 +46,7 @@ class StatisticsViewModel(
     private val name: String?,
     session: SessionRepository,
     private val list: ListSource,
-    private val users: UserLists,
+    users: UserLists,
     connection: Connection,
     background: CoroutineDispatcher,
 ) : ViewModel() {
@@ -69,6 +71,7 @@ class StatisticsViewModel(
             },
             again = { refresh() },
         )
+    private val publicLists = PublicListReads(users, loads) { load?.isActive == true }
 
     // Collected while the page is shown; nothing of another user is read before then.
     val shown: StateFlow<Unit> get() = loads.shown
@@ -110,14 +113,7 @@ class StatisticsViewModel(
         flow {
             emit(StatisticsContent.Loading)
             shownOnce.first { it }
-            users.observeList(name).collect { held ->
-                when (held) {
-                    is UserListState.None -> loads.ended(held.error)
-                    is UserListState.Whole -> if (held.again == null) loads.ended(null)
-                    is UserListState.Reading -> Unit
-                }
-                emit(content(held))
-            }
+            publicLists.reportListReads(name).collect { emit(content(it)) }
         }
 
     private fun content(held: UserListState): StatisticsContent =
@@ -134,15 +130,23 @@ class StatisticsViewModel(
     // joined; the own list is downloaded only when it never was.
     private fun refresh() {
         if (load?.isActive == true) return
-        load =
-            viewModelScope.launch {
-                if (name == null && !neverSynced()) return@launch
-                loads.started()
-                if (name == null) firstSync.value = null
-                val error = (name?.let { users.refreshList(it) } ?: list.sync()) as? Outcome.Failure
-                if (name == null) firstSync.value = error?.error
-                loads.ended(error?.error)
+        loads.started()
+        val job =
+            viewModelScope.launch(start = CoroutineStart.LAZY) {
+                val error = if (name == null) syncIfNeeded() else publicLists.refreshList(name)
+                load = null
+                loads.ended(error)
             }
+        load = job
+        job.start()
+    }
+
+    private suspend fun syncIfNeeded(): DataError? {
+        if (!neverSynced()) return null
+        firstSync.value = null
+        val error = (list.sync() as? Outcome.Failure)?.error
+        firstSync.value = error
+        return error
     }
 
     private suspend fun neverSynced(): Boolean =

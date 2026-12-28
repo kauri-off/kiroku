@@ -63,12 +63,13 @@ class SourceRulesTest {
                 "fun a() = graph.list.write(step)\n",
                 "fun a() = post(ShellMessage(text, ShellMessage.Action.Change(id)))\n",
                 "val list = graph.list\n",
+                "val entries = graph.list.observeEntries()\n",
                 "class A(private val own: ListSource) : ViewModel()\n",
             )
         for (source in planted) assertEquals(source, 1, readOnlyListProblems("A.kt", source).size)
         val clean =
-            "class A(private val own: Flow<List<ListEntry>>, private val failed: (DataError) -> Unit)\n" +
-                "val a = graph.list.observeEntries()\n"
+            "class A(private val own: Flow<OwnedEntries>, private val failed: (DataError) -> Unit)\n" +
+                "val a = graph.list.observeOwnedEntries()\n"
         assertEquals(0, readOnlyListProblems("A.kt", clean).size)
     }
 

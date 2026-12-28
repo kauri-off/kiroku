@@ -13,7 +13,6 @@ import io.github.kauri_off.kiroku.core.error.Outcome
 import io.github.kauri_off.kiroku.core.model.Anime
 import io.github.kauri_off.kiroku.core.model.AnimeDetails
 import io.github.kauri_off.kiroku.core.model.AnimeId
-import io.github.kauri_off.kiroku.core.model.ListEntry
 import io.github.kauri_off.kiroku.core.model.Session
 import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.model.TitleLanguage
@@ -49,6 +48,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -71,10 +71,10 @@ class TitleViewModel(
     private val adultSearchChoice: Flow<AdultSearchChoice> = flowOf(AdultSearchChoice()),
     private val owner: SignInId? = null,
 ) : ViewModel() {
-    private class Sources(
+    private data class Sources(
         val anime: Anime?,
         val details: AnimeDetails?,
-        val list: ListRead,
+        val list: TitleEntries,
         val airing: Map<AnimeId, Airing>,
         val session: Session?,
         // The title's own store could not be read.
@@ -82,35 +82,27 @@ class TitleViewModel(
         // The opener knew the title's page was read; the store's details say so once they are read.
         val pageRead: Boolean = false,
         val chain: Map<AnimeId, AnimeDetails> = emptyMap(),
+        val opening: TitleSummary? = null,
+        val openingTotal: Boolean = false,
     ) {
-        // The store's answers are not known yet; the summary stands in for them in build.
         constructor(opened: TitleSummary) : this(
+            opened.anime,
             null,
-            null,
-            ListRead(opened.knownEntries()),
+            TitleEntries(opened.knownEntries()),
             opened.knownAiring(),
             opened.session,
             pageRead = opened.pageRead,
+            opening = opened,
         )
     }
 
-    private class ListRead(
-        val entries: Map<AnimeId, ListEntry> = emptyMap(),
-        val owner: SignInId? = null,
-        val failure: DataError? = null,
-    )
-
     private class Stored(
         val anime: Anime? = null,
+        val fresh: Anime? = null,
         val details: AnimeDetails? = null,
         // The stored pages of the chain of sequels.
         val chain: Map<AnimeId, AnimeDetails> = emptyMap(),
         val failure: DataError? = null,
-    )
-
-    private class Around(
-        val list: ListRead,
-        val airing: Map<AnimeId, Airing>,
     )
 
     private val moment = MutableStateFlow(TitleMoment(synopsisExpanded = saved[EXPANDED] ?: false))
@@ -138,29 +130,51 @@ class TitleViewModel(
     // The page's own airing ask, apart from its load: AniList's pace never holds the page's indicator or its walk.
     private var airingAsk: Job? = null
 
+    private val evidence = TitleEvidence(opened)
+
     // A store that cannot be read fails the page, as a list that cannot be read does, since its values would be unknown.
     private val stored =
-        combine(anime.observeAnime(id), anime.observeDetails(id), anime.chainPagesOf(id), ::Stored)
-            .readAgainOnRetry(retries) { Stored(failure = it) }
+        combine(
+            anime.observeAnime(id),
+            evidence.confirmation(anime, id, clock, retries),
+            anime.observeDetails(id),
+            anime.chainPagesOf(id),
+            ::Stored,
+        ).readAgainOnRetry(retries) { Stored(failure = it) }
 
     // Of the list and the airing, only the titles the page shows, the airing with the page's own title once known (A12).
     private val around =
         stored
             .withRead({ shownTitles(id, it.details, it.chain) }) { ids ->
-                list
-                    .observeOwnedEntriesOf(ids)
-                    .map { owned ->
-                        if (owner != null && owned.owner != owner) return@map ListRead()
-                        ListRead(owned.entries.associateBy { it.anime.id }, owned.owner)
-                    }.readAgainOnRetry(retries) { ListRead(failure = it) }
-            }.withRead({ (stored, _) -> shownTitles(id, stored.details, stored.chain) to (stored.anime ?: opened?.anime) }) { (ids, page) ->
-                airing.airingOf(ids, page).readAgainOnRetry(airingReads) { emptyMap() }
-            }.map { (read, airing) -> read.first to Around(read.second, airing) }
+                list.entriesOf(ids, owner).readAgainOnRetry(retries) { TitleEntries(failure = it) }
+            }.shareIn(viewModelScope, SharingStarted.WhileSubscribed(), replay = 1)
 
-    // Starts from what the opening screen showed, so the page needs no read for its first frame; build falls back to it.
     private val sources: StateFlow<Sources?> =
-        combine(around, session.observeSession()) { (stored, around), session ->
-            Sources(stored.anime, stored.details, around.list, around.airing, session, stored.failure, chain = stored.chain)
+        combine(around, session.observeSession()) { (stored, entries), session ->
+            val list = entries.forSession(session)
+            val title =
+                if (stored.failure == null && list.failure == null) evidence.read(stored.anime, stored.fresh, list) else TitleRead()
+            Sources(
+                title.anime ?: list.entries[id]?.anime,
+                stored.details,
+                list,
+                emptyMap(),
+                session,
+                stored.failure,
+                chain = stored.chain,
+                opening = title.opening,
+                openingTotal = title.anime?.malEpisodes != stored.anime?.malEpisodes,
+            )
+        }.withRead({ source ->
+            if (source.list.awaitingOwner) null else shownTitles(id, source.details, source.chain) to source.anime
+        }) { key ->
+            if (key == null) return@withRead flowOf(emptyMap())
+            airing.airingOf(key.first, key.second).readAgainOnRetry(airingReads) { emptyMap() }
+        }.map { (source, airing) ->
+            val anime = source.anime
+            val page = if (source.openingTotal) anime?.withListTotal(source.list.entries[id], airing[id]) else anime
+            val compatible = if (airing[id]?.exceeds(page?.malEpisodes) == true) airing - id else airing
+            source.copy(anime = page, airing = compatible)
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(), opened?.let(::Sources))
 
     private var previousFilter: AdultSearchChoice? = null
@@ -244,24 +258,66 @@ class TitleViewModel(
         deferredOwnerRetry = asked
     }
 
+    internal fun forSession(
+        state: TitleState,
+        active: Session?,
+    ): TitleState {
+        if (state !is TitleState.Shown || state.session?.owner == active?.owner) return state
+        val page = state.page
+        val sources = sources.value
+        return state.copy(
+            page =
+                TitlePage.of(
+                    page.anime,
+                    null,
+                    sources?.airing?.get(id),
+                    page.details,
+                    emptyMap(),
+                    page.language,
+                    clock,
+                    pageRead = page.score != MalScore.NotKnownYet,
+                    chainPages = sources?.chain.orEmpty(),
+                    title = page.title,
+                    headingLanguage = page.headingLanguage,
+                ),
+            session = active,
+            listOwner = null,
+            awaitingOwner = true,
+        )
+    }
+
     // What the page shows of [id], itself or a related title, for the screen it opens.
     fun summaryOf(id: AnimeId): TitleSummary? {
+        val shown = (state.value as? TitleState.Shown)?.page ?: return null
+        val language = shown.language
         val sources = sources.value ?: return null
         if (sources.list.failure != null) return null
         val entry = sources.list.entries[id]
         val details = sources.details
         if (id == this.id) {
             val page = details?.let { pageSummary(it, sources.list.entries, sources.airing) }
-            return TitleSummary(animeOf(sources) ?: return null, entry, sources.airing[id], sources.session, page)
+            return TitleSummary(
+                shown.anime,
+                entry,
+                sources.airing[id],
+                sources.session,
+                language,
+                page,
+                title = shown.title,
+                anime = shown.anime,
+                headingLanguage = shown.headingLanguage,
+            )
         }
-        // A related row knows less of a title than its list entry does.
-        val named = (listOfNotNull(details) + sources.chain.values).flatMap { it.related }
-        val anime = entry?.anime ?: named.firstOrNull { it.anime.id == id }?.anime ?: return null
-        return TitleSummary(anime, entry, sources.airing[id], sources.session)
+        val row =
+            shown.chain.firstOrNull { it.anime.id == id }?.anime
+                ?: shown.related
+                    .firstOrNull { it.related.anime.id == id }
+                    ?.related
+                    ?.anime
+                ?: details?.related?.firstOrNull { it.anime.id == id }?.anime
+                ?: entry?.anime ?: return null
+        return TitleSummary(row, entry, sources.airing[id], sources.session, language)
     }
-
-    // The fullest of the store's title, the list entry's and the summary's.
-    private fun animeOf(sources: Sources): Anime? = sources.anime ?: sources.list.entries[id]?.anime ?: opened?.anime
 
     fun onEvent(
         event: TitleEvent,
@@ -296,7 +352,8 @@ class TitleViewModel(
         adult: Boolean,
     ): TitleState {
         val entry = sources.list.entries[id]
-        val anime = animeOf(sources)
+        val anime = sources.anime
+        val opening = sources.opening?.takeIf { language == it.language }
         val details =
             sources.details?.let { page ->
                 if (page.recommendationsIncludeAdult == adult) page else page.copy(recommendations = emptyList())
@@ -318,6 +375,8 @@ class TitleViewModel(
                         clock,
                         pageRead = details != null || sources.pageRead,
                         chainPages = sources.chain,
+                        title = opening?.title ?: anime.titles.preferred(language),
+                        headingLanguage = opening?.headingLanguage ?: anime.titles.shownLanguage(language),
                     ),
                     session,
                     moment,
@@ -329,6 +388,7 @@ class TitleViewModel(
                     refreshing,
                     chainLoading = chainWaitShown && details != null,
                     listOwner = sources.list.owner?.takeIf { it == session?.owner && (owner == null || it == owner) },
+                    awaitingOwner = sources.list.awaitingOwner,
                 )
         }
     }
@@ -357,7 +417,7 @@ class TitleViewModel(
     }
 
     // The page's title as known now, for what its airing is asked for with.
-    private fun knownTitle(): Anime? = sources.value?.let(::animeOf) ?: opened?.anime
+    private fun knownTitle(): Anime? = sources.value?.anime ?: opened?.anime
 
     private suspend fun storedTitle(): Anime? =
         try {
@@ -432,7 +492,7 @@ class TitleViewModel(
             val shown =
                 error != null &&
                     !obsoleteBeforeRead &&
-                    sources.filterNotNull().first().let { it.list.failure == null && it.storeFailure == null && animeOf(it) != null }
+                    sources.filterNotNull().first().let { it.list.failure == null && it.storeFailure == null && it.anime != null }
             val missingDetails = error != null && !obsoleteBeforeRead && storedDetails() == null
             val obsolete = obsoleteBeforeRead || (error != null && adultSearchChoice.first() != choice)
             currentCoroutineContext().ensureActive()

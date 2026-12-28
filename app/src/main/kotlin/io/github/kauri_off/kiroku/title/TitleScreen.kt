@@ -343,6 +343,7 @@ private fun ListBlock(
 ) {
     val entry = state.page.entry
     if (entry == null) {
+        if (state.awaitingOwner) return
         val guest = state.session == Session.SignedOut
         TitleAddButton(
             onClick = { onEvent(if (guest) TitleEvent.SignIn else TitleEvent.AddToList) },

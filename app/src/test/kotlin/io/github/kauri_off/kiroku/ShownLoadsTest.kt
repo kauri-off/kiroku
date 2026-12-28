@@ -4,10 +4,12 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.kauri_off.kiroku.core.demo.Demo
+import io.github.kauri_off.kiroku.core.error.DataError
 import io.github.kauri_off.kiroku.core.fixtures.FixtureAnime
 import io.github.kauri_off.kiroku.core.fixtures.FixtureTime
 import io.github.kauri_off.kiroku.core.fixtures.Fixtures
 import io.github.kauri_off.kiroku.core.model.ListStatus
+import io.github.kauri_off.kiroku.core.repository.Connection
 import io.github.kauri_off.kiroku.list.ListEvent
 import io.github.kauri_off.kiroku.list.ListViewModel
 import io.github.kauri_off.kiroku.shell.ShellMessages
@@ -27,13 +29,16 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
@@ -214,6 +219,43 @@ class ShownLoadsTest(
         }
 
     @Test
+    fun `after a successful recovery a second outage can end before the failed load returns`() =
+        test { s ->
+            val graph = s.graph
+            val server = graph.demo.server
+            server.offline.value = true
+            s.show()
+            settle()
+            assertEquals(1, s.loads)
+            server.offline.value = false
+            settle()
+            assertEquals(2, s.loads)
+            val refreshedAt = if (s.opened.model is ListViewModel) graph.list.observeSyncedAt() else graph.anime.observeRefreshedAt(title)
+            assertNotNull(refreshedAt.first())
+
+            server.offline.value = true
+            runCurrent()
+            when (val model = s.opened.model) {
+                is ListViewModel -> model.onEvent(ListEvent.Refresh)
+                is TitleViewModel -> model.onEvent(TitleEvent.Refresh)
+                else -> s.opened.retry()
+            }
+            runCurrent()
+            assertEquals(3, s.loads)
+            graph.connectionSays.value = true
+            advanceTimeBy(LATENCY)
+            runCurrent()
+            server.offline.value = false
+            settle()
+            assertEquals("the second recovery", 4, s.loads)
+            graph.connectionSays.value = false
+            runCurrent()
+            graph.connectionSays.value = true
+            settle()
+            assertEquals("nothing left to retry", 4, s.loads)
+        }
+
+    @Test
     fun `a Retry under way when the connection returns is repeated once if it fails for the connection`() =
         test { s ->
             s.graph.demo.server.offline.value = true
@@ -343,4 +385,87 @@ class ShownLoadsTest(
                 },
             )
     }
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class ShownLoadsRecoveryTest {
+    private val online = MutableStateFlow(false)
+    private val connection =
+        object : Connection {
+            override fun observeOnline() = online
+        }
+
+    @Test
+    fun `only a shown screen that needed recovery keeps watching for the next outage`() =
+        runTest {
+            var retries = 0
+            val loads = ShownLoads(backgroundScope, connection, whenShown = {}, again = { retries++ })
+            val screen = showing(loads.shown)
+            runCurrent()
+            assertEquals(0, online.subscriptionCount.value)
+            loads.started()
+            loads.ended(DataError.NoConnection)
+            runCurrent()
+            online.value = true
+            runCurrent()
+            assertEquals(1, retries)
+            loads.started()
+            loads.ended(null)
+            runCurrent()
+            assertEquals(1, online.subscriptionCount.value)
+            screen.cancel()
+            runCurrent()
+            assertEquals(0, online.subscriptionCount.value)
+            showing(loads.shown)
+            runCurrent()
+            assertEquals(1, online.subscriptionCount.value)
+            loads.started()
+            loads.ended(DataError.NoConnection)
+            runCurrent()
+            assertEquals("the connection stayed online", 1, retries)
+            online.value = false
+            runCurrent()
+            loads.started()
+            online.value = true
+            runCurrent()
+            assertEquals(1, retries)
+            loads.ended(DataError.NoConnection)
+            runCurrent()
+            assertEquals(2, retries)
+        }
+
+    @Test
+    fun `a download owed elsewhere waits for an outage and counts one already observed`() =
+        runTest {
+            online.value = true
+            var retries = 0
+            val loads = ShownLoads(backgroundScope, connection, whenShown = {}, again = { retries++ })
+            showing(loads.shown)
+            loads.owedOffline()
+            runCurrent()
+            assertEquals(0, retries)
+            online.value = false
+            runCurrent()
+            online.value = true
+            runCurrent()
+            assertEquals(1, retries)
+            loads.ended(null)
+            runCurrent()
+            online.value = false
+            runCurrent()
+            loads.owedOffline()
+            runCurrent()
+            online.value = true
+            runCurrent()
+            assertEquals(2, retries)
+
+            online.value = false
+            runCurrent()
+            loads.owedOffline()
+            runCurrent()
+            loads.loadedElsewhere()
+            online.value = true
+            runCurrent()
+            assertEquals("already downloaded", 2, retries)
+        }
 }

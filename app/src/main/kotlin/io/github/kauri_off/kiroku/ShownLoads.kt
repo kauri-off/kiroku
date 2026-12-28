@@ -2,26 +2,34 @@ package io.github.kauri_off.kiroku
 
 import io.github.kauri_off.kiroku.core.error.DataError
 import io.github.kauri_off.kiroku.core.error.DataException
+import io.github.kauri_off.kiroku.core.error.Outcome
 import io.github.kauri_off.kiroku.core.model.Anime
 import io.github.kauri_off.kiroku.core.model.AnimeId
 import io.github.kauri_off.kiroku.core.repository.AnimeRepository
 import io.github.kauri_off.kiroku.core.repository.Connection
 import io.github.kauri_off.kiroku.core.repository.ListSource
 import io.github.kauri_off.kiroku.core.repository.OwnProfile
+import io.github.kauri_off.kiroku.core.repository.UserLists
 import io.github.kauri_off.kiroku.core.repository.detailsStale
 import io.github.kauri_off.kiroku.core.repository.listStale
 import io.github.kauri_off.kiroku.core.repository.ownProfileStale
+import io.github.kauri_off.kiroku.core.user.UserListRead
+import io.github.kauri_off.kiroku.core.user.UserListState
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingCommand
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import java.time.Instant
@@ -42,6 +50,13 @@ class ShownLoads(
 
     private val watchers = MutableStateFlow(Unit)
     private val owed = MutableStateFlow<Recovery?>(null)
+
+    internal var waitingForList = false
+        set(value) {
+            if (field == value) return
+            field = value
+            if (!value && owed.value != null) owed.value = Recovery()
+        }
 
     // A load was repeated since the connection was last seen gone, so it is not repeated while the connection stays.
     private var spent = false
@@ -82,15 +97,18 @@ class ShownLoads(
         }
         scope.launch {
             val showing = watchers.subscriptionCount.map { it > 0 }.distinctUntilChanged()
-            val waiting = if (trackOutagesWhileShown) showing else combine(showing, owed) { shown, owed -> shown && owed != null }
-            waiting.distinctUntilChanged().collectLatest { watching ->
-                if (!watching) return@collectLatest
-                val online = connection.observeOnline().onEach { if (!it) spent = false }
-                combine(online, owed) { online, owed -> online && owed != null }.collect { ready ->
-                    if (ready && owed.value != null && isShowing && !spent) {
-                        spent = true
-                        owed.value = null
-                        again()
+            showing.collectLatest { shown ->
+                if (!shown) return@collectLatest
+                if (!trackOutagesWhileShown && !spent) owed.first { it != null }
+                connection.observeOnline().collectLatest { online ->
+                    owed.collect { pending ->
+                        if (!online) {
+                            spent = false
+                        } else if (pending != null && isShowing && !spent && !waitingForList) {
+                            spent = true
+                            owed.value = null
+                            again()
+                        }
                     }
                 }
             }
@@ -100,6 +118,7 @@ class ShownLoads(
     // Each load of the screen, the person's own included, starts and ends here; the error is null when it succeeded.
     fun started() {
         owed.value = null
+        waitingForList = false
     }
 
     fun ended(
@@ -118,12 +137,47 @@ class ShownLoads(
     // to come back, not while it stays, when that part's own attempt runs.
     fun owedOffline() {
         spent = true
-        owed.value = owed.value ?: Recovery()
+        owed.value = Recovery()
     }
 
     // A load another part of the app made succeeded, so nothing is owed.
     fun loadedElsewhere() {
         owed.value = null
+    }
+}
+
+internal class PublicListReads(
+    private val lists: UserLists,
+    private val loads: ShownLoads,
+    private val refreshing: () -> Boolean,
+) {
+    private var beforeRefresh: UserListRead? = null
+
+    private fun answeredSinceRefresh(name: String): Boolean {
+        val latest = lists.lastListRead(name) ?: return false
+        return latest !== beforeRefresh
+    }
+
+    fun reportListReads(name: String): Flow<UserListState> =
+        lists
+            .observeList(name)
+            .onEach { read ->
+                if (!refreshing()) {
+                    when (read) {
+                        is UserListState.None -> loads.ended(read.error)
+                        is UserListState.Whole -> if (answeredSinceRefresh(name)) loads.loadedElsewhere()
+                        is UserListState.Reading -> Unit
+                    }
+                }
+                loads.waitingForList = read is UserListState.Reading || (read is UserListState.Whole && read.again != null)
+            }.onCompletion { loads.waitingForList = true }
+            .flowOn(Dispatchers.Main.immediate)
+            .conflate()
+
+    suspend fun refreshList(name: String): DataError? {
+        val result = lists.refreshList(name) { beforeRefresh = it }
+        val error = (result as? Outcome.Failure)?.error ?: return null
+        return error.takeUnless { answeredSinceRefresh(name) }
     }
 }
 
