@@ -1095,7 +1095,13 @@ abstract class ListEngineContract {
     @Test
     fun `W2 a failed membership check can retry removing only the unanswered Add`() = runTest { removeAfterLostAdd(failCheck = true) }
 
-    private suspend fun TestScope.removeAfterLostAdd(failCheck: Boolean = false) {
+    @Test
+    fun `W2 a membership check contradicting recovery protects an Add left showing`() = runTest { removeAfterLostAdd(overlap = true) }
+
+    private suspend fun TestScope.removeAfterLostAdd(
+        failCheck: Boolean = false,
+        overlap: Boolean = false,
+    ) {
         for (changed in listOf(false, true)) {
             val s = subject()
             val anime = FixtureAnime.notOnListAiring
@@ -1117,8 +1123,11 @@ abstract class ListEngineContract {
             }
             s.server.failingLoads.value = false
             val website = fixtureValues(FixtureAnime.exactToWatch)
+            val recovery = if (overlap) async { s.list.sync() } else null
+            if (overlap) advanceTimeBy(1250.milliseconds)
             if (changed) s.server.editOnWebsite(anime, website)
             val change = s.list.write(if (failCheck) failures.last().retry else remove)
+            if (recovery != null) assertEquals(Outcome.Success(Unit), recovery.await())
             settle()
             assertEquals(!changed, change != null)
             val expected = if (changed) website else null
@@ -1696,7 +1705,16 @@ abstract class ListEngineContract {
     fun `W4 a cancelled removal's delayed verification error cannot discard a new step`() =
         runTest { verificationDuringRecovery(removing = true, failCheck = true) }
 
+    @Test
+    fun `W4 a step respects progress received while recovery checks another missing title`() =
+        runTest { verificationDuringRecovery(missing = true) }
+
+    @Test
+    fun `W4 a step respects another recovery during the conflict check`() = runTest { verificationDuringRecovery(recoverAgain = true) }
+
     private suspend fun TestScope.verificationDuringRecovery(
+        missing: Boolean = false,
+        recoverAgain: Boolean = false,
         failCheck: Boolean = false,
         anotherStep: Boolean = false,
         removing: Boolean = false,
@@ -1717,6 +1735,7 @@ abstract class ListEngineContract {
         if (failCheck) s.mal.failingEntries = mapOf(anime.id to DataError.NoConnection)
         s.mal.beforeRefusalCheck = {
             checked.await()
+            if (missing) s.editOnWebsite(FixtureAnime.oneShortOfTotal, null)
             if (anotherStep) s.server.failingLoads.value = true else s.editOnWebsite(anime, 15)
         }
         val change = checkNotNull(s.list.write(removal ?: ListWrite.MarkNextWatched(anime)))
@@ -1729,18 +1748,39 @@ abstract class ListEngineContract {
             assertEquals(13, entry?.values?.watchedEpisodes)
         }
         if (anotherStep) checkNotNull(s.list.write(ListWrite.MarkNextWatched(anime)))
-        advanceTimeBy(3.seconds)
+        advanceTimeBy(if (missing) 2250.milliseconds else 3.seconds)
         val stored = checkNotNull(s.local.read(anime.id)?.entry)
-        assertEquals(if (anotherStep) 12 else 15, stored.confirmed?.values?.watchedEpisodes)
+        assertEquals(if (anotherStep || missing) 12 else 15, stored.confirmed?.values?.watchedEpisodes)
         if (removing) {
             assertFalse(change.matchesAfter(null))
             assertEquals(15, s.shownWatched(anime))
             checkNotNull(s.list.write(ListWrite.MarkNextWatched(anime)))
         }
-        assertEquals(if (anotherStep) 14 else 16, s.shownWatched(anime))
+        val shown =
+            when {
+                anotherStep -> 14
+                missing -> 13
+                else -> 16
+            }
+        assertEquals(shown, s.shownWatched(anime))
+        val fresh = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        if (recoverAgain) {
+            s.mal.afterEntryRead = {
+                fresh.complete(Unit)
+                resume.await()
+            }
+        }
         release.complete(Unit)
+        if (recoverAgain) {
+            fresh.await()
+            s.editOnWebsite(anime, 17)
+            assertEquals(Outcome.Success(Unit), s.list.sync())
+            resume.complete(Unit)
+        }
         settle()
-        val expected = if (anotherStep) listOf(13, 14, 15) else listOf(13, 16)
+        if (recoverAgain) assertEquals(4, s.mal.entryReads)
+        val expected = if (anotherStep) listOf(13, 14, 15) else listOf(13, if (recoverAgain) 18 else 16)
         assertEquals(expected, s.server.requests.map { it.values?.watchedEpisodes })
         assertEquals(expected.last(), s.serverWatched(anime))
         assertEquals(expected.last(), s.shownWatched(anime))
@@ -2699,6 +2739,54 @@ abstract class ListEngineContract {
             checkNotNull(s.list.write(retry))
             settle()
             assertEquals(first.copy(watchedEpisodes = 14), s.server.entry(anime.id)?.values)
+        }
+
+    @Test
+    fun `W2 a draft Retry queued behind a matching score confirmation sends only the count`() =
+        runTest {
+            val s = subject()
+            val failures = failures(s)
+            val anime = FixtureAnime.exactToWatch
+            val before = fixtureValues(anime)
+            val first = before.copy(watchedEpisodes = 13, score = 9)
+            val draft = before.copy(watchedEpisodes = 14)
+            s.server.offline.value = true
+            checkNotNull(s.list.write(ListWrite.Save(anime, first, first.changedFrom(before))))
+            val opened = checkNotNull(s.shown(anime.id)).values
+            settle()
+            checkNotNull(s.list.write(ListWrite.Save(anime, draft, draft.changedFrom(opened))))
+            settle()
+            assertEquals(2, failures.size)
+            s.server.offline.value = false
+            checkNotNull(s.list.write(ListWrite.Save(anime, first, setOf(ListField.Score))))
+            checkNotNull(s.list.write(failures.last().retry))
+            settle()
+            val expected = draft.copy(score = 9)
+            val sent = s.server.requests.last()
+            assertEquals(expected.carrying(ListField.WatchedEpisodes), sent.values)
+            assertEquals(expected, s.server.entry(anime.id)?.values)
+            assertEquals(expected, s.shown(anime.id)?.values)
+        }
+
+    @Test
+    fun `W2 a failed editor read commit keeps both possible counts for Retry`() =
+        runTest {
+            val s = subject()
+            val failures = failures(s)
+            val anime = FixtureAnime.exactToWatch
+            s.mal.unreadAnswers = 1
+            s.server.failingLoads.value = true
+            repeat(2) { checkNotNull(s.list.write(ListWrite.MarkNextWatched(anime))) }
+            settle()
+            s.server.failingLoads.value = false
+            s.local.writesToFail = 1
+            assertEquals(Outcome.Failure(DataError.StorageError), s.list.entryForEdit(anime.id, a.signIn))
+            assertEquals(12, s.shownWatched(anime))
+            assertEquals(13, s.serverWatched(anime))
+            checkNotNull(s.list.write(failures.single().retry))
+            settle()
+            assertEquals(listOf(13, 14), s.server.requests.map { it.values?.watchedEpisodes })
+            assertEquals(14, s.shownWatched(anime))
         }
 
     @Test

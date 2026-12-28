@@ -107,6 +107,7 @@ class ListEngine(
         override val id: AnimeId get() = anime.id
 
         var values = change.after?.values
+        var recoveredDuringCheck: ListValues? = null
 
         var attempt: Attempt? = null
 
@@ -395,8 +396,8 @@ class ListEngine(
         if (check == null || (touched[id] ?: 0) > check.since) return Outcome.Failure(DataError.ServerError)
         val answer = check.answer
         if (answer is Outcome.Success) {
-            observeSaves(id, answer.value?.values)
             (answer.value?.anime ?: stored?.anime)?.let { confirm(it, answer.value?.record) }
+            observeSaves(id, answer.value?.values)
             verified(id)
         }
         return answer
@@ -672,7 +673,15 @@ class ListEngine(
             when (val entry = resolveEntry(id, stored, check)) {
                 is Outcome.Success -> {
                     if (write.addOnly && entry.value != null) return null
-                    if (check?.removing != null && !check.removing.sameAsWritten(entry.value?.values)) return null
+                    if (check?.removing != null) {
+                        if (!check.removing.sameAsWritten(entry.value?.values)) return null
+                        val answer = check.answer
+                        val changed = answer is Outcome.Success && !check.removing.sameAsWritten(answer.value?.values)
+                        if (changed || answer == Outcome.Failure(DataError.NotFound)) {
+                            syncUnasked(checkNotNull(settled?.owner))
+                            return null
+                        }
+                    }
                     if (check != null) stored = local.read(id)
                 }
                 is Outcome.Failure -> {
@@ -801,7 +810,10 @@ class ListEngine(
                             val eligible = removals.keys.filter { canSync(it, since) && removals[it]?.get() != null }
                             for (id in eligible) fetched[id]?.let { observeRemoval(id, it.values) }
                             for (id in pending.keys) {
-                                if ((touched[id] ?: 0) <= since) fetched[id]?.let { observeRemoval(id, it.values) }
+                                if ((touched[id] ?: 0) > since) continue
+                                val entry = fetched[id] ?: continue
+                                waitingEdits(id).lastOrNull()?.recoveredDuringCheck = entry.values
+                                observeRemoval(id, entry.values)
                             }
                             val stored = local.readAll()
                             for (id in eligible) checkRemovalBaseline(id) { stored[id]?.confirmed?.values }
@@ -934,27 +946,30 @@ class ListEngine(
 
     private suspend fun verifyBeforeSend(put: Put): Outcome<ListEntry?>? {
         if (put.condition != Condition.Unchanged && !put.needsProgress) return null
-        val state =
-            locked {
-                if (list != put.list || (epochs[put.id] ?: 0) != put.epoch || settled !is Session.SignedIn) return null
-                val state = unsure[put.id] ?: return null
-                if (put.condition != Condition.Unchanged && !state.progress) return null
-                state
-            }
-        val answer = put.verification()
+        val id = put.id
         locked {
-            val id = put.id
             if (list != put.list || (epochs[id] ?: 0) != put.epoch || settled !is Session.SignedIn) return null
-            dispatching = put
-            if (state === unsure[id]) return answer
-            if (answer !is Outcome.Success) return null
-            val observed = answer.value?.values
-            observeRemoval(id, observed)
-            val recovered = local.read(id)?.entry?.confirmed
-            if (observed.sameAsWritten(recovered?.values)) return null
-            unsure[id] = Unverified(progress = true)
+            val state = unsure[id] ?: return null
+            if (put.condition != Condition.Unchanged && !state.progress) return null
+            put.recoveredDuringCheck = null
         }
-        return put.verification()
+        repeat(MAX_VERIFICATIONS) { attempt ->
+            val answer = put.verification()
+            locked {
+                if (list != put.list || (epochs[id] ?: 0) != put.epoch || settled !is Session.SignedIn) return null
+                val recovered = put.recoveredDuringCheck
+                if (answer is Outcome.Success && recovered != null && !recovered.sameAsWritten(answer.value?.values)) {
+                    observeRemoval(id, answer.value?.values)
+                    put.recoveredDuringCheck = null
+                    unsure[id] = Unverified(progress = true, patches = unsure[id]?.patches.orEmpty())
+                } else {
+                    dispatching = put
+                    if (attempt == 0 && answer is Outcome.Failure && unsure[id]?.unanswered == false) return null
+                    return answer
+                }
+            }
+        }
+        return Outcome.Failure(DataError.ServerError)
     }
 
     private class Edit(
@@ -971,13 +986,15 @@ class ListEngine(
         fun entry(
             id: AnimeId,
             confirmed: ListRecord?,
+            written: Set<ListField> = emptySet(),
         ): StoredEntry {
             var shown = confirmed
             for (put in waitingEdits(id).toList().asReversed()) {
                 if (put.discarded || !put.appliesTo(shown?.values)) continue
+                val rebase = put.from != shown?.values || put.write is ListWrite.Undo || put.write is ListWrite.Retry
                 val values =
-                    if (put.condition == Condition.Always && (put.from != shown?.values || put.write is ListWrite.Undo)) {
-                        val edit = put.rebase(shown)
+                    if (put.condition == Condition.Always && rebase) {
+                        val edit = put.rebase(shown, written)
                         edits[put] = edit
                         if (edit == null) continue
                         edit.applied.after
@@ -989,9 +1006,13 @@ class ListEngine(
             return StoredEntry(shown, confirmed, unconfirmed = true)
         }
 
-        private fun Put.rebase(current: ListRecord?): Edit? {
+        private fun Put.rebase(
+            current: ListRecord?,
+            written: Set<ListField>,
+        ): Edit? {
             val before = current?.values
-            val intent = write.left(before) ?: return null
+            val retry = (write as? ListWrite.Retry)?.failure?.saveRetry
+            val intent = (if (retry != null) retry.left(before, written) else write.left(before)) ?: return null
             if (current == null && intent !is ListWrite.Save && intent !is ListWrite.Remove) return null
             if (intent is ListWrite.Save && before != null) {
                 val eligible = named ?: ListField.entries.toSet()
@@ -1073,8 +1094,8 @@ class ListEngine(
             locked {
                 if ((epochs[id] ?: 0) != put.epoch || list != put.list) return
                 if (verified is Outcome.Success) {
-                    observeSaves(id, verified.value?.values)
                     confirm(verified.value?.anime ?: put.anime, verified.value?.record)
+                    observeSaves(id, verified.value?.values)
                     verified(id)
                 }
                 val confirmed = local.read(id)?.entry?.confirmed
@@ -1239,10 +1260,6 @@ class ListEngine(
                 is Outcome.Failure -> return outcome
                 is Outcome.Success -> outcome.value
             }
-        locked {
-            if (list != direct.list) return expired
-            observeSaves(id, confirmed?.values)
-        }
         val write = direct.write.left(confirmed?.values) ?: return Outcome.Success(Unit)
         val values = write.applyTo(confirmed, today())
         val refusal =
@@ -1269,6 +1286,7 @@ class ListEngine(
         locked {
             if (list == direct.list) {
                 confirm(entry?.anime ?: write.anime, entry?.record, attempt = direct.attempt, observed = confirmed?.values)
+                if (direct.attempt == null) observeSaves(id, confirmed?.values)
                 verified(id)
             }
         }
@@ -1347,10 +1365,8 @@ class ListEngine(
         progressAccepted: Boolean = false,
     ) {
         val id = anime.id
-        if (attempt != null) {
-            touch(id)
-            observeSaves(id, answer?.values, attempt.sent?.fields.orEmpty())
-        }
+        if (attempt != null) touch(id)
+        val written = attempt?.sent?.fields.orEmpty()
         observeRemoval(id, observed)
         if (observed != answer?.values) observeRemoval(id, answer?.values)
         val title = local.read(id)
@@ -1363,7 +1379,7 @@ class ListEngine(
         val shown = stored?.shown
         val next =
             when {
-                id in pending -> projection.entry(id, answer)
+                id in pending -> projection.entry(id, answer, written)
                 answer == null -> null
                 shown?.values == answer.values -> StoredEntry.settled(shown)
                 else -> StoredEntry.settled(answer)
@@ -1373,6 +1389,10 @@ class ListEngine(
             if (attempt == null) touch(id)
         }
         projection.commit()
+        if (attempt != null) {
+            if (observed != answer?.values) observeSaves(id, observed)
+            observeSaves(id, answer?.values, written)
+        }
         if (progressAccepted) {
             replaceCompletionProgress(id)
         } else if (cappedCompletions[id]?.get() != null) {
@@ -1505,6 +1525,7 @@ class ListEngine(
         private val expired = Outcome.Failure(DataError.SessionExpired)
         private const val WRONG_TITLE = "MAL's client answered about another title"
         private const val HELD_FAILURES = 16
+        private const val MAX_VERIFICATIONS = 3
 
         // A failing entry endpoint costs this many checks, while one broken title holds back nothing.
         private const val FAILED_IN_A_ROW = 2
