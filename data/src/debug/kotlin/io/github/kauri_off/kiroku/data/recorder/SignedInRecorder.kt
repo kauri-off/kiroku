@@ -1229,11 +1229,12 @@ class SignedInRecorder internal constructor(
                     http.newCallWithoutRedirects(request.build()).execute().use { response ->
                         if (manga) return@use mangaAnswer(name, response, accessToken, mark, ::maySend, attempt)
                         attempt?.uncertain = response.code != UNAUTHORIZED
-                        if (!maySend()) return@use Attempt.Answered(Outcome.Failure(DataError.ListEnded))
+                        val checkRefusal = kind != RequestKind.PrivateRead && response.code in REFUSALS
+                        if (!checkRefusal && !maySend()) return@use Attempt.Answered(Outcome.Failure(DataError.ListEnded))
                         if (response.code in 300..399) return@use keepStatusOnly(name, response.code)
                         if (response.code == UNAUTHORIZED) return@use Attempt.Rejected
                         if (kind != RequestKind.PrivateRead) {
-                            return@use response.animeAnswer(name, accessToken, kind == RequestKind.AnimeCount, mark)
+                            return@use response.animeAnswer(name, accessToken, kind == RequestKind.AnimeCount, mark, ::maySend)
                         }
                         val body =
                             try {
@@ -1282,6 +1283,7 @@ class SignedInRecorder internal constructor(
         accessToken: String,
         count: Boolean,
         mark: Long,
+        maySend: () -> Boolean,
     ): Attempt<Answer> {
         val jsonType = headers.isListJson()
         val text =
@@ -1294,6 +1296,7 @@ class SignedInRecorder internal constructor(
         val page = if (jsonType) text?.uniqueJsonObject() else null
         val errorBody = text.takeIf { page?.recorderText("error") != null }
         val refused = http.recordRefusal(code, headers, errorBody)
+        if (!maySend()) return Attempt.Answered(Outcome.Failure(DataError.ListEnded))
         if (code == OK && page != null && "error" !in page) http.backOff.answered(mark)
         if (count || text == null) return keepStatusOnly(name, code, page, refused)
         val sanitiser = Sanitiser(mapOf(accessToken to "access-token", http.clientId to "client-id"))

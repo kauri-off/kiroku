@@ -702,6 +702,73 @@ class SignedInRecorderTest {
     }
 
     @Test
+    fun `a retired anime owner still shares the refusal received during automatic recovery`() {
+        stopAfterFirstPatch()
+        val pending = journal.readText()
+        val session = runBlocking { fixture.reopen() }
+        instead("GET /v2/anime/$TITLE?") {
+            runBlocking { session.signIn(TokenGrant(ACCESS, REFRESH)) }
+            answer(429, "{}").newBuilder().addHeader("Retry-After", "1800").build()
+        }
+
+        val interrupted = recorder(session)
+
+        assertEquals(Recording.Leftover(title, ListAfter.Left, Halt.AnotherAccount), interrupted.state.value)
+        assertEquals(1800L, runBlocking { network.http.refusedFor().seconds })
+        assertEquals(listOf(allWrites.first()), mal.writes)
+        mal.instead = { null }
+        mal.asked.clear()
+        val reopened = recorder(runBlocking { fixture.reopen() })
+        assertEquals(Recording.Leftover(title, ListAfter.Left, Halt.BackingOff), reopened.state.value)
+        assertTrue(mal.asked.isEmpty())
+        assertEquals(pending, journal.readText())
+        waitOutRefusal()
+        runBlocking { reopened.remove().join() }
+        assertEquals(Recording.Leftover(title, ListAfter.Removed, null), reopened.state.value)
+        assertEquals(listOf("DELETE $change"), mal.writes)
+        assertFalse(journal.exists())
+    }
+
+    @Test
+    fun `a retired anime owner shares a MAL forbidden response without storing it`() {
+        val session = signedIn()
+        instead("GET /v2/users/@me?") {
+            runBlocking { session.signIn(TokenGrant(ACCESS, REFRESH)) }
+            answer(403, """{"error":"forbidden"}""")
+        }
+
+        val stopped = recorder(session).recorded() as Recording.Stopped
+
+        assertEquals(Halt.AnotherAccount, stopped.halt)
+        assertTrue(runBlocking { network.http.refusedFor().seconds > 0 })
+        assertEquals(setOf("$TOKEN_GRANTED.200.json"), files.run.texts().keys)
+        assertFalse(files.recorded.exists())
+        assertFalse(journal.exists())
+        assertTrue(mal.writes.isEmpty())
+    }
+
+    @Test
+    fun `a retired anime owner's success cannot reset the next refusal delay`() {
+        stopAfterFirstPatch()
+        val pending = journal.readText()
+        network.http.recordRefusal(429, null, null)
+        waitOutRefusal()
+        val session = runBlocking { fixture.reopen() }
+        instead("GET /v2/users/@me?fields=id") {
+            runBlocking { session.signIn(TokenGrant(ACCESS, REFRESH)) }
+            answer(200, """{"id":$USER_ID}""")
+        }
+
+        val interrupted = recorder(session)
+
+        assertEquals(Recording.Leftover(title, ListAfter.Left, Halt.AnotherAccount), interrupted.state.value)
+        assertEquals(listOf(allWrites.first()), mal.writes)
+        assertEquals(pending, journal.readText())
+        network.http.recordRefusal(429, null, null)
+        assertEquals(1800L, runBlocking { network.http.refusedFor().seconds })
+    }
+
+    @Test
     fun `an anime refusal shares retry after with other requests`() {
         instead("score=7") { answer(429, "{}").newBuilder().addHeader("Retry-After", "1800").build() }
         val session = signedIn()
