@@ -188,6 +188,55 @@ class ListPosterStartupTest {
     }
 
     @Test
+    fun retainedAnimeRowsWaitForTheReplacementAccount() = retainedRows(ListMode.Anime)
+
+    @Test
+    fun retainedMangaRowsWaitForTheReplacementAccount() = retainedRows(ListMode.Manga)
+
+    private fun retainedRows(mode: ListMode) {
+        val expired = Session.Expired(Fixtures.reference.session.signIn)
+        val replacement = Session.SignedIn(SignInId("replacement"))
+        val shell = MutableStateFlow<Session>(expired)
+        val local = MutableStateFlow<Session>(expired)
+        val first = AtomicBoolean(true)
+        val base = graph()
+        val active =
+            object : AppGraph by base {
+                override val session =
+                    object : SessionRepository by base.session {
+                        override fun observeSession() = flow { emitAll(if (first.getAndSet(false)) shell else local) }
+                    }
+                override val list =
+                    object : ListRepository by base.list {
+                        private val rows = Fixtures.reference.entries.filter { it.anime.id == title.id }
+
+                        override fun observeOwnedEntries() = local.map { OwnedEntries(it.owner, rows) }
+                    }
+            }
+        val app = FakeSignInGraph(active)
+        navigator.listMode = mode
+        compose.setContent { KirokuTheme(dark = false, dynamicColor = false) { AppRoute(app, navigator) } }
+        val name = if (mode == ListMode.Anime) title.titles.romaji else mangaEntry.titles.romaji
+        val row = compose.onNodeWithText(name)
+        row.assertIsDisplayed()
+        assertLoadedOnce(expired)
+        compose.runOnIdle { app.signIn.step.value = SignInStep.Completing }
+        compose.mainClock.advanceTimeBy(6_000)
+        assertEquals(SignInKey, navigator.stack.last())
+        compose.runOnIdle {
+            shell.value = replacement
+            app.signIn.step.value = SignInStep.SignedIn
+        }
+        compose.waitForIdle()
+        assertEquals(replacement.signIn, navigator.sessionOwner)
+        row.assertDoesNotExist()
+        assertEquals(listOf(expired), starts)
+        compose.runOnIdle { local.value = replacement }
+        row.assertIsDisplayed()
+        assertEquals(listOf(expired, replacement), starts)
+    }
+
+    @Test
     fun openingAPersonalTitleBeforeTheShellSessionKeepsTheCoverScoped() {
         show(earlyRows = true)
         compose.onNodeWithText(title.titles.romaji).performClick()

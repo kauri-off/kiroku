@@ -9,10 +9,12 @@ import io.github.kauri_off.kiroku.CountAsShown
 import io.github.kauri_off.kiroku.KeepSplash
 import io.github.kauri_off.kiroku.collectAsScreenState
 import io.github.kauri_off.kiroku.core.model.AnimeId
+import io.github.kauri_off.kiroku.core.model.owner
 import io.github.kauri_off.kiroku.edit.EditSheetRoute
 import io.github.kauri_off.kiroku.edit.editSheetViewModel
 import io.github.kauri_off.kiroku.manga.MangaTitleKey
 import io.github.kauri_off.kiroku.manga.mangaListPane
+import io.github.kauri_off.kiroku.shell.LocalActiveSession
 import io.github.kauri_off.kiroku.shell.ShellMessages
 import io.github.kauri_off.kiroku.title.TitleSummary
 import io.github.kauri_off.kiroku.wiring.AppGraph
@@ -68,6 +70,10 @@ private fun animeListPane(
     val state by list.state.collectAsScreenState()
     val owner = state.listOwner
     CountAsShown(list.shown)
+    val active = LocalActiveSession.current
+    if (active != null && owner != null && owner != active.owner) {
+        return ListPane.Anime(ListState(ListOwner.Me, ListContent.Loading, now = state.now)) {}
+    }
     if (state.content == ListContent.Loading) KeepSplash()
     EditSheetRoute(editor, messages)
     return ListPane.Anime(
