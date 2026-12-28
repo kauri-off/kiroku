@@ -186,6 +186,10 @@ class PublicMangaListRouteTest {
         }
         compose.onNodeWithText("Retry").performClick()
         row(mangaEntry.titles.romaji).assertIsDisplayed()
+        compose
+            .onNode(scroller and hasAnyDescendant(hasText(mangaEntry.titles.romaji)))
+            .performTouchInput { swipeDown(startY = centerY, endY = bottom) }
+        compose.runOnIdle { assertEquals(3, requests.size) }
     }
 
     @Test

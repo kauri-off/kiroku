@@ -8,8 +8,10 @@ import androidx.lifecycle.viewModelScope
 import io.github.kauri_off.kiroku.ShownLoads
 import io.github.kauri_off.kiroku.core.error.DataError
 import io.github.kauri_off.kiroku.core.error.Outcome
+import io.github.kauri_off.kiroku.core.list.TabSort
 import io.github.kauri_off.kiroku.core.model.MangaListEntry
 import io.github.kauri_off.kiroku.core.model.MangaListSnapshot
+import io.github.kauri_off.kiroku.core.model.MangaReadingStatus
 import io.github.kauri_off.kiroku.core.model.Session
 import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.model.TitleLanguage
@@ -55,6 +57,17 @@ internal class MangaListViewModel(
         val posterAttempt: Int = 0,
     )
 
+    private data class ReadyInputs(
+        val page: Page,
+        val editing: MangaEditingState?,
+        val language: TitleLanguage,
+        val tab: MangaReadingStatus,
+        val sorts: Map<MangaReadingStatus, TabSort>,
+        val awaitingRefresh: Boolean,
+        val canEdit: Boolean,
+    )
+
+    private var built: Pair<ReadyInputs, MangaListContent.Ready>? = null
     private val controls = mutableStateOf(saved.restoreMangaControls())
     private var ordering = MangaListOrdering()
     private var listFilter = mangaTitleFilter()
@@ -102,39 +115,25 @@ internal class MangaListViewModel(
         val active = controls.value.takeIf { it.owner == owner } ?: MangaListControls(owner)
         val snapshot = current.snapshot?.takeIf { it.owner == owner }
         val editing = edits.takeIf { it.owner == owner && it.snapshot?.owner == owner }
-        val confirmed = editing?.snapshot ?: snapshot
         val error = current.error
         val content =
             when {
                 account == Session.SignedOut -> MangaListContent.SignedOut
-                snapshot != null && confirmed != null -> {
-                    val displayed = confirmed.entries.map { editing?.displayed(it) ?: it }
-                    val awaitingRefresh = listStale(snapshot.syncedAt, clock.instant()) && account !is Session.Expired
-                    val awaitingEditor =
-                        snapshot.syncedAt != confirmed.syncedAt && snapshot.entries.any { it.status == active.tab }
-                    val statuses = confirmed.entries.mapTo(mutableSetOf(), MangaListEntry::status)
-                    if (awaitingRefresh || awaitingEditor) statuses += active.tab
-                    MangaListContent.Ready(
-                        entries =
-                            ordering.entries(
-                                displayed,
-                                titles,
-                                active.sorts,
-                                current.orderPass,
-                                snapshot.entries,
-                                editing,
-                            ),
-                        language = titles,
-                        refreshing = current.refreshing,
-                        posterAttempt = current.posterAttempt,
+                snapshot != null ->
+                    ReadyInputs(
+                        current,
+                        editing,
+                        titles,
+                        active.tab,
+                        active.sorts,
+                        awaitingRefresh = listStale(snapshot.syncedAt, clock.instant()) && account !is Session.Expired,
                         canEdit = editing?.signedIn == true && account is Session.SignedIn,
-                        confirmedStatuses = statuses,
-                    )
-                }
+                    ).ready(snapshot)
                 error != null -> MangaListContent.Failed(error)
                 else -> MangaListContent.Loading
             }
         val ready = content as? MangaListContent.Ready
+        if (ready == null) built = null
         val filter = active.filter
         return MangaListState(
             owner = owner,
@@ -146,6 +145,26 @@ internal class MangaListViewModel(
             filter = filter,
             matches = listFilter.rows(ready, filter.text, filter.session),
         )
+    }
+
+    private fun ReadyInputs.ready(snapshot: MangaListSnapshot): MangaListContent.Ready {
+        built?.let { (inputs, content) -> if (inputs == this) return content }
+        val confirmed = editing?.snapshot ?: snapshot
+        val displayed = confirmed.entries.map { editing?.displayed(it) ?: it }
+        val awaitingEditor = snapshot.syncedAt != confirmed.syncedAt && snapshot.entries.any { it.status == tab }
+        val statuses = confirmed.entries.mapTo(mutableSetOf(), MangaListEntry::status)
+        if (awaitingRefresh || awaitingEditor) statuses += tab
+        val ready =
+            MangaListContent.Ready(
+                entries = ordering.entries(displayed, language, sorts, page.orderPass, snapshot.entries, editing),
+                language = language,
+                refreshing = page.refreshing,
+                posterAttempt = page.posterAttempt,
+                canEdit = canEdit,
+                confirmedStatuses = statuses,
+            )
+        built = this to ready
+        return ready
     }
 
     fun forDisplay(state: MangaListState): MangaListState =
@@ -201,6 +220,7 @@ internal class MangaListViewModel(
                     }
                     if (controls.value.owner != next.owner) {
                         sortsOwner = null
+                        built = null
                         ordering = MangaListOrdering()
                         listFilter = mangaTitleFilter()
                         controls.value = MangaListControls(next.owner)

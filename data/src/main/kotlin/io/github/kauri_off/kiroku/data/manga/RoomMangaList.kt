@@ -127,24 +127,10 @@ class RoomMangaList internal constructor(
             Outcome.Success(snapshot)
         }
 
-    @OptIn(ExperimentalCoroutinesApi::class)
+    override fun invalidations(owner: SignInId) = observeChanges(owner) { Outcome.Success(Unit) }.map { Unit }
+
     override fun observe(owner: SignInId): Flow<Outcome<MangaListSnapshot?>> =
-        session
-            .observeOwner()
-            .transformLatest { current ->
-                if (current.id != owner || retired(owner)) {
-                    emit(Outcome.Failure(DataError.ListEnded))
-                } else {
-                    val changes = database.invalidationTracker.createFlow("manga_list_state", "manga_list_entry")
-                    emitAll(changes.map { stored(owner) })
-                }
-            }.onStart {
-                if (session.currentSession() == null) emit(Outcome.Failure(DataError.StorageError))
-            }.catch {
-                if (it !is Exception || it is CancellationException) throw it
-                unexpected(UnreadableRow(it))
-                emit(Outcome.Failure(DataError.StorageError))
-            }.flowOn(Dispatchers.IO)
+        observeChanges(owner) { stored(owner) }
             .map {
                 if (it is Outcome.Failure) return@map it
                 if (!session.mayObserveAs(owner)) return@map Outcome.Failure(DataError.ListEnded)
@@ -154,6 +140,28 @@ class RoomMangaList internal constructor(
                         if (retirement.value || !session.mayObserveAs(owner)) Outcome.Failure(DataError.ListEnded) else it
                 }
             }.distinctUntilChanged()
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun <T> observeChanges(
+        owner: SignInId,
+        read: suspend () -> Outcome<T>,
+    ): Flow<Outcome<T>> =
+        session
+            .observeOwner()
+            .transformLatest { current ->
+                if (current.id != owner || retired(owner)) {
+                    emit(Outcome.Failure(DataError.ListEnded))
+                } else {
+                    val changes = database.invalidationTracker.createFlow("manga_list_state", "manga_list_entry")
+                    emitAll(changes.map { read() })
+                }
+            }.onStart {
+                if (session.currentSession() == null) emit(Outcome.Failure(DataError.StorageError))
+            }.catch {
+                if (it !is Exception || it is CancellationException) throw it
+                unexpected(UnreadableRow(it))
+                emit(Outcome.Failure(DataError.StorageError))
+            }.flowOn(Dispatchers.IO)
 
     override suspend fun refresh(
         owner: SignInId,

@@ -152,7 +152,13 @@ fun AppRoute(
         LocalMangaEditing provides mangaEditing,
         LocalMangaEditOrigin provides origin,
     ) {
-        ShellRoute(navigator, snackbars, remember(graph, messages, profiles) { appEntries(graph, messages, profiles) }, images)
+        ShellRoute(
+            navigator,
+            snackbars,
+            remember(graph, messages, profiles) { appEntries(graph, messages, profiles) },
+            images,
+            awaitingSession = session == null,
+        )
         if (mangaEditing != null) {
             val editing by mangaEditing.state.collectAsScreenState()
             val presentation = editing.open

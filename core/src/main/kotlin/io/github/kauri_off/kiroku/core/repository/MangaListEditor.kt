@@ -8,6 +8,7 @@ import io.github.kauri_off.kiroku.core.model.MangaListSnapshot
 import io.github.kauri_off.kiroku.core.model.MangaReadingStatus
 import io.github.kauri_off.kiroku.core.model.SignInId
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 
 enum class MangaListStatus { Reading, Completed, OnHold, Dropped, PlanToRead }
 
@@ -126,6 +127,8 @@ fun MangaListEntry.matchesRemovalRetry(current: MangaListEntry): Boolean =
 
 interface MangaListEditor : MangaListReader {
     fun observe(owner: SignInId): Flow<Outcome<MangaListSnapshot?>>
+
+    fun invalidations(owner: SignInId) = observe(owner).map { Unit }
 
     suspend fun addPlanned(
         owner: SignInId,

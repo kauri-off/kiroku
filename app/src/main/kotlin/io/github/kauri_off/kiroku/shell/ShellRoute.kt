@@ -4,7 +4,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.State
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -19,11 +24,16 @@ import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import coil3.ImageLoader
 import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.repository.BrowseList
+import io.github.kauri_off.kiroku.design.component.LocalAwaitingImageSession
 import io.github.kauri_off.kiroku.design.component.LocalOnTop
-import io.github.kauri_off.kiroku.design.component.LocalRouteImages
+import io.github.kauri_off.kiroku.design.component.routeImages
 import io.github.kauri_off.kiroku.design.theme.Spacing
 import io.github.kauri_off.kiroku.notShown
+import io.github.kauri_off.kiroku.profile.ProfileNotBuilt
+import io.github.kauri_off.kiroku.profile.ProfileNotBuiltKey
 import io.github.kauri_off.kiroku.search.BrowseKey
+import io.github.kauri_off.kiroku.search.MangaRankingKey
+import io.github.kauri_off.kiroku.search.MangaSearchKey
 import io.github.kauri_off.kiroku.title.TitleKey
 
 internal val LocalSuggestionsOwner = staticCompositionLocalOf<SignInId?> { null }
@@ -56,6 +66,22 @@ fun ShellRoute(
     snackbars: SnackbarHostState = remember { SnackbarHostState() },
     entries: ShellEntries = remember { placeholderEntries() },
     images: ImageLoader? = null,
+    awaitingSession: Boolean = false,
+) {
+    ShellContent(navigator, snackbars, entries, rememberUpdatedState(ImageSession(images, awaitingSession)))
+}
+
+private data class ImageSession(
+    val loader: ImageLoader?,
+    val awaiting: Boolean,
+)
+
+@Composable
+private fun ShellContent(
+    navigator: ShellNavigator,
+    snackbars: SnackbarHostState,
+    entries: ShellEntries,
+    images: State<ImageSession>,
 ) {
     val decorators =
         listOf(
@@ -94,6 +120,24 @@ fun ShellRoute(
     }
 }
 
+private fun NavKey.hasPublicImages(): Boolean =
+    when (this) {
+        SearchRoot, MangaSearchKey, MangaRankingKey -> true
+        is BrowseKey -> list != BrowseList.Suggestions
+        is ProfileNotBuiltKey -> screen == ProfileNotBuilt.UserList && name != null
+        else -> false
+    }
+
+@Composable
+internal fun TitleImages(
+    unowned: Boolean,
+    recentOwner: String?,
+    content: @Composable () -> Unit,
+) {
+    val allowFallback = unowned && recentOwner == null && LocalSuggestionsOwner.current == null
+    CompositionLocalProvider(LocalAwaitingImageSession provides (LocalAwaitingImageSession.current && !allowFallback), content = content)
+}
+
 // Each entry's saved state and view models belong to its place in one stack since the last restart, never to its key alone.
 // Only the entry on top draws the snackbar host, also while Back's transition shows the one under it.
 private fun NavEntry<NavKey>.scopedTo(
@@ -101,7 +145,7 @@ private fun NavEntry<NavKey>.scopedTo(
     destination: Destination,
     depth: Int,
     navigator: ShellNavigator,
-    images: ImageLoader?,
+    images: State<ImageSession>,
     suggestionsOwner: SignInId?,
 ): NavEntry<NavKey> {
     val entry = this
@@ -113,9 +157,13 @@ private fun NavEntry<NavKey>.scopedTo(
         val stack = navigator.stackOf(destination)
         val inStack = destination in navigator.visible && stack.getOrNull(depth) == key
         val onTop = inStack && navigator.visible.last() == destination && stack.lastIndex == depth
+        var displayed by remember { mutableStateOf(images.value) }
+        if (onTop) displayed = images.value
+        val waitForImages = displayed.awaiting && (suggestionsOwner != null || !key.hasPublicImages())
         CompositionLocalProvider(
             LocalOnTop provides onTop,
-            LocalRouteImages provides images,
+            routeImages(displayed.loader),
+            LocalAwaitingImageSession provides waitForImages,
             LocalSuggestionsOwner provides suggestionsOwner,
         ) {
             NoInputWhileLeaving(inStack) { entry.Content() }

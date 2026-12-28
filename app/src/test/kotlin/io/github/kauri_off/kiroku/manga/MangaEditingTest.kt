@@ -127,9 +127,12 @@ class MangaEditingTest {
         }
     }
 
-    private fun TestScope.start(backend: Backend): Subject {
+    private fun TestScope.start(
+        backend: Backend,
+        editor: MangaListEditor = backend,
+    ): Subject {
         val messages = ShellMessages(backgroundScope, TestGraph.over(backgroundScope).list)
-        val editing = MangaEditing(backgroundScope, backend, backend.sessions, messages)
+        val editing = MangaEditing(backgroundScope, editor, backend.sessions, messages)
         editing.watch()
         runCurrent()
         editing.open(owner, entry.id, entry.titles.romaji, origin)
@@ -956,6 +959,60 @@ class MangaEditingTest {
         }
 
     @Test
+    fun delayedInvalidationsReadTheLatestRowOnceAndFollowTheCurrentOwner() =
+        runTest {
+            val backend = Backend()
+            val signals = MutableSharedFlow<Unit>(replay = 1)
+            signals.emit(Unit)
+            val reads = mutableListOf<SignInId>()
+            val editor =
+                object : MangaListEditor by backend {
+                    override fun observe(owner: SignInId) = error("Unexpected snapshot subscription")
+
+                    override fun invalidations(owner: SignInId) = signals
+
+                    override suspend fun stored(owner: SignInId): Outcome<MangaListSnapshot?> {
+                        reads += owner
+                        if (reads.size == 1) return Outcome.Failure(DataError.StorageError)
+                        return backend.stored(owner)
+                    }
+                }
+            val subject = start(backend, editor)
+            assertEquals(listOf(owner, owner), reads)
+            assertEquals(backend.cache.value, subject.editing.state.value.snapshot)
+            subject.editing.watch()
+            val updated = snapshot(owner, entry.copy(chaptersRead = 26, posterUrl = null))
+            backend.cache.value = updated
+            subject.editing.listRefreshed(updated)
+            runCurrent()
+            signals.emit(Unit)
+            runCurrent()
+            assertEquals(updated, subject.editing.state.value.snapshot)
+            assertEquals(4, reads.size)
+
+            backend.storeError = DataError.StorageError
+            signals.emit(Unit)
+            runCurrent()
+            assertFalse(subject.editing.state.value.snapshotReadable)
+            assertEquals(updated, subject.editing.state.value.snapshot)
+            backend.storeError = null
+            backend.cache.value = snapshot(owner, entry.copy(chaptersRead = 27))
+            signals.emit(Unit)
+            runCurrent()
+            assertEquals(backend.cache.value, subject.editing.state.value.snapshot)
+            assertTrue(subject.editing.state.value.snapshotReadable)
+
+            backend.sessions.value = Session.SignedIn(next)
+            runCurrent()
+            assertNull(subject.editing.state.value.snapshot)
+            backend.cache.value = snapshot(next, entry.copy(chaptersRead = 2))
+            signals.emit(Unit)
+            runCurrent()
+            assertEquals(backend.cache.value, subject.editing.state.value.snapshot)
+            assertEquals(listOf(next, next), reads.takeLast(2))
+        }
+
+    @Test
     fun delayedObservationAndExpiryCannotRestoreAConfirmedRemoval() =
         runTest {
             val backend = Backend()
@@ -990,17 +1047,22 @@ class MangaEditingTest {
         }
 
     @Test
-    fun aListRefreshRepairsTheSnapshotAfterObservationStops() =
+    fun aListRefreshRepairsTheSnapshotAndRestartsObservation() =
         runTest {
             val backend = Backend()
             backend.observations = flowOf(Outcome.Success(backend.cache.value), Outcome.Failure(DataError.StorageError))
             val subject = start(backend)
             subject.event(MangaEditSheetEvent.Dismissed)
+            backend.observations = null
             backend.cache.value = snapshot(owner, entry.copy(chaptersRead = 24))
             subject.editing.listRefreshed(backend.cache.value)
             runCurrent()
             subject.editing.open(owner, entry.id, entry.titles.romaji)
             assertEquals("24", subject.open.form.chapters)
+            subject.event(MangaEditSheetEvent.Dismissed)
+            backend.cache.value = snapshot(owner, entry.copy(chaptersRead = 25))
+            runCurrent()
+            assertEquals(backend.cache.value, subject.editing.state.value.snapshot)
         }
 
     @Test

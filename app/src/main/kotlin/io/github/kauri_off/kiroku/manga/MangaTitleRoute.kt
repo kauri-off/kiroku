@@ -29,6 +29,7 @@ import io.github.kauri_off.kiroku.search.RecordTitleVisit
 import io.github.kauri_off.kiroku.search.recentOpeningIsCurrent
 import io.github.kauri_off.kiroku.shell.ShellMessage
 import io.github.kauri_off.kiroku.shell.ShellMessages
+import io.github.kauri_off.kiroku.shell.TitleImages
 import io.github.kauri_off.kiroku.wiring.AppGraph
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -127,7 +128,7 @@ internal fun MangaTitleRoute(
             ?.entries
             ?.find { it.id.value == key.id }
             ?.let(editing::displayed)
-    MangaTitleScreen(
+    val screen =
         state.copy(
             listEntry = entry.takeIf { editing?.signedIn == true && addAction == null },
             membershipError = membershipError,
@@ -135,8 +136,9 @@ internal fun MangaTitleRoute(
             reconcilingAdd = reconciling,
             checkingMembership = checking || (reconciling && id in editing.adding),
             coverOpen = coverOpen,
-        ),
-        onEvent = {
+        )
+    val onEvent: (MangaTitleEvent) -> Unit =
+        {
             when (it) {
                 MangaTitleEvent.Back -> onBack()
                 MangaTitleEvent.OpenCover -> coverOpen = true
@@ -172,9 +174,11 @@ internal fun MangaTitleRoute(
                     manga.refresh()
                 }
             }
-        },
-        snackbars,
-    )
+        }
+    val unowned = screen.session == null && owner == null && screen.listEntry == null && manga.hasUnownedSummary
+    TitleImages(unowned, key.recentOwner) {
+        MangaTitleScreen(screen, onEvent, snackbars)
+    }
 }
 
 internal class MangaMembership(

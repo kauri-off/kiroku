@@ -321,7 +321,7 @@ private fun Avatar(url: String?) {
             AsyncImage(
                 model = url,
                 contentDescription = null,
-                imageLoader = routeImageLoader(),
+                imageLoader = routeImageLoader() ?: return@Box,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )

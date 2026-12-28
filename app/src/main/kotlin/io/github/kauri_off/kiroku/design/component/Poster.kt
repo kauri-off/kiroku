@@ -1,11 +1,14 @@
 package io.github.kauri_off.kiroku.design.component
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.ProvidedValue
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -35,9 +38,26 @@ import coil3.request.ImageRequest
 import io.github.kauri_off.kiroku.design.theme.Sizes
 
 internal val LocalRouteImages = staticCompositionLocalOf<ImageLoader?> { null }
+internal val LocalAwaitingImageSession = compositionLocalOf { false }
 
 @Composable
-internal fun routeImageLoader(): ImageLoader = LocalRouteImages.current ?: SingletonImageLoader.get(LocalPlatformContext.current)
+internal fun routeImages(loader: ImageLoader?): ProvidedValue<ImageLoader?> {
+    val current = remember { mutableStateOf<ImageLoader?>(null) }
+    val initial = remember { LocalRouteImages providesComputed { current.value } }
+    val binding =
+        remember(loader) {
+            val previous = Snapshot.withoutReadObservation { current.value }
+            if (previous == null) initial else LocalRouteImages provides loader
+        }
+    current.value = loader
+    return binding
+}
+
+@Composable
+internal fun routeImageLoader(): ImageLoader? {
+    if (LocalAwaitingImageSession.current) return null
+    return LocalRouteImages.current ?: SingletonImageLoader.get(LocalPlatformContext.current)
+}
 
 enum class PosterSize(
     val width: Dp,
@@ -80,7 +100,7 @@ fun Poster(
             .size(size.width * scale, size.height * scale)
             .clip(MaterialTheme.shapes.medium)
             .background(surface)
-    val loader = routeImageLoader()
+    val loader = routeImageLoader() ?: return Spacer(drawn)
     val row = rowKey.takeIf { url != null && large == null }
     key(loader, row ?: url, large) {
         val retry = if (retryKey != null && (url != null || large != null)) remember(url) { PosterRetry(retryKey) } else null

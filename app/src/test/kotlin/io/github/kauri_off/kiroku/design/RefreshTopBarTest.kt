@@ -1,11 +1,19 @@
 package io.github.kauri_off.kiroku.design
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.captureToImage
@@ -14,10 +22,12 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.test.swipeUp
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import io.github.kauri_off.kiroku.core.fixtures.FixtureAnime
 import io.github.kauri_off.kiroku.core.fixtures.Fixtures
 import io.github.kauri_off.kiroku.core.model.TitleLanguage
+import io.github.kauri_off.kiroku.design.component.RefreshBox
 import io.github.kauri_off.kiroku.design.theme.KirokuTheme
 import io.github.kauri_off.kiroku.list.FixtureListScreen
 import io.github.kauri_off.kiroku.list.ListEvent
@@ -57,6 +67,41 @@ class RefreshTopBarTest {
     private val snackbars = SnackbarHostState()
     private lateinit var colors: ColorScheme
     private var refreshes = 0
+
+    @Test
+    fun reenablingRefreshBeforeReleaseDiscardsTheOldPull() = interruptPull(reenable = true)
+
+    @Test
+    fun disablingRefreshBeforeReleaseLeavesTheFlingToTheContent() = interruptPull(reenable = false)
+
+    private fun interruptPull(reenable: Boolean) {
+        val enabled = mutableStateOf(true)
+        var velocity = 0f
+        val content =
+            object : NestedScrollConnection {
+                override suspend fun onPreFling(available: Velocity): Velocity {
+                    velocity = available.y
+                    return Velocity.Zero
+                }
+            }
+        show {
+            RefreshBox(isRefreshing = false, onRefresh = { refreshes++ }, enabled = enabled.value) {
+                Box(Modifier.fillMaxSize().nestedScroll(content).verticalScroll(rememberScrollState()))
+            }
+        }
+        compose.onRoot().performTouchInput {
+            down(center)
+            repeat(6) { moveBy(Offset(0f, 40.dp.toPx()), delayMillis = 12) }
+        }
+        compose.runOnIdle { enabled.value = false }
+        if (reenable) compose.runOnIdle { enabled.value = true }
+        compose.onRoot().performTouchInput { up() }
+        compose.waitForIdle()
+        assertEquals(0, refreshes)
+        assertTrue("Fling velocity reaching the content was $velocity", velocity > 0f)
+        if (!reenable) compose.runOnIdle { enabled.value = true }
+        assertLongPullRefreshes()
+    }
 
     @Test
     fun ownProfileKeepsItsIdleColorAfterAnUnderThresholdPull() {
