@@ -1106,8 +1106,13 @@ class AppRouteTest {
     fun `Undo keeps possibly applied progress from a direct write before reconciliation`() =
         undoBeforeReconciliation(progressSent = true, direct = true)
 
+    @Test
+    fun `Undo restores progress when verification finds the capped completion unchanged`() =
+        undoBeforeReconciliation(progressSent = true, applied = false)
+
     private fun undoBeforeReconciliation(
         progressSent: Boolean,
+        applied: Boolean = progressSent,
         direct: Boolean = false,
     ) {
         val server = graph.demo.server
@@ -1121,7 +1126,7 @@ class AppRouteTest {
                     val target = if (progressSent) values.watchedEpisodes == 22 else ListField.Score in values.fields
                     if (target) {
                         fail.await()
-                        if (progressSent) server.applied(kagerou.id, values)
+                        if (applied) server.applied(kagerou.id, values)
                         failed.complete(Unit)
                     }
                     target
@@ -1153,9 +1158,9 @@ class AppRouteTest {
         val failedWrite = server.requests.last()
         assertEquals(setOf(if (progressSent) ListField.WatchedEpisodes else ListField.Score), failedWrite.values?.fields)
         click("Undo")
-        assertCompletionUndone(watched = if (progressSent) 22 else 23)
+        assertCompletionUndone(watched = if (applied) 22 else 23)
         val undo = server.requests.last()
-        assertEquals(if (progressSent) null else 23, undo.values?.watchedEpisodes)
+        assertEquals(if (applied) null else 23, undo.values?.watchedEpisodes)
         compose.runOnUiThread { reconcile.complete(Unit) }
         compose.waitForIdle()
     }

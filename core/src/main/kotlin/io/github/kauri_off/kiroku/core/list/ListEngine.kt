@@ -88,6 +88,7 @@ class ListEngine(
         val epoch: Int,
         override val list: Int,
         val change: ListChange,
+        val preservePendingProgress: Boolean,
     ) : Request {
         val anime: Anime get() = change.anime
         override val id: AnimeId get() = anime.id
@@ -405,7 +406,7 @@ class ListEngine(
         }
 
     private fun StoredTitle.asEntry(forAdd: Boolean) =
-        (if (forAdd || entry?.shown == null) membership() else entry.shown)?.let { ListEntry(anime, it.values, it.updatedAt) }
+        (membership() ?: entry?.shown?.takeUnless { forAdd })?.let { ListEntry(anime, it.values, it.updatedAt) }
 
     suspend fun settleForTitleRead() {
         scope
@@ -659,15 +660,19 @@ class ListEngine(
         }
         val anime = stored?.anime ?: write.anime
         val current = stored?.asEntry(forAdd = write.addOnly)
+        val from = stored?.membership()?.values
+        val shown = stored?.entry?.shown?.values
         val plain = write.left(current?.values) ?: return null
+        val cappedUndo = (plain as? ListWrite.Undo)?.change?.takeIf { it.canCapCompletion }
+        val preservePendingProgress = cappedUndo != null && hasPendingProgressAfter(cappedUndo)
         val values =
-            if (plain is ListWrite.Undo && plain.change.canCapCompletion) {
-                plain.change.revert(current, progressUnsettled = hasLaterProgress(plain.change))
-            } else {
-                plain.applyTo(current, today())
+            when {
+                cappedUndo != null -> cappedUndo.revert(current, progressUnsettled = preservePendingProgress || id in unsureProgress)
+                write is ListWrite.Save && write.only == null && from != null && shown != null && shown != from ->
+                    write.values.over(from, write.values.changedFrom(shown))
+                else -> plain.applyTo(current, today())
             }
         if (current == null && values == null) return null
-        val from = stored?.membership()?.values
         val named = (plain as? ListWrite.Save)?.only ?: values?.let { v -> from?.let { v.changedFrom(it) } }
         val owed = stored?.entry?.unconfirmed == true && id !in pending || id in unsure && named?.isEmpty() != true
         if (values == current?.values && !owed) return null
@@ -684,7 +689,7 @@ class ListEngine(
                 plain is ListWrite.Remove && (write is ListWrite.Retry || check != null) -> Condition.Unchanged
                 else -> Condition.Always
             }
-        accept(Put(write, from, named, condition, epochs[id] ?: 0, list, change))
+        accept(Put(write, from, named, condition, epochs[id] ?: 0, list, change, preservePendingProgress))
         return change
     }
 
@@ -708,13 +713,13 @@ class ListEngine(
             .take(waiting)
     }
 
-    private fun hasLaterProgress(change: ListChange): Boolean {
+    private fun hasPendingProgressAfter(change: ListChange): Boolean {
         val id = change.anime.id
         for (put in waitingEdits(id)) {
             if (put.change === change) return false
             if (put.changesProgress) return true
         }
-        return id in unsureProgress
+        return false
     }
 
     private fun replaceCompletionProgress(id: AnimeId) {
@@ -948,7 +953,7 @@ class ListEngine(
                         val applied = if (staged == null) original.application else staged.value?.applied ?: return null
                         original.revert(
                             entry,
-                            progressUnsettled = original.canCapCompletion && ListField.WatchedEpisodes !in edited.orEmpty(),
+                            progressUnsettled = preservePendingProgress,
                             applied = applied,
                             capped = if (original === capped) cap else original.confirmedCappedWatched,
                         )
@@ -1065,9 +1070,8 @@ class ListEngine(
                         touch(id)
                         if (outcome.error.unsure) owe(back) else local.write(back)
                         val retry = discard(put)
+                        val untouched = put.untouched(stored?.confirmed?.values, outcome.error.unsure)
                         if (outcome.error.unsure) markUnseen(id, put.progressSent)
-                        val made = if (outcome.error.unsure) setOf(put.values) else emptySet()
-                        val untouched = Untouched(setOf(stored?.confirmed?.values) + made)
                         if (retry != null) publish(WriteFailure(outcome.error, retry, settled?.owner, untouched))
                         settled?.owner.takeIf { outcome.error.unsure }
                     }
@@ -1095,6 +1099,17 @@ class ListEngine(
 
     // MAL may have made a write whose answer was lost, could not be read, or was cut off: a download says what it has.
     private val DataError.unsure: Boolean get() = this == DataError.ServerError || this == DataError.NoConnection
+
+    private fun Put.untouched(
+        confirmed: ListValues?,
+        unsure: Boolean,
+    ): Untouched {
+        val previous = (write as? ListWrite.Retry)?.failure
+        if (previous?.write is ListWrite.Save && needsProgress && !progressSent && id in unsureProgress) {
+            return Untouched(previous.untouched?.values.orEmpty() + confirmed)
+        }
+        return Untouched(if (unsure) setOf(confirmed, values) else setOf(confirmed))
+    }
 
     private fun discard(failed: Put): ListWrite? {
         val edits =
@@ -1124,8 +1139,6 @@ class ListEngine(
         error: DataError,
     ) {
         val id = put.id
-        // Without the store, what the edit found and what it sent stand in for what MAL confirmed.
-        var untouched = Untouched(setOf(put.from, put.values))
         val owner =
             mutex.withLock {
                 try {
@@ -1135,14 +1148,16 @@ class ListEngine(
                 if (list != put.list || (epochs[id] ?: 0) != put.epoch) return
                 val retry = discard(put)
                 touch(id)
+                var baseline = put.from
                 try {
                     val confirmed = local.read(id)?.entry?.confirmed
-                    untouched = Untouched(setOf(confirmed?.values, put.values))
+                    baseline = confirmed?.values
                     local.restore(mapOf(id to confirmed?.let { StoredEntry.settled(it) }))
                 } catch (_: StoreFailure) {
                 }
                 syncedAt.value = null
                 owedSince = ++changes.value
+                val untouched = put.untouched(baseline, unsure = true)
                 markUnseen(id, put.progressSent)
                 if (retry != null) publish(WriteFailure(error, retry, settled?.owner, untouched))
                 settled?.owner
