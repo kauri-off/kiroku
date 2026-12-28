@@ -10,7 +10,9 @@ import androidx.core.app.NotificationManagerCompat
 import io.github.kauri_off.kiroku.R
 import io.github.kauri_off.kiroku.core.model.Anime
 import io.github.kauri_off.kiroku.core.model.AnimeId
+import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.model.TitleLanguage
+import io.github.kauri_off.kiroku.core.notify.PostedNotification
 import io.github.kauri_off.kiroku.core.notify.Shown
 import io.github.kauri_off.kiroku.core.notify.ShownNotifications
 import io.github.kauri_off.kiroku.notShown
@@ -28,6 +30,7 @@ class EpisodeNotifications(
     override val source: String,
     private val language: suspend () -> TitleLanguage,
     private val gap: Duration = ENQUEUE_GAP,
+    private val mayShowFailure: suspend (owner: SignInId, fromNotification: Boolean) -> Boolean = { _, _ -> false },
 ) : ShownNotifications,
     NotSavedNotice {
     private val context = context.applicationContext
@@ -36,29 +39,38 @@ class EpisodeNotifications(
     private val lock = Mutex()
     private var enqueuedAt: Long? = null
 
-    override suspend fun shown(): Map<AnimeId, Shown> =
+    override suspend fun posted(): Map<AnimeId, PostedNotification> =
         lock.withLock {
             val shown = episodes()
             // A summary whose episodes the person dismissed goes with the last of them.
             if (shown.isEmpty()) system.cancel(summaryTag, SUMMARY_ID)
-            shown.mapNotNull { (title, posted) -> posted.shown()?.let { title to it } }.toMap()
+            shown.mapNotNull { (title, posted) -> posted.details()?.let { title to it } }.toMap()
         }
 
     override suspend fun post(
         anime: Anime,
         notification: Shown,
+        owner: SignInId,
         alert: Boolean,
     ): Boolean =
         lock.withLock {
             val shown = episodes()
             val was = shown[anime.id]
-            // A silent replacement does not bring back a notification the person dismissed since the engine looked.
-            val posting = alert || was != null
-            if (posting) {
+            if (alert || was != null) {
                 channel()
-                enqueue { system.notify(tag(source, anime.id), EPISODE_ID, episode(anime, notification, alert)) }
+                enqueue {
+                    val replacement = episode(anime, notification, owner, alert)
+                    if (!alert) {
+                        val current = episodes()
+                        if (current[anime.id]?.details() != was?.details()) {
+                            summary(current.isNotEmpty())
+                            return@withLock enabled()
+                        }
+                    }
+                    system.notify(tag(source, anime.id), EPISODE_ID, replacement)
+                }
             }
-            summary(shown.isNotEmpty() || posting)
+            summary(shown.isNotEmpty() || alert)
             enabled()
         }
 
@@ -108,6 +120,7 @@ class EpisodeNotifications(
     private suspend fun episode(
         anime: Anime,
         notification: Shown,
+        owner: SignInId,
         alert: Boolean,
     ): Notification {
         val (episode, toWatch, marks, airedAt, notifyAt) = notification
@@ -132,41 +145,43 @@ class EpisodeNotifications(
             .addAction(
                 0,
                 context.getString(R.string.notify_mark_watched, marks),
-                context.markWatched(MarkWatched(source, anime.id, marks, notification)),
-            ).addExtras(notification.extras())
+                context.markWatched(MarkWatched(source, anime.id, marks, notification, owner)),
+            ).addExtras(notification.extras(owner))
             .build()
     }
 
-    // N9: the title's notification says that marking [episode] watched could not be saved, and a tap opens the title. It is
-    // posted with what the engine's was, the shown one's or the tapped one's, so the engine takes it for its own: it goes, or
-    // turns back into an episode's notification, as the list asks (N7), and goes at a sign-out (S9).
     override suspend fun couldNotSave(
-        title: AnimeId,
-        episode: Int,
+        mark: MarkWatched,
         anime: Anime?,
-        said: Shown,
     ): Boolean =
         lock.withLock {
-            val was = episodes()[title]?.notification
-            val values = was?.extras?.shown() ?: said
-            val name =
-                anime?.titles?.preferred(language()) ?: was?.extras?.getCharSequence(Notification.EXTRA_TITLE) ?: return@withLock false
+            val title = mark.title
+            val was = episodes()[title]
+            val posted = was?.details()
+            if (was != null && posted?.owner != mark.owner) return@withLock false
+            val values = posted?.values ?: mark.said
+            if (values.marks != mark.said.marks && values.marks != mark.episode) return@withLock false
+            val previousName = was?.notification?.extras?.getCharSequence(Notification.EXTRA_TITLE)
+            val name = anime?.titles?.preferred(language()) ?: previousName ?: return@withLock false
             val failed =
                 NotificationCompat
                     .Builder(context, CHANNEL)
                     .setSmallIcon(R.drawable.ic_notification)
                     .setContentTitle(name)
-                    .setContentText(context.getString(R.string.notify_could_not_save, episode))
+                    .setContentText(context.getString(R.string.notify_could_not_save, mark.episode))
                     .setWhen(values.airedAt.toEpochMilli())
                     .setOnlyAlertOnce(true)
                     .setGroup(group(source))
                     .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
                     .setAutoCancel(true)
                     .setContentIntent(context.tap(title))
-                    .addExtras(values.extras())
+                    .addExtras(values.extras(mark.owner))
                     .build()
             channel()
-            enqueue { system.notify(tag(source, title), EPISODE_ID, failed) }
+            enqueue {
+                if (!mayShowFailure(mark.owner, anime == null)) return@withLock false
+                system.notify(tag(source, title), EPISODE_ID, failed)
+            }
             summary(true)
             true
         }
@@ -200,7 +215,7 @@ class EpisodeNotifications(
     }
 
     // The system drops a replacement when the app posts more than five a second, so posts are spaced.
-    private suspend fun enqueue(post: suspend () -> Unit) {
+    private suspend inline fun enqueue(post: () -> Unit) {
         val since = enqueuedAt?.let { (System.nanoTime() - it).nanoseconds }
         if (since != null && since < gap) delay(gap - since)
         post()
@@ -208,9 +223,16 @@ class EpisodeNotifications(
     }
 
     // What the notification was posted with; null for one without it, which no post of this class makes.
-    private fun StatusBarNotification.shown(): Shown? = notification.extras.shown()
+    private fun StatusBarNotification.details(): PostedNotification? {
+        val values = notification.extras.shown() ?: return null
+        val owner = notification.extras.getString(OWNER)?.let(::SignInId)
+        return PostedNotification(values, owner, !notification.actions.isNullOrEmpty())
+    }
+
+    private fun Shown.extras(owner: SignInId) = extras().apply { putString(OWNER, owner.value) }
 
     companion object {
+        private val OWNER = notShown("kiroku.owner")
         val CHANNEL = notShown("episodes")
         val ENQUEUE_GAP = 250.milliseconds
 

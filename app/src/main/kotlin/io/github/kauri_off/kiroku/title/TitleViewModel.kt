@@ -18,6 +18,7 @@ import io.github.kauri_off.kiroku.core.model.Session
 import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.model.TitleLanguage
 import io.github.kauri_off.kiroku.core.model.chainWalk
+import io.github.kauri_off.kiroku.core.model.owner
 import io.github.kauri_off.kiroku.core.repository.AdultSearchChoice
 import io.github.kauri_off.kiroku.core.repository.AiringRepository
 import io.github.kauri_off.kiroku.core.repository.AnimeRepository
@@ -95,6 +96,7 @@ class TitleViewModel(
 
     private class ListRead(
         val entries: Map<AnimeId, ListEntry> = emptyMap(),
+        val owner: SignInId? = null,
         val failure: DataError? = null,
     )
 
@@ -145,7 +147,12 @@ class TitleViewModel(
     private val around =
         stored
             .withRead({ shownTitles(id, it.details, it.chain) }) { ids ->
-                list.entriesOf(ids, owner).map { ListRead(it) }.readAgainOnRetry(retries) { ListRead(failure = it) }
+                list
+                    .observeOwnedEntriesOf(ids)
+                    .map { owned ->
+                        if (owner != null && owned.owner != owner) return@map ListRead()
+                        ListRead(owned.entries.associateBy { it.anime.id }, owned.owner)
+                    }.readAgainOnRetry(retries) { ListRead(failure = it) }
             }.withRead({ (stored, _) -> shownTitles(id, stored.details, stored.chain) to (stored.anime ?: opened?.anime) }) { (ids, page) ->
                 airing.airingOf(ids, page).readAgainOnRetry(airingReads) { emptyMap() }
             }.map { (read, airing) -> read.first to Around(read.second, airing) }
@@ -256,11 +263,12 @@ class TitleViewModel(
     // The fullest of the store's title, the list entry's and the summary's.
     private fun animeOf(sources: Sources): Anime? = sources.anime ?: sources.list.entries[id]?.anime ?: opened?.anime
 
-    fun onEvent(event: TitleEvent) {
+    fun onEvent(
+        event: TitleEvent,
+        shown: TitleState = state.value,
+    ) {
         when (event) {
-            TitleEvent.AddToList -> addToList()
-            is TitleEvent.SetWatched -> watched { ListWrite.SetWatched(it, event.watched, madeIn = owner) }
-            is TitleEvent.StepWatched -> watched { ListWrite.StepWatched(it, event.by, madeIn = owner) }
+            TitleEvent.AddToList, is TitleEvent.SetWatched, is TitleEvent.StepWatched -> write(event, shown)
             TitleEvent.Retry -> {
                 retries.update { it + 1 }
                 airingReads.update { it + 1 }
@@ -320,11 +328,10 @@ class TitleViewModel(
                     },
                     refreshing,
                     chainLoading = chainWaitShown && details != null,
+                    listOwner = sources.list.owner?.takeIf { it == session?.owner && (owner == null || it == owner) },
                 )
         }
     }
-
-    private fun shownPage(): TitlePage? = (state.value as? TitleState.Shown)?.page
 
     // A load that started while the store was read stands; a fresh page walks its chain if it has not.
     private suspend fun refreshIfStale() {
@@ -503,19 +510,30 @@ class TitleViewModel(
             null
         }
 
-    private fun addToList() {
-        val page = shownPage() ?: return
-        if (page.entry != null) return
-        messages.write(ListWrite.Save(page.anime, EditSheetState.newEntry, madeIn = owner)) {
-            ShellMessage(ShellMessage.Text.AddedToPlanned, ShellMessage.Action.Change(id, owner))
+    private fun write(
+        event: TitleEvent,
+        shown: TitleState,
+    ) {
+        if (shown !is TitleState.Shown) return
+        val madeIn = shown.listOwner ?: return
+        val current = sources.value ?: return
+        if (current.list.owner != madeIn || current.session != shown.session) return
+        val page = shown.page
+        if (page.anime.id != id || (page.entry != null) != (id in current.list.entries)) return
+        if (event == TitleEvent.AddToList && page.entry == null) {
+            if (shown.session !is Session.SignedIn) return
+            messages.write(ListWrite.Save(page.anime, EditSheetState.newEntry, madeIn = madeIn, addOnly = true)) {
+                ShellMessage(ShellMessage.Text.AddedToPlanned, ShellMessage.Action.Change(id, owner, madeIn))
+            }
+        } else if (page.entry != null) {
+            val edit =
+                when (event) {
+                    is TitleEvent.SetWatched -> ListWrite.SetWatched(page.anime, event.watched, madeIn)
+                    is TitleEvent.StepWatched -> ListWrite.StepWatched(page.anime, event.by, madeIn)
+                    else -> return
+                }
+            messages.write(edit, ::completionMessage)
         }
-    }
-
-    // A change that completes the title (W7) says so, with an Undo of that change alone when it has one.
-    private fun watched(write: (Anime) -> ListWrite) {
-        val page = shownPage() ?: return
-        if (page.entry == null) return
-        messages.write(write(page.anime), ::completionMessage)
     }
 
     private enum class Asked { Shown, Retry, Pull, Filter }

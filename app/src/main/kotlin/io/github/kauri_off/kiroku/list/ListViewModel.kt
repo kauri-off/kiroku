@@ -29,6 +29,7 @@ import io.github.kauri_off.kiroku.core.repository.AnimeRepository
 import io.github.kauri_off.kiroku.core.repository.Connection
 import io.github.kauri_off.kiroku.core.repository.ListSource
 import io.github.kauri_off.kiroku.core.repository.ListWrite
+import io.github.kauri_off.kiroku.core.repository.OwnedEntries
 import io.github.kauri_off.kiroku.core.repository.PreferencesRepository
 import io.github.kauri_off.kiroku.core.repository.SessionRepository
 import io.github.kauri_off.kiroku.notShown
@@ -85,6 +86,7 @@ class ListViewModel(
     private data class Model(
         val language: TitleLanguage = TitleLanguage.Romaji,
         val entries: Map<AnimeId, ListEntry> = emptyMap(),
+        val listOwner: SignInId? = null,
         val airing: Map<AnimeId, Airing> = emptyMap(),
         // Each tab's ids in the order last computed, with titles that joined since appended; null until the first order.
         // A tab of a status the app does not know is there from the moment one of its titles is until the next order.
@@ -199,13 +201,16 @@ class ListViewModel(
     // Collected while the List is shown; showing it syncs a stale list.
     val shown: StateFlow<Unit> get() = loads.shown
 
-    fun onEvent(event: ListEvent) {
+    fun onEvent(
+        event: ListEvent,
+        madeIn: SignInId? = state.value.listOwner,
+    ) {
         when (event) {
             is ListEvent.SelectTab -> {
                 model.update { it.copy(tab = event.status) }
                 saveTab()
             }
-            is ListEvent.PlusOne -> plusOne(event.id)
+            is ListEvent.PlusOne -> plusOne(event.id, madeIn ?: return)
             ListEvent.StartFilter -> filterBy("")
             is ListEvent.FilterChanged -> filterBy(event.text)
             ListEvent.EndFilter -> filterBy(null)
@@ -301,10 +306,11 @@ class ListViewModel(
                 readFor = owner
                 val schedules = airing.observeAiring().readAgainOnRetry(airingReads) { emptyMap() }
                 val read =
-                    combine(list.observeEntries(), schedules, ::Pair).map { (entries, schedule) ->
+                    combine(list.observeOwnedEntries(), schedules, ::Pair).map { (owned, schedule) ->
+                        if (owned.owner != owner) return@map
                         awaitSorts()
-                        val waits = !settled && model.value.orders == null && entries.isNotEmpty() && noAiringStored()
-                        received(entries, schedule, waits)
+                        val waits = !settled && model.value.orders == null && owned.entries.isNotEmpty() && noAiringStored()
+                        received(owned, schedule, waits)
                     }
                 if (owner == null) read else merge(read, owedDownloads())
             }.onStart { emit(Unit) }
@@ -353,6 +359,7 @@ class ListViewModel(
         model.update {
             it.copy(
                 entries = emptyMap(),
+                listOwner = null,
                 airing = emptyMap(),
                 orders = null,
                 orderings = it.orderings.mapValues { (_, ordering) -> ordering + 1 },
@@ -368,14 +375,15 @@ class ListViewModel(
 
     // [waitsForAiring]: no airing data was stored when the list was read, so the order is the airing refresh's to compute.
     private fun received(
-        list: List<ListEntry>,
+        owned: OwnedEntries,
         schedule: Map<AnimeId, Airing>,
         waitsForAiring: Boolean,
     ) {
+        val list = owned.entries
         entriesLoaded = true
         if (list.isEmpty()) readEmpty = true
         model.update { model ->
-            val read = model.copy(airing = schedule, entries = list.associateBy { it.anime.id })
+            val read = model.copy(airing = schedule, entries = list.associateBy { it.anime.id }, listOwner = owned.owner)
             when {
                 read.orders != null -> read.withJoinedAppended()
                 readEmpty && downloads.get() > 0 -> read
@@ -397,6 +405,7 @@ class ListViewModel(
     fun summaryOf(id: AnimeId): TitleSummary? {
         val model = model.value
         val entry = model.entries[id] ?: return null
+        if (model.listOwner != model.session?.owner) return null
         return TitleSummary(entry.anime, entry, model.airing[id], model.session, pageRead = id in pagesRead)
     }
 
@@ -426,6 +435,7 @@ class ListViewModel(
                 ?: built(model, shown, instant)
         return ListState(
             owner = ListOwner.Me,
+            listOwner = model.listOwner,
             content = pages.content,
             tab = model.tab,
             sortSheetOpen = model.sortSheetOpen,
@@ -582,18 +592,14 @@ class ListViewModel(
     }
 
     // The message and its Undo come from what this write changed, so each Undo takes back its own step (W3).
-    private fun plusOne(id: AnimeId) {
-        val anime = model.value.entries[id]?.anime ?: return
-        messages.write(ListWrite.MarkNextWatched(anime)) { change ->
-            val after = change.after ?: return@write null
-            val text =
-                if (change.completed) {
-                    ShellMessage.Text.MovedToCompleted
-                } else {
-                    ShellMessage.Text.EpisodeWatched(after.values.watchedEpisodes)
-                }
-            ShellMessage(text, change.undo?.let(ShellMessage.Action::Undo))
-        }
+    private fun plusOne(
+        id: AnimeId,
+        madeIn: SignInId,
+    ) {
+        val current = model.value
+        if (current.listOwner != madeIn) return
+        val anime = current.entries[id]?.anime ?: return
+        messages.plusOne(ListWrite.MarkNextWatched(anime, madeIn))
     }
 
     // Pull-to-refresh, and a first sync with nothing ordered yet, order the list from what the sync brought.
@@ -665,7 +671,7 @@ class ListViewModel(
         withTimeoutOrNull(AIRING_WAIT) { refresh() }
         val read =
             try {
-                list.observeEntries().first() to readAiring()
+                list.observeOwnedEntries().first() to readAiring()
             } catch (e: DataException) {
                 unreadable(e.error)
                 return
@@ -680,7 +686,8 @@ class ListViewModel(
                 if (again || it.orders == null) {
                     it
                         .copy(
-                            entries = synced.associateBy { entry -> entry.anime.id },
+                            entries = synced.entries.associateBy { entry -> entry.anime.id },
+                            listOwner = synced.owner,
                             airing = schedule,
                             posterAttempt = if (again) it.posterAttempt + 1 else it.posterAttempt,
                         ).orderedAll()

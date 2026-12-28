@@ -15,7 +15,6 @@ import io.github.kauri_off.kiroku.core.model.ListStatus
 import io.github.kauri_off.kiroku.core.model.ListValues
 import io.github.kauri_off.kiroku.core.model.PartialDate
 import io.github.kauri_off.kiroku.core.model.Session
-import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.repository.ListWrite
 import io.github.kauri_off.kiroku.data.anime.Repairs
 import io.github.kauri_off.kiroku.data.anime.edited
@@ -24,27 +23,35 @@ import io.github.kauri_off.kiroku.data.anime.recordedTitle
 import io.github.kauri_off.kiroku.data.network.AUTHORIZATION
 import io.github.kauri_off.kiroku.data.network.AnotherTitleAnswer
 import io.github.kauri_off.kiroku.data.network.MalFields
+import io.github.kauri_off.kiroku.data.network.MalJson
 import io.github.kauri_off.kiroku.data.network.NetworkFixture
 import io.github.kauri_off.kiroku.data.network.NetworkFixture.Companion.answer
 import io.github.kauri_off.kiroku.data.network.RepairedAnswer
+import io.github.kauri_off.kiroku.data.network.received
 import io.github.kauri_off.kiroku.data.recorder.PlantedMal
 import io.github.kauri_off.kiroku.data.recorder.PlantedMal.Companion.ACCESS
 import io.github.kauri_off.kiroku.data.recorder.PlantedMal.Companion.CHANGED_AT
 import io.github.kauri_off.kiroku.data.recorder.PlantedMal.Companion.REFRESH
 import io.github.kauri_off.kiroku.data.recorder.PlantedMal.Companion.TITLE
 import io.github.kauri_off.kiroku.data.recorder.RecordedAnswers
+import io.github.kauri_off.kiroku.data.session.RENEW_AFTER
 import io.github.kauri_off.kiroku.data.session.SessionFixture
 import io.github.kauri_off.kiroku.data.session.TokenGrant
+import io.github.kauri_off.kiroku.data.session.TokenReply
 import io.github.kauri_off.kiroku.data.session.granted
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
@@ -70,6 +77,8 @@ import java.time.OffsetDateTime
 import java.time.Year
 import java.time.YearMonth
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
@@ -369,20 +378,363 @@ class MalRemoteListTest {
             mal.instead = { if (it.method == "DELETE") other else null }
             assertEquals(Outcome.Failure(DataError.ServerError), runBlocking { client.put(title, null) })
         }
-        val elsewhere = network.api.url("/elsewhere")
         mal.instead = {
             when {
-                it.method == "DELETE" ->
-                    MockResponse
-                        .Builder()
-                        .code(303)
-                        .setHeader("Location", elsewhere)
-                        .build()
+                it.method == "DELETE" -> redirect("/elsewhere")
                 it.url.encodedPath == "/elsewhere" -> answer(200, "<html>portal</html>", "text/html")
                 else -> null
             }
         }
         assertEquals(Outcome.Failure(DataError.ServerError), runBlocking { client.put(title, null) })
+        assertTrue(listed.value in mal.onTheList())
+    }
+
+    @Test
+    fun `a queued PATCH stops after replacement sign-in`() = queuedWrite(values.sent, Change.Replace)
+
+    @Test
+    fun `a queued DELETE stops after replacement sign-in`() = queuedWrite(null, Change.Replace)
+
+    @Test
+    fun `a queued PATCH stops after sign-out`() = queuedWrite(values.sent, Change.SignOut)
+
+    @Test
+    fun `a queued DELETE stops after sign-out`() = queuedWrite(null, Change.SignOut)
+
+    @Test
+    fun `a queued PATCH without an explicit owner stops during sign-out cleanup`() = queuedWrite(values.sent, Change.Cleanup)
+
+    @Test
+    fun `a queued DELETE without an explicit owner stops during sign-out cleanup`() = queuedWrite(null, Change.Cleanup)
+
+    @Test
+    fun `a queued write whose session expires reports expiry`() = queuedWrite(values.sent, Change.Expire)
+
+    private enum class Change { Replace, SignOut, Cleanup, Expire }
+
+    private fun queuedWrite(
+        edit: SentValues?,
+        change: Change,
+    ) = runBlocking {
+        val dispatcher = okhttp3.Dispatcher().apply { maxRequests = 1 }
+        network.calls = dispatcher
+        val session = sessions.open()
+        val list = MalRemoteList(network.http, session)
+        assertEquals(Outcome.Success(Unit), session.signIn(TokenGrant(ACCESS, REFRESH)))
+        val owner = (session.currentSession() as Session.SignedIn).signIn
+        val release = CountDownLatch(1)
+        val cleanup = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        val before = mal.onTheList()
+        mal.instead = {
+            if (it.method == "GET") check(release.await(10, TimeUnit.SECONDS))
+            null
+        }
+        val occupying = async(Dispatchers.Default) { list.fetchEntry(listed, owner) }
+        try {
+            assertEquals("GET", network.api.received().method)
+            val expected = owner.takeUnless { change == Change.Cleanup }
+            val queued = async(Dispatchers.Default) { list.put(anime.copy(id = listed), edit, expected) }
+            withTimeout(5.seconds) {
+                while (dispatcher.queuedCallsCount() == 0) delay(1)
+            }
+            when (change) {
+                Change.Replace -> {
+                    assertEquals(Outcome.Success(Unit), session.signIn(TokenGrant("replacement", REFRESH)))
+                    assertTrue((session.currentSession() as Session.SignedIn).signIn != owner)
+                }
+                Change.SignOut -> {
+                    session.signOut()
+                    assertEquals(Session.SignedOut, session.currentSession())
+                }
+                Change.Cleanup -> {
+                    launch {
+                        session.signOutIfCurrent(owner) {
+                            cleanup.complete(Unit)
+                            finish.await()
+                        }
+                    }
+                    withTimeout(5.seconds) { cleanup.await() }
+                    assertEquals(Session.SignedIn(owner), session.currentSession())
+                }
+                Change.Expire -> {
+                    sessions.answer = { TokenReply.Answer(401, "") }
+                    sessions.clock.advance(RENEW_AFTER)
+                    session.renewIfDue()
+                    assertEquals(Session.Expired(owner), session.currentSession())
+                }
+            }
+            assertEquals(1, network.api.requestCount)
+            release.countDown()
+            assertTrue(occupying.await() is Outcome.Success)
+            val error = if (change == Change.Expire) DataError.SessionExpired else DataError.ListEnded
+            assertEquals(Outcome.Failure(error), withTimeout(5.seconds) { queued.await() })
+            assertEquals(1, network.api.requestCount)
+            assertEquals(before, mal.onTheList())
+        } finally {
+            release.countDown()
+            finish.complete(Unit)
+        }
+    }
+
+    @Test
+    fun `a write started inside sign-out cleanup is refused without waiting for cleanup`() =
+        runBlocking {
+            val session = sessions.open()
+            val list = MalRemoteList(network.http, session)
+            assertEquals(Outcome.Success(Unit), session.signIn(TokenGrant(ACCESS, REFRESH)))
+            val owner = (session.currentSession() as Session.SignedIn).signIn
+            withTimeout(5.seconds) {
+                val signedOut =
+                    session.signOutIfCurrent(owner) {
+                        val ended = Outcome.Failure(DataError.ListEnded)
+                        assertEquals(ended, list.put(anime, values.sent, owner))
+                        assertEquals(ended, list.put(anime.copy(id = listed), null))
+                    }
+                assertTrue(signedOut)
+            }
+            assertTrue(requests.isEmpty())
+        }
+
+    @Test
+    fun `a redirect to the same title without requested list fields cannot authorize Add`() {
+        val path = "/v2/anime/${listed.value}?moved"
+        mal.tellsTheEntry = false
+        mal.instead = { if (it.target == path) null else redirect(path) }
+        val add = ListWrite.Save(anime.copy(id = listed), ListValues(ListStatus.Planned, 0, null, null, null), addOnly = true)
+        withEngine { engine -> assertNull(engine.write(add)) }
+        assertEquals(listOf("GET"), requests.map { it.method })
+        assertEquals("24", mal.onTheList().getValue(listed.value)["num_episodes_watched"])
+    }
+
+    @Test
+    fun `a redirect cannot supply the signed-in user's list`() {
+        val path = "/v2/users/@me/animelist?fields=list_status&limit=1000"
+        mal.instead = { if (it.target == path) null else redirect(path) }
+        assertEquals(Outcome.Failure(DataError.ServerError), runBlocking { client.fetch() })
+        assertEquals(listOf("GET"), requests.map { it.method })
+    }
+
+    @Test
+    fun `an episode one notification cannot mark an unreadable watched count as one`() {
+        withEngine { engine ->
+            val title = anime.copy(id = listed)
+            assertEquals(Outcome.Success(Unit), engine.send(ListWrite.MarkWatched(title, 1)))
+            val original = MalJson.parseToJsonElement(mal.bodies.last()).jsonObject
+            val path = listOf("my_list_status", "num_episodes_watched")
+            for (count in listOf(null, JsonNull, JsonPrimitive(-1), JsonPrimitive("bad"), JsonPrimitive(0.5), JsonArray(emptyList()))) {
+                val broken = original.edited(path, count)
+                mal.instead = { if (it.method == "GET") answer(200, broken.toString()) else null }
+                assertEquals(Outcome.Failure(DataError.ServerError), engine.send(ListWrite.MarkWatched(title, 1)))
+            }
+            assertTrue(requests.all { it.method == "GET" })
+            assertEquals("24", mal.onTheList().getValue(listed.value)["num_episodes_watched"])
+        }
+    }
+
+    @Test
+    fun `a malformed or overflowing count cannot be read as zero before marking an episode`() {
+        withEngine { engine ->
+            val mark = ListWrite.MarkWatched(anime.copy(id = listed), 1)
+            assertEquals(Outcome.Success(Unit), engine.send(mark))
+            val original = MalJson.parseToJsonElement(mal.bodies.last()).jsonObject
+            for (bad in listOf("1e-999", "18446744073709551616", "\"0e\"")) {
+                val count = MalJson.parseToJsonElement(bad)
+                val broken = original.edited(listOf("my_list_status", "num_episodes_watched"), count)
+                mal.instead = { if (it.method == "GET") answer(200, broken.toString()) else null }
+                assertEquals(bad, Outcome.Failure(DataError.ServerError), engine.send(mark))
+            }
+            assertTrue(requests.all { it.method == "GET" })
+            assertEquals("24", mal.onTheList().getValue(listed.value)["num_episodes_watched"])
+        }
+    }
+
+    @Test
+    fun `an overflowing id cannot masquerade as the requested anime`() {
+        runBlocking { client.fetchEntry(listed) }
+        val original = MalJson.parseToJsonElement(mal.bodies.last()).jsonObject
+        val broken = original.edited(listOf("id"), MalJson.parseToJsonElement("18446744073709551717"))
+        mal.instead = { answer(200, broken.toString()) }
+        assertEquals(Outcome.Failure(DataError.ServerError), runBlocking { client.fetchEntry(listed) })
+    }
+
+    @Test
+    fun `a second data array cannot replace the signed-in user's list`() {
+        runBlocking { client.fetch() }
+        val body = mal.bodies.last().dropLast(1) + ""","data":[]}"""
+        mal.instead = { answer(200, body) }
+        assertEquals(Outcome.Failure(DataError.ServerError), runBlocking { client.fetch() })
+    }
+
+    @Test
+    fun `a list with an error or partial content cannot establish membership`() {
+        runBlocking { client.fetch() }
+        val body = mal.bodies.last()
+        mal.instead = { answer(200, body.dropLast(1) + ""","error":"unavailable"}""") }
+        assertEquals(Outcome.Failure(DataError.ServerError), runBlocking { client.fetch() })
+        mal.instead = { answer(206, body) }
+        assertEquals(Outcome.Failure(DataError.ServerError), runBlocking { client.fetch() })
+    }
+
+    @Test
+    fun `a portal 404 cannot remove a cached entry missing from a paged sync`() =
+        withEngine { engine ->
+            assertEquals(Outcome.Success(Unit), engine.sync())
+            val before = checkNotNull(engine.observeEntry(listed).first())
+            mal.listHides = setOf(listed.value)
+            val path = "/v2/anime/${listed.value}"
+            mal.instead = { if (it.url.encodedPath == path) answer(404, "<html>portal</html>", "text/html") else null }
+
+            assertEquals(Outcome.Success(Unit), engine.sync())
+
+            assertEquals(before, engine.observeEntry(listed).first())
+            val missing = RecordedAnswers.named("title_unknown")
+            mal.instead = { if (it.url.encodedPath == path) answer(missing.status, missing.body) else null }
+            assertEquals(Outcome.Success(Unit), engine.sync())
+            assertNull(engine.observeEntry(listed).first())
+        }
+
+    @Test
+    fun `only a direct MAL not found answer establishes a missing entry on GET`() =
+        checkNotFound("GET", Outcome.Failure(DataError.NotFound)) { client.fetchEntry(listed) }
+
+    @Test
+    fun `only a direct MAL not found answer establishes a missing title on PATCH`() =
+        checkNotFound("PATCH", Outcome.Failure(DataError.NotFound)) { client.put(anime, values.sent) }
+
+    @Test
+    fun `only a direct MAL not found answer confirms a removal on 404`() =
+        checkNotFound("DELETE", Outcome.Success(null)) { client.put(anime, null) }
+
+    private fun checkNotFound(
+        method: String,
+        expected: Outcome<ListEntry?>,
+        request: suspend () -> Outcome<ListEntry?>,
+    ) {
+        val missing = RecordedAnswers.named("title_unknown")
+        assertEquals(404, missing.status)
+        mal.instead = { answer(missing.status, missing.body) }
+        assertEquals(expected, runBlocking { request() })
+
+        val failures =
+            listOf(
+                answer(404, "<html>portal</html>", "text/html"),
+                answer(404, missing.body, "text/html"),
+                answer(404, ""),
+                answer(404, RecordedAnswers.named("list_private").body),
+                answer(404, missing.body.replaceFirst("{", """{"error":"other",""")),
+            )
+        for (failure in failures) {
+            mal.instead = { failure }
+            assertEquals(Outcome.Failure(DataError.ServerError), runBlocking { request() })
+        }
+        assertEquals(List(1 + failures.size) { method }, requests.map { it.method })
+        assertTrue(requests.all { it.headers[AUTHORIZATION] == "Bearer $ACCESS" })
+    }
+
+    @Test
+    fun `a partial empty array cannot confirm a removal`() {
+        mal.instead = { answer(206, "[]") }
+        assertEquals(Outcome.Failure(DataError.ServerError), runBlocking { client.put(anime.copy(id = listed), null) })
+        assertTrue(listed.value in mal.onTheList())
+    }
+
+    @Test
+    fun `a repeated watched count cannot lower the progress confirmed by a PATCH`() {
+        runBlocking { client.put(anime, values.sent) }
+        val body = mal.bodies.last().dropLast(1) + ""","num_episodes_watched":0}"""
+        mal.instead = { answer(200, body) }
+        assertEquals(Outcome.Failure(DataError.ServerError), runBlocking { client.put(anime, values.sent) })
+        assertEquals(listOf("PATCH", "PATCH"), requests.map { it.method })
+    }
+
+    @Test
+    fun `a second list status cannot hide an existing entry`() {
+        runBlocking { client.fetchEntry(listed) }
+        val body = mal.bodies.last().dropLast(1) + ""","my_list_stat\u0075s":null}"""
+        mal.instead = { answer(200, body) }
+        assertEquals(Outcome.Failure(DataError.ServerError), runBlocking { client.fetchEntry(listed) })
+    }
+
+    @Test
+    fun `an error attached to a title does not prove absence from the list`() {
+        runBlocking { client.fetchEntry(anime.id) }
+        val body = mal.bodies.last().dropLast(1) + ""","error":"unavailable"}"""
+        mal.instead = { answer(200, body) }
+        assertEquals(Outcome.Failure(DataError.ServerError), runBlocking { client.fetchEntry(anime.id) })
+    }
+
+    @Test
+    fun `partial content cannot prove absence from the list`() {
+        runBlocking { client.fetchEntry(anime.id) }
+        val body = mal.bodies.last()
+        mal.instead = { answer(206, body) }
+        assertEquals(Outcome.Failure(DataError.ServerError), runBlocking { client.fetchEntry(anime.id) })
+    }
+
+    @Test
+    fun `an explicitly reported zero still permits marking episode one`() {
+        withEngine { engine ->
+            val title = anime.copy(id = listed)
+            val watching = ListValues(ListStatus.Watching, 0, null, null, null)
+            assertEquals(Outcome.Success(Unit), engine.send(ListWrite.Save(title, watching)))
+            requests.clear()
+            assertEquals(Outcome.Success(Unit), engine.send(ListWrite.MarkWatched(title, 1)))
+            assertEquals("1", requests.single { it.method == "PATCH" }.form()["num_watched_episodes"])
+        }
+    }
+
+    private fun withEngine(check: suspend (ListEngine) -> Unit) =
+        runBlocking {
+            val session = sessions.open()
+            session.signIn(TokenGrant(ACCESS, REFRESH))
+            val owner = (session.currentSession() as Session.SignedIn).signIn
+            val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+            try {
+                val remote = MalRemoteList(network.http, session)
+                val store = InMemoryLocalList(owner = owner)
+                check(ListEngine(remote, store, session.observeSession(), Clock.systemUTC(), scope) { throw it })
+            } finally {
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `a redirected DELETE cannot confirm a removal from a GET returning 404`() = redirectedWrite(null, answer(404, PlantedMal.NOT_FOUND))
+
+    @Test
+    fun `a redirected PATCH cannot confirm a change from a GET returning valid list values`() {
+        val status =
+            recordedJson("list_public_1")
+                .getValue("data")
+                .jsonArray[0]
+                .jsonObject
+                .getValue("list_status")
+        redirectedWrite(values.sent, answer(200, status.toString()))
+    }
+
+    @Test
+    fun `a redirect target cannot trigger renewal for either write`() {
+        for (edit in listOf(values.sent, null)) redirectedWrite(edit, answer(401, PlantedMal.NOT_FOUND))
+    }
+
+    private fun redirect(path: String) =
+        MockResponse
+            .Builder()
+            .code(303)
+            .setHeader("Location", network.api.url(path))
+            .build()
+
+    private fun redirectedWrite(
+        edit: SentValues?,
+        target: MockResponse,
+    ) {
+        requests.clear()
+        mal.instead = { if (it.method == "GET") target else redirect("/elsewhere") }
+        val result = runBlocking { client.put(anime.copy(id = listed), edit) }
+        assertTrue(sessions.grants.isEmpty())
+        assertEquals(Outcome.Failure(DataError.ServerError), result)
+        assertEquals(listOf(if (edit == null) "DELETE" else "PATCH"), requests.map { it.method })
         assertTrue(listed.value in mal.onTheList())
     }
 
@@ -430,12 +782,15 @@ class MalRemoteListTest {
         val page = recordedJson("list_public_1").edited(listOf("data", "0", "list_status", "score"), JsonPrimitive("eight"))
         val read = page.toListPage(Repairs()).entries[0].let { it.copy(anime = it.anime.copy(id = listed)) }
         assertNull(read.values.score)
-        val owner = SignInId("owner")
+        val session = sessions.open()
+        runBlocking { session.signIn(TokenGrant(ACCESS, REFRESH)) }
+        val owner = (runBlocking { session.currentSession() } as Session.SignedIn).signIn
+        val remote = MalRemoteList(network.http, session)
         val store = InMemoryLocalList(listOf(read), owner)
         val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
         val unexpected = CopyOnWriteArrayList<Throwable>()
         try {
-            val engine = ListEngine(client, store, flowOf(Session.SignedIn(owner)), Clock.systemUTC(), scope) { unexpected += it }
+            val engine = ListEngine(remote, store, session.observeSession(), Clock.systemUTC(), scope) { unexpected += it }
             runBlocking {
                 engine.write(ListWrite.MarkNextWatched(read.anime))
                 withTimeout(10.seconds) { while (store.read(listed)?.entry?.unconfirmed != false) delay(10.milliseconds) }

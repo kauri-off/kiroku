@@ -8,7 +8,9 @@ import io.github.kauri_off.kiroku.core.model.Anime
 import io.github.kauri_off.kiroku.core.model.AnimeId
 import io.github.kauri_off.kiroku.core.model.ListEntry
 import io.github.kauri_off.kiroku.core.model.ListField
+import io.github.kauri_off.kiroku.core.model.Session
 import io.github.kauri_off.kiroku.core.model.SignInId
+import io.github.kauri_off.kiroku.core.model.owner
 import io.github.kauri_off.kiroku.data.anime.AnimeNode
 import io.github.kauri_off.kiroku.data.anime.Repairs
 import io.github.kauri_off.kiroku.data.anime.toAnime
@@ -19,13 +21,22 @@ import io.github.kauri_off.kiroku.data.network.AnotherTitleAnswer
 import io.github.kauri_off.kiroku.data.network.MalFields
 import io.github.kauri_off.kiroku.data.network.MalHttp
 import io.github.kauri_off.kiroku.data.network.MalJson
+import io.github.kauri_off.kiroku.data.network.NotAnAnswer
 import io.github.kauri_off.kiroku.data.network.RepairedAnswer
+import io.github.kauri_off.kiroku.data.network.checkUnredirected
+import io.github.kauri_off.kiroku.data.network.isListJson
+import io.github.kauri_off.kiroku.data.network.listBody
+import io.github.kauri_off.kiroku.data.network.listObject
+import io.github.kauri_off.kiroku.data.network.uniqueJsonObject
 import io.github.kauri_off.kiroku.data.session.MalSession
 import io.github.kauri_off.kiroku.data.session.authorised
 import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.ResponseBody
+import retrofit2.HttpException
+import retrofit2.Response
 import retrofit2.http.DELETE
 import retrofit2.http.FieldMap
 import retrofit2.http.FormUrlEncoded
@@ -43,7 +54,7 @@ class MalRemoteList(
     private val session: MalSession,
 ) : RemoteList {
     private val lists = MalLists(http)
-    private val api by http.api(EntryApi::class)
+    private val api by http.api(EntryApi::class, followRedirects = false)
 
     override suspend fun fetch(expectedOwner: SignInId?): Outcome<List<ListEntry>> = lists.list(ListUser.SignedIn(session, expectedOwner))
 
@@ -55,7 +66,10 @@ class MalRemoteList(
         expectedOwner: SignInId?,
     ): Outcome<ListEntry?> {
         if (notMal(id)) return Outcome.Failure(DataError.NotFound)
-        val answer = read(expectedOwner) { repairs, token -> api.entry(id.value, MalFields.OWN_ENTRY, token).toOwnEntry(repairs) }
+        val answer =
+            read(expectedOwner) { repairs, token ->
+                api.entry(id.value, MalFields.OWN_ENTRY, token).entryObject().toOwnEntry(repairs)
+            }
         if (answer is Outcome.Success && answer.value.first != id) {
             http.unexpected(AnotherTitleAnswer())
             return Outcome.Failure(DataError.ServerError)
@@ -67,32 +81,46 @@ class MalRemoteList(
         anime: Anime,
         values: SentValues?,
         expectedOwner: SignInId?,
-    ): Outcome<ListEntry?> =
-        when {
-            notMal(anime.id) -> if (values == null) Outcome.Success(null) else Outcome.Failure(DataError.NotFound)
-            values == null -> remove(anime.id, expectedOwner)
-            else -> set(anime, values, expectedOwner)
+    ): Outcome<ListEntry?> {
+        if (notMal(anime.id)) return if (values == null) Outcome.Success(null) else Outcome.Failure(DataError.NotFound)
+        val current = session.currentSession() ?: return Outcome.Failure(DataError.StorageError)
+        if (expectedOwner != null && expectedOwner != current.owner) return Outcome.Failure(DataError.ListEnded)
+        if (current !is Session.SignedIn) return Outcome.Failure(DataError.SessionExpired)
+        val owner = current.signIn
+        val answer =
+            when {
+                !session.mayWriteAs(owner) -> Outcome.Failure(DataError.ListEnded)
+                values == null -> remove(anime.id, owner)
+                else -> set(anime, values, owner)
+            }
+        if (answer == Outcome.Failure(DataError.ListEnded) && session.currentSession() == Session.Expired(owner)) {
+            return Outcome.Failure(DataError.SessionExpired)
         }
+        return answer
+    }
 
     // MAL answers a change with the entry's values afterwards, the same as a read of it gives.
     private suspend fun set(
         anime: Anime,
         values: SentValues,
-        expectedOwner: SignInId?,
+        expectedOwner: SignInId,
     ): Outcome<ListEntry?> {
         val form = values.form()
-        return read(expectedOwner) { repairs, token -> listEntryOf(anime, api.set(anime.id.value, form, token), repairs) }
+        return read(expectedOwner) { repairs, token ->
+            listEntryOf(anime, api.set(anime.id.value, form, token).entryObject(), repairs, requireProgress = true)
+        }
     }
 
-    // MAL answers a removal with an empty array, also for a title not on the list; a 404 for that is a removal too.
-    // Any other answer, a page a redirect led to included, is not a removal.
     private suspend fun remove(
         id: AnimeId,
-        expectedOwner: SignInId?,
+        expectedOwner: SignInId,
     ): Outcome<ListEntry?> =
-        when (val answer = session.authorised(http, expectedOwner) { check(api.remove(id.value, it) == REMOVED) { "Not a removal" } }) {
-            is Outcome.Success -> Outcome.Success(null)
-            is Outcome.Failure -> if (answer.error == DataError.NotFound) Outcome.Success(null) else answer
+        session.authorised(http, expectedOwner) {
+            val response = api.remove(id.value, it)
+            if (!response.isNotFound()) {
+                check(MalJson.parseToJsonElement(response.listBody()) == REMOVED) { "Not a removal" }
+            }
+            null
         }
 
     // MAL is not asked about a made-up title, and its answer is the one for a title it does not know.
@@ -108,6 +136,19 @@ class MalRemoteList(
         if (answer is Outcome.Success && repairs.fields.isNotEmpty()) http.unexpected(RepairedAnswer(repairs.fields))
         return answer
     }
+}
+
+private fun Response<ResponseBody>.entryObject(): JsonObject {
+    if (isNotFound()) throw HttpException(this)
+    return listObject()
+}
+
+private fun Response<ResponseBody>.isNotFound(): Boolean {
+    if (code() != 404) return false
+    checkUnredirected()
+    val error = errorBody()?.use { body -> body.string().uniqueJsonObject()?.get("error") }
+    if (!headers().isListJson() || error != JsonPrimitive("not_found")) throw NotAnAnswer()
+    return true
 }
 
 // Each value a write carries, in MAL's own form: no score is 0, and an empty date clears MAL's.
@@ -126,7 +167,7 @@ internal fun SentValues.form(): Map<String, String> =
 private fun JsonObject.toOwnEntry(repairs: Repairs): Pair<AnimeId, ListEntry?> {
     val anime = MalJson.decodeFromJsonElement(AnimeNode.serializer(), this).toAnime(repairs.within("node"))
     val values = get(MY_LIST_STATUS)?.takeUnless { it is JsonNull } ?: return anime.id to null
-    return anime.id to listEntryOf(anime, values, repairs)
+    return anime.id to listEntryOf(anime, values, repairs, requireProgress = true)
 }
 
 private const val MY_LIST_STATUS = "my_list_status"
@@ -145,7 +186,7 @@ private interface EntryApi {
         @Path("id") id: Long,
         @Query("fields") fields: String,
         @Header(AUTHORIZATION) authorization: String,
-    ): JsonObject
+    ): Response<ResponseBody>
 
     @FormUrlEncoded
     @PATCH("anime/{id}/my_list_status")
@@ -153,11 +194,11 @@ private interface EntryApi {
         @Path("id") id: Long,
         @FieldMap form: Map<String, String>,
         @Header(AUTHORIZATION) authorization: String,
-    ): JsonObject
+    ): Response<ResponseBody>
 
     @DELETE("anime/{id}/my_list_status")
     suspend fun remove(
         @Path("id") id: Long,
         @Header(AUTHORIZATION) authorization: String,
-    ): JsonElement
+    ): Response<ResponseBody>
 }

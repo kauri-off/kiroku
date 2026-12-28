@@ -31,8 +31,10 @@ import io.github.kauri_off.kiroku.data.network.searchSafety
 import io.github.kauri_off.kiroku.data.network.titlePictures
 import io.github.kauri_off.kiroku.data.session.MalSession
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -54,6 +56,13 @@ class MalMangaRepository(
     private val awaitList: suspend () -> Unit,
 ) : MangaRepository {
     private val api by http.api(MangaApi::class)
+    private val refreshes = mutableMapOf<Pair<SessionOwner, MangaId>, Refreshes>()
+
+    private class Refreshes {
+        var active = 0
+        var started = 0L
+        var published = 0L
+    }
 
     override fun observeOwner() = session.observeOwner()
 
@@ -70,6 +79,28 @@ class MalMangaRepository(
         id: MangaId,
         owner: SessionOwner,
         canDispatch: () -> Boolean,
+    ): Outcome<StoredManga>? {
+        val key = owner to id
+        val (group, order) =
+            synchronized(refreshes) {
+                val group = refreshes.getOrPut(key, ::Refreshes)
+                group.active++
+                group to ++group.started
+            }
+        try {
+            return group.fetch(id, owner, canDispatch, order)
+        } finally {
+            synchronized(refreshes) {
+                if (--group.active == 0) refreshes.remove(key)
+            }
+        }
+    }
+
+    private suspend fun Refreshes.fetch(
+        id: MangaId,
+        owner: SessionOwner,
+        canDispatch: () -> Boolean,
+        order: Long,
     ): Outcome<StoredManga>? {
         val ready = storage { inSettledOwner(owner) {} }
         if (ready is Outcome.Failure) {
@@ -100,9 +131,10 @@ class MalMangaRepository(
         val row = (answer as Outcome.Success).value
         if (repaired.isNotEmpty()) http.unexpected(RepairedAnswer(repaired))
         return storage {
-            inSettledOwner(owner) { db ->
+            inSettledOwner(owner, onCommit = { published = maxOf(published, order) }) { db ->
                 val dao = db.manga()
                 val previous = dao.read(id.value)
+                if (order < published) return@inSettledOwner checkNotNull(previous).toStored(http.unexpected)
                 val pictures = if (PICTURES in repaired) previous?.pictures ?: row.pictures else row.pictures
                 dao.save(row.copy(pictures = pictures, safeForSearch = row.safeForSearch ?: previous?.safeForSearch))
                 checkNotNull(dao.read(id.value)).toStored(http.unexpected)
@@ -112,16 +144,26 @@ class MalMangaRepository(
 
     private suspend fun <T> inSettledOwner(
         owner: SessionOwner,
+        onCommit: (() -> Unit)? = null,
         run: suspend (KirokuDatabase) -> T,
     ): Outcome<T> {
         val db = database()
         return session.withOwner(owner) {
-            db.transaction {
-                if (db.list().state().owner != owner.id?.value) {
-                    Outcome.Failure(DataError.ListEnded)
-                } else {
-                    Outcome.Success(run(db))
+            val caller = currentCoroutineContext()
+
+            suspend fun transact() =
+                db.transaction {
+                    if (db.list().state().owner != owner.id?.value) {
+                        Outcome.Failure(DataError.ListEnded)
+                    } else {
+                        Outcome.Success(run(db)).also { caller.ensureActive() }
+                    }
                 }
+
+            if (onCommit == null) return@withOwner transact()
+            caller.ensureActive()
+            withContext(NonCancellable) {
+                transact().also { if (it is Outcome.Success) onCommit() }
             }
         } ?: Outcome.Failure(DataError.ListEnded)
     }

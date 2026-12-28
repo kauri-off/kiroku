@@ -198,6 +198,40 @@ class MangaRecordingTest {
         }
 
     @Test
+    fun `a later page at offset zero cannot authorize adding a missing manga title`() =
+        runBlocking {
+            val recorder = recorder()
+            val title = checked(recorder)
+            val later = RecordedAnswers.named("list_public_3").body
+            override = { if (it.url.queryParameter("offset") == "0") json(later) else null }
+
+            recorder.record(title).join()
+
+            assertTrue(writes.isEmpty())
+            val stopped = recorder.state.value as Recording.Stopped
+            assertEquals(Halt.Unexpected(200), stopped.halt)
+            assertEquals(ListAfter.Untouched, stopped.list)
+            assertFalse(journal.exists())
+        }
+
+    @Test
+    fun `a later page at offset zero cannot clear a manga recovery journal`() =
+        runBlocking {
+            val recorder = recorder()
+            override = { if (it.method == "DELETE") MockResponse(code = 204) else null }
+            recorder.record(checked(recorder)).join()
+            assertEquals(ListAfter.Left, (recorder.state.value as Recording.Stopped).list)
+            val later = RecordedAnswers.named("list_public_3").body
+            override = { if (it.url.queryParameter("offset") == "0") json(later) else null }
+
+            recorder.remove().join()
+
+            assertTrue(journal.exists())
+            assertEquals(Halt.Unexpected(200), (recorder.state.value as Recording.Stopped).cleanupHalt)
+            assertEquals(listOf("PATCH", "PATCH", "DELETE"), writes.map { it.method })
+        }
+
+    @Test
     fun `a replacement sign in cannot confirm a checked title even for the same MAL account`() =
         runBlocking {
             val recorder = recorder()
@@ -790,6 +824,20 @@ class MangaRecordingTest {
             recorder.check(ID, RecorderMedia.Manga).join()
             assertTrue(recorder.state.value is Recording.NotStarted)
             assertTrue(journal.isDirectory)
+        }
+
+    @Test
+    fun `a manga mutation requires an unambiguous integer account id`() =
+        runBlocking {
+            val recorder = recorder()
+            for (id in listOf("null", "45e0", "45.0", "\"45\"", """46,"id":45""")) {
+                val title = checked(recorder)
+                override = { request -> if (request.url.encodedPath == "/v2/users/@me") json("""{"id":$id}""") else null }
+                recorder.record(title).join()
+                assertEquals(Halt.Unexpected(200), (recorder.state.value as Recording.Stopped).halt)
+                assertTrue(writes.isEmpty())
+                assertFalse(journal.exists())
+            }
         }
 
     @Test

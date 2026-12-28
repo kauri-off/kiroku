@@ -11,13 +11,15 @@ import io.github.kauri_off.kiroku.data.anime.given
 import io.github.kauri_off.kiroku.data.anime.toAnime
 import io.github.kauri_off.kiroku.data.db.listStatuses
 import io.github.kauri_off.kiroku.data.network.MalJson
+import io.github.kauri_off.kiroku.data.network.checkListContinuation
+import io.github.kauri_off.kiroku.data.network.integerText
+import io.github.kauri_off.kiroku.data.network.listOffset
 import io.github.kauri_off.kiroku.data.network.nextOffset
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.intOrNull
 import java.time.Instant
 import java.time.OffsetDateTime
 import java.time.format.DateTimeParseException
@@ -45,24 +47,31 @@ private class ItemNode(
 internal val NEVER_UPDATED: Instant = Instant.EPOCH
 
 // Every entry is mapped or the page fails, as does a page without its entries: none may leave the list.
-internal fun JsonObject.toListPage(repairs: Repairs): ListPage {
-    val page = MalJson.decodeFromJsonElement(PageNode.serializer(), this)
-    val entries = page.data.map { listEntryOf(it.node, it.values, repairs) }
-    return ListPage(entries, nextOffset(page.paging), repairs.fields.toSet())
-}
-
-// A score of 0, or any value missing or unreadable, is absent, an unreadable one noted; only a missing list status fails.
-private fun listEntryOf(
-    node: AnimeNode,
-    values: JsonElement?,
+internal fun JsonObject.toListPage(
     repairs: Repairs,
-): ListEntry = listEntryOf(node.toAnime(repairs.within("node")), values, repairs)
+    personal: Boolean = false,
+    previousOffset: Int? = null,
+): ListPage {
+    val page = MalJson.decodeFromJsonElement(PageNode.serializer(), this)
+    val next =
+        if (personal) {
+            val paging = page.paging
+            check(paging is JsonObject) { "Missing personal list paging" }
+            paging.checkListContinuation(previousOffset, page.data.size)
+            paging.listOffset("next")
+        } else {
+            nextOffset(page.paging)
+        }
+    val entries = page.data.map { listEntryOf(it.node.toAnime(repairs.within("node")), it.values, repairs, requireProgress = personal) }
+    return ListPage(entries, next, repairs.fields.toSet())
+}
 
 // An entry's values as MAL gives them, in a list, a title's own answer or a write's, with the title they belong to.
 internal fun listEntryOf(
     anime: Anime,
     values: JsonElement?,
     repairs: Repairs,
+    requireProgress: Boolean = false,
 ): ListEntry {
     val fields = values as? JsonObject ?: JsonObject(emptyMap())
     val noted = repairs.within("list_status")
@@ -71,11 +80,13 @@ internal fun listEntryOf(
         key: String,
         value: T?,
     ): T? = noted.read(key, fields[key].given(), value)
+    val watched = read("num_episodes_watched", fields.number("num_episodes_watched")?.takeIf { it >= 0 })
+    require(!requireProgress || watched != null) { "Missing episode progress" }
     return ListEntry(
         anime,
         ListValues(
             status = statusOf(fields.text("status"), noted),
-            watchedEpisodes = read("num_episodes_watched", fields.number("num_episodes_watched")?.takeIf { it >= 0 }) ?: 0,
+            watchedEpisodes = watched ?: 0,
             score = read("score", fields.number("score")?.takeIf { it in 0..10 })?.takeIf { it > 0 },
             startDate = read("start_date", fields.text("start_date")?.let(::dateOf)),
             finishDate = read("finish_date", fields.text("finish_date")?.let(::dateOf)),
@@ -101,7 +112,7 @@ private fun JsonObject.text(key: String): String? =
         ?.takeIf { it.isNotBlank() }
 
 // A number MAL gives in quotes is read as the number.
-private fun JsonObject.number(key: String): Int? = (get(key) as? JsonPrimitive)?.intOrNull
+private fun JsonObject.number(key: String): Int? = get(key).integerText()?.toIntOrNull()
 
 internal fun updatedAtOf(text: String): Instant? =
     try {

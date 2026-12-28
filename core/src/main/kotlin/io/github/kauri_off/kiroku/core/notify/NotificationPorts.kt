@@ -51,15 +51,24 @@ data class Shown(
     val notifyAt: Instant,
 )
 
+data class PostedNotification(
+    val values: Shown,
+    val owner: SignInId?,
+    val hasAction: Boolean,
+)
+
 // The episode notifications the device shows, one a title, each under a tag made from its title's id.
 interface ShownNotifications {
     // Each title whose notification is shown now, as it was posted; one the person dismissed is not among them.
-    suspend fun shown(): Map<AnimeId, Shown>
+    suspend fun posted(): Map<AnimeId, PostedNotification>
+
+    suspend fun shown(): Map<AnimeId, Shown> = posted().mapValues { it.value.values }
 
     // Shows it in place of the title's earlier one and alerts only when [alert]; false when the device shows none of the app's now.
     suspend fun post(
         anime: Anime,
         notification: Shown,
+        owner: SignInId,
         alert: Boolean,
     ): Boolean
 

@@ -1,6 +1,6 @@
 package io.github.kauri_off.kiroku.data.recorder
 
-import io.github.kauri_off.kiroku.data.manga.uniqueMangaObject
+import io.github.kauri_off.kiroku.data.network.uniqueJsonObject
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.intOrNull
@@ -161,7 +161,7 @@ private fun JsonObject.verifiedFields(): JsonObject = apply { check(projectManga
 
 private fun File.verifiedFields(): JsonObject = objectBody().verifiedFields()
 
-private fun File.objectBody(): JsonObject = checkNotNull(safeBody().uniqueMangaObject())
+private fun File.objectBody(): JsonObject = checkNotNull(safeBody().uniqueJsonObject())
 
 private fun File.safeBody(): String {
     check(Files.isRegularFile(toPath(), NOFOLLOW_LINKS) && length() in 1..16_384 && !insideACheckout(this))

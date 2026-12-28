@@ -104,17 +104,15 @@ fun AppRoute(
     LaunchedEffect(edit) {
         edit?.let { request ->
             val owner = request.owner
+            val recent = graph.recentTitles.observeScope().firstOrNull()
             val active = graph.session.observeSession().first()
-            val recentScope =
-                graph.recentTitles
-                    .observeScope()
-                    .firstOrNull()
-                    ?.takeIf { it.owner == active.owner }
+            if (messages.editRequest.value != request) return@let
+            if ((request.madeIn != null && active.owner != request.madeIn) || (owner != null && active.owner != owner)) {
+                messages.editTaken(request)
+                return@let
+            }
+            val recentScope = recent?.takeIf { it.owner == active.owner }
             if (owner != null) {
-                if (active.owner != owner) {
-                    messages.editTaken(request)
-                    return@let
-                }
                 val search = navigator.stackOf(Destination.Search)
                 val origin = search.filterIsInstance<BrowseKey>().lastOrNull { it.list == BrowseList.Suggestions }
                 if (navigator.current != Destination.Search) navigator.select(Destination.Search)

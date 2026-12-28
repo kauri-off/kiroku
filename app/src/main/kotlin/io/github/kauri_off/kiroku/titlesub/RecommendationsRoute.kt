@@ -2,12 +2,12 @@ package io.github.kauri_off.kiroku.titlesub
 
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation3.runtime.NavKey
 import io.github.kauri_off.kiroku.CountAsShown
 import io.github.kauri_off.kiroku.collectAsScreenState
 import io.github.kauri_off.kiroku.core.model.AnimeId
+import io.github.kauri_off.kiroku.core.model.owner
 import io.github.kauri_off.kiroku.edit.EditSheetRoute
 import io.github.kauri_off.kiroku.edit.editSheetViewModel
 import io.github.kauri_off.kiroku.shell.LocalSuggestionsOwner
@@ -59,7 +59,7 @@ fun RecommendationsRoute(
             )
         }
     val editor = editSheetViewModel(graph, messages)
-    val state by recommendations.state.collectAsScreenState()
+    val state = recommendations.state.collectAsScreenState().value
     CountAsShown(recommendations.shown)
     RecommendationsScreen(
         state = state,
@@ -68,7 +68,10 @@ fun RecommendationsRoute(
                 RecommendationsEvent.Back -> onBack()
                 RecommendationsEvent.SignIn -> onSignIn()
                 is RecommendationsEvent.Open -> recommendations.summaryOf(event.id)?.let { onOpenTitle(event.id, it) }
-                is RecommendationsEvent.Edit -> recommendations.summaryOf(event.id)?.let { editor.open(event.id, it.anime) }
+                is RecommendationsEvent.Edit -> {
+                    val madeIn = state.session?.owner ?: return@RecommendationsScreen
+                    recommendations.summaryOf(event.id)?.let { editor.open(event.id, it.anime, madeIn) }
+                }
                 RecommendationsEvent.Reload -> recommendations.onEvent(event)
             }
         },

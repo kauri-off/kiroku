@@ -10,6 +10,7 @@ import io.github.kauri_off.kiroku.core.error.Outcome
 import io.github.kauri_off.kiroku.core.model.AnimeId
 import io.github.kauri_off.kiroku.core.model.ListStatus
 import io.github.kauri_off.kiroku.core.model.Session
+import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.model.TitleLanguage
 import io.github.kauri_off.kiroku.core.notify.Coming
 import io.github.kauri_off.kiroku.core.notify.Recheck
@@ -586,7 +587,7 @@ class SandboxNotificationsTest {
         val own = shown().getValue(soon)
         val other = EpisodeNotifications(context, "account", { TitleLanguage.Romaji })
         val others = own.copy(episode = aired.episode + 7)
-        waited { other.post(graph.coming().first { it.anime.id == soon }.anime, others, alert = true) }
+        waited { other.post(graph.coming().first { it.anime.id == soon }.anime, others, SignInId("other"), alert = true) }
         val sent = graph.sent()
 
         for (trigger in listOf(RunTrigger.AppOpened, RunTrigger.Alarm)) graph.run(trigger)

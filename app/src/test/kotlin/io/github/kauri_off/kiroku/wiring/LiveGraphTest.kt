@@ -4,6 +4,8 @@ import android.content.ContextWrapper
 import android.database.DatabaseUtils
 import android.database.sqlite.SQLiteDatabase
 import android.os.Looper
+import androidx.work.WorkManager
+import androidx.work.await
 import io.github.kauri_off.kiroku.core.error.DataError
 import io.github.kauri_off.kiroku.core.error.Outcome
 import io.github.kauri_off.kiroku.core.fixtures.FixtureAnime
@@ -21,17 +23,25 @@ import io.github.kauri_off.kiroku.core.model.ListStatus
 import io.github.kauri_off.kiroku.core.model.MangaReadingStatus
 import io.github.kauri_off.kiroku.core.model.Session
 import io.github.kauri_off.kiroku.core.model.SignInId
+import io.github.kauri_off.kiroku.core.model.TitleLanguage
+import io.github.kauri_off.kiroku.core.notify.Shown
 import io.github.kauri_off.kiroku.core.repository.AnimeRepository
 import io.github.kauri_off.kiroku.core.user.UserListState
 import io.github.kauri_off.kiroku.data.db.TitleStore
 import io.github.kauri_off.kiroku.data.network.Device
 import io.github.kauri_off.kiroku.data.network.MalHosts
+import io.github.kauri_off.kiroku.notify.EpisodeNotifications
+import io.github.kauri_off.kiroku.notify.MarkWatched
+import io.github.kauri_off.kiroku.notify.MarkWatchedWork
+import io.github.kauri_off.kiroku.notify.Tap
+import io.github.kauri_off.kiroku.notify.TestScheduledWork
 import io.github.kauri_off.kiroku.rules.KotlinSource
 import io.github.kauri_off.kiroku.rules.appSources
 import io.github.kauri_off.kiroku.rules.projectDir
 import io.github.kauri_off.kiroku.stale
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
@@ -52,6 +62,7 @@ import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.FileSystem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -66,6 +77,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import java.io.File
 import java.time.Clock
+import java.time.Duration
 import java.time.Instant
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
@@ -236,6 +248,67 @@ class LiveGraphTest {
             assertEquals(Session.SignedOut, graph.session.observeSession().first())
             assertEquals(0L, profiles())
             assertEquals(emptyList<Throwable>(), unexpected)
+        }
+
+    @Test
+    fun `an unreadable session permits a failure only in a matching notification already shown`() =
+        runTest {
+            val parts = parts(backgroundScope)
+            assertTrue(parts.tokenFile.mkdir())
+            val graph = LiveGraph(parts)
+            assertNull(graph.account.currentSession())
+            val notice = checkNotNull(graph.withoutScreen.notSaved)
+            val anime = FixtureAnime.exactToWatch
+            val now = Instant.now()
+            val mark = MarkWatched(parts.source.name, anime.id, 2, Shown(2, 1, 2, now, now), SignInId("a"))
+            assertFalse(notice.couldNotSave(mark, null))
+            assertFalse(notice.couldNotSave(mark, anime))
+
+            val shown = EpisodeNotifications(context, mark.source, { TitleLanguage.Romaji })
+            shown.post(anime, mark.said, mark.owner, alert = true)
+
+            assertFalse(notice.couldNotSave(mark.copy(owner = SignInId("b")), null))
+            assertTrue(notice.couldNotSave(mark, null))
+
+            val images =
+                LiveImages(context, parts.source.name, { parts.file("retired-images") }, graph.images, backgroundScope, FileSystem.SYSTEM) {
+                    false
+                }
+            images.recordRetirement(mark.owner)
+            assertFalse(notice.couldNotSave(mark, null))
+        }
+
+    @Test
+    fun `sign-out includes a tap whose submission is already under way`() =
+        runTest {
+            val parts = parts(backgroundScope)
+            val owner = SignInId("0f8fad5b-d9cb-469f-a165-70867728950e")
+            parts.tokenFile.writeBytes(byteArrayOf(0) + owner.value.encodeToByteArray())
+            val graph = LiveGraph(parts, listStore = { store() })
+            assertEquals(Session.Expired(owner), graph.withoutScreen.session())
+            val now = Instant.now()
+            val anime = FixtureAnime.exactToWatch
+            val tap = Tap(MarkWatched(parts.source.name, anime.id, 2, Shown(2, 1, 2, now, now), owner), now)
+            val notice = checkNotNull(graph.withoutScreen.notSaved)
+            assertTrue(notice.couldNotSave(tap.mark, anime))
+            TestScheduledWork.install(context)
+            try {
+                lateinit var signingOut: Job
+                graph.withoutScreen.enqueueTap(owner) {
+                    signingOut = launch { graph.session.signOut() }
+                    runCurrent()
+                    assertFalse(graph.account.mayObserveAs(owner))
+                    assertFalse(notice.couldNotSave(tap.mark, anime))
+                    assertFalse(notice.couldNotSave(tap.mark, null))
+                    MarkWatchedWork.next(context, tap, Duration.ofMinutes(1)).await()
+                }
+                signingOut.join()
+
+                assertEquals(Session.SignedOut, graph.withoutScreen.session())
+                assertEquals(emptyList<Any>(), WorkManager.getInstance(context).getWorkInfosByTag(MarkWatchedWork.tapTag(tap)).get())
+            } finally {
+                TestScheduledWork.end()
+            }
         }
 
     @Test

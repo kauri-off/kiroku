@@ -4,12 +4,9 @@ import io.github.kauri_off.kiroku.core.error.DataError
 import io.github.kauri_off.kiroku.core.error.DataException
 import io.github.kauri_off.kiroku.core.error.Outcome
 import io.github.kauri_off.kiroku.core.model.Anime
-import io.github.kauri_off.kiroku.core.model.AnimeId
 import io.github.kauri_off.kiroku.core.model.Session
-import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.model.owner
 import io.github.kauri_off.kiroku.core.notify.RunTrigger
-import io.github.kauri_off.kiroku.core.notify.Shown
 import io.github.kauri_off.kiroku.core.repository.ListWrite
 import io.github.kauri_off.kiroku.wiring.ListWork
 import io.github.kauri_off.kiroku.wiring.WithoutScreen
@@ -25,12 +22,9 @@ interface NotSavedNotice {
     // Whose list the notifications are of.
     val source: String
 
-    // False when there is no title to say it of.
     suspend fun couldNotSave(
-        title: AnimeId,
-        episode: Int,
+        mark: MarkWatched,
         anime: Anime?,
-        said: Shown,
     ): Boolean
 }
 
@@ -57,26 +51,23 @@ class MarkWatchedTries(
     private val clock: Clock,
     private val unexpected: (Throwable) -> Unit,
 ) {
-    // The sign-in whose list a tap is made in, read as it is taken: every try and its end of the waiting must find it again.
-    // Null refuses the tap: nobody signed in leaves nothing to say, and a session that cannot be read says it could not be saved.
-    suspend fun madeIn(mark: MarkWatched): SignInId? {
-        val notice = notice(mark) ?: return null
-        val session = session() ?: return null.also { notSaved(notice, mark, null) }
-        return session.owner
+    suspend fun accepts(mark: MarkWatched): Boolean {
+        val notice = notice(mark) ?: return false
+        val session = session()
+        if (session == null) notice.couldNotSave(mark, null)
+        return session?.owner == mark.owner
     }
 
-    // [madeIn] is the sign-in whose list the tap was made in; [tried], how many tries came before.
     suspend fun attempt(
         mark: MarkWatched,
         tappedAt: Instant,
         tried: Int,
-        madeIn: SignInId,
     ): Tried {
         val notice = notice(mark) ?: return Tried.Dropped
         // S8: a session that cannot be read ends the waiting at once.
         val session = session() ?: return notSaved(notice, mark, null)
         // Signed out since, or signed in again (a new sign-in, also of the same user after an expiry): the tap's list has ended.
-        val owner = session.owner?.takeIf { it == madeIn } ?: return Tried.Dropped
+        if (session.owner != mark.owner) return Tried.Dropped
         val ends = tappedAt + WAITED_AT_MOST
         // A try that starts once the waiting has ended sends nothing, however late the system ran it.
         if (!clock.instant().isBefore(ends)) return notSaved(notice, mark, null)
@@ -88,13 +79,14 @@ class MarkWatchedTries(
             } ?: return notSaved(notice, mark, null)
         val work =
             try {
-                app.sendToList(ListWrite.MarkWatched(anime, mark.episode, owner))
+                app.sendToList(ListWrite.MarkWatched(anime, mark.episode, mark.owner))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 unexpected(e)
-                return notSaved(notice, mark, anime)
+                null
             }
+        if (session()?.owner != mark.owner) return Tried.Dropped
         return when (work) {
             is ListWork.Done ->
                 when (val error = (work.value as? Outcome.Failure)?.error) {
@@ -107,24 +99,21 @@ class MarkWatchedTries(
             // Section 2.3: the next try comes when the refusal has ended, and nothing is sent before.
             is ListWork.Refused -> again(notice, mark, anime, work.remaining, ends)
             ListWork.SignedOut -> Tried.Dropped
-            ListWork.SessionExpired, ListWork.SessionUnread -> notSaved(notice, mark, anime)
+            ListWork.SessionExpired, ListWork.SessionUnread, null -> notSaved(notice, mark, anime)
         }
     }
 
     // The waiting ended with nothing saved, without another try: what the tap's notification is to say, if it is still its user's.
-    suspend fun gaveUp(
-        mark: MarkWatched,
-        madeIn: SignInId,
-    ) {
+    suspend fun gaveUp(mark: MarkWatched) {
         val notice = notice(mark) ?: return
-        if (session()?.owner != madeIn) return
+        if (session()?.owner != mark.owner) return
         val anime =
             try {
                 app.titleOnList(mark.title)
             } catch (_: DataException) {
                 null
             }
-        notSaved(notice, mark, anime)
+        if (session()?.owner == mark.owner) notSaved(notice, mark, anime)
     }
 
     private fun notice(mark: MarkWatched): NotSavedNotice? = app.notSaved?.takeIf { it.source == mark.source }
@@ -157,7 +146,7 @@ class MarkWatchedTries(
         mark: MarkWatched,
         anime: Anime?,
     ): Tried {
-        notice.couldNotSave(mark.title, mark.episode, anime, mark.said)
+        notice.couldNotSave(mark, anime)
         return Tried.NotSaved
     }
 

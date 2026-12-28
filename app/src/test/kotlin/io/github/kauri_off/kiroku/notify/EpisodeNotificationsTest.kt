@@ -11,6 +11,7 @@ import io.github.kauri_off.kiroku.MainActivity
 import io.github.kauri_off.kiroku.core.fixtures.FixtureAnime
 import io.github.kauri_off.kiroku.core.model.Anime
 import io.github.kauri_off.kiroku.core.model.AnimeId
+import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.model.TitleLanguage
 import io.github.kauri_off.kiroku.core.notify.Shown
 import kotlinx.coroutines.runBlocking
@@ -38,8 +39,9 @@ class EpisodeNotificationsTest {
     private var airedAt = Instant.parse("2026-11-12T09:00:00.123456789Z")
     private var language = TitleLanguage.Romaji
 
-    private fun notifications(gap: Duration = Duration.ZERO) = EpisodeNotifications(app, SOURCE, { language }, gap)
+    private fun notifications(gap: Duration = Duration.ZERO) = EpisodeNotifications(app, SOURCE, { language }, gap) { _, _ -> true }
 
+    private val owner = SignInId("a")
     private val kagerou = FixtureAnime.exactToWatch
     private val shiokaze = FixtureAnime.exactCaughtUp
     private val gekkou = FixtureAnime.exactOnBreak
@@ -55,7 +57,7 @@ class EpisodeNotificationsTest {
     private suspend fun EpisodeNotifications.post(
         notification: Pair<Anime, Shown>,
         alert: Boolean,
-    ) = post(notification.first, notification.second, alert)
+    ) = post(notification.first, notification.second, owner, alert)
 
     private fun active(): List<StatusBarNotification> = system.activeNotifications.toList()
 
@@ -199,6 +201,21 @@ class EpisodeNotificationsTest {
         }
 
     @Test
+    fun `dismissal while preparing a silent replacement is respected`() =
+        runBlocking {
+            notifications().post(announcement(kagerou, 3), alert = true)
+            val shown =
+                EpisodeNotifications(app, SOURCE, {
+                    system.cancel(EpisodeNotifications.tag(SOURCE, kagerou.id), EpisodeNotifications.EPISODE_ID)
+                    language
+                }, Duration.ZERO)
+
+            shown.post(announcement(kagerou, 3, toWatch = 2, marks = 2), alert = false)
+
+            assertShownExactly()
+        }
+
+    @Test
     fun `every notification of the group alerts as itself, and its summary never`() =
         runBlocking {
             val shown = notifications()
@@ -303,15 +320,15 @@ class EpisodeNotificationsTest {
         runBlocking {
             val shown = notifications()
             val first = announcement(kagerou, 5, toWatch = 3, marks = 3)
-            val second = announcement(shiokaze, 8, toWatch = 1, marks = 8)
+            val second = announcement(shiokaze, 8, toWatch = 6, marks = 3)
             shown.post(first, alert = true)
             shown.post(second, alert = true)
             val kagerouAction = episode(kagerou)!!.actions.single().actionIntent
             val shiokazeAction = episode(shiokaze)!!.actions.single().actionIntent
             assertNotEquals(kagerouAction, shiokazeAction)
             for ((intent, mark) in listOf(
-                kagerouAction to MarkWatched(SOURCE, kagerou.id, 3, first.second),
-                shiokazeAction to MarkWatched(SOURCE, shiokaze.id, 8, second.second),
+                kagerouAction to MarkWatched(SOURCE, kagerou.id, 3, first.second, owner),
+                shiokazeAction to MarkWatched(SOURCE, shiokaze.id, 3, second.second, owner),
             )) {
                 val action = shadowOf(intent)
                 assertTrue(action.isBroadcast)
@@ -323,7 +340,7 @@ class EpisodeNotificationsTest {
             val replaced = announcement(kagerou, 5, toWatch = 2, marks = 4)
             shown.post(replaced, alert = false)
             assertEquals(
-                MarkWatched(SOURCE, kagerou.id, 4, replaced.second),
+                MarkWatched(SOURCE, kagerou.id, 4, replaced.second, owner),
                 shadowOf(episode(kagerou)!!.actions.single().actionIntent).savedIntent.markWatched(),
             )
             // The receiver is not exported: no other app can send it a broadcast.
@@ -335,6 +352,118 @@ class EpisodeNotificationsTest {
             assertFalse(receiver.exported)
         }
 
+    @Test
+    fun `a newer announcement with the same episode to mark updates the existing action's details`() =
+        runBlocking {
+            val shown = notifications()
+            shown.post(announcement(kagerou, 5, toWatch = 3, marks = 3), alert = true)
+            val retained = episode(kagerou)!!.actions.single().actionIntent
+            val later = announcement(kagerou, 6, toWatch = 4, marks = 3)
+
+            shown.post(later, alert = true)
+
+            assertEquals(retained, episode(kagerou)!!.actions.single().actionIntent)
+            assertEquals(MarkWatched(SOURCE, kagerou.id, 3, later.second, owner), shadowOf(retained).savedIntent.markWatched())
+        }
+
+    @Test
+    fun `only one positive episode in the action address can say what to mark`() {
+        val mark = MarkWatched(SOURCE, kagerou.id, 3, announcement(kagerou, 5, marks = 3).second, owner)
+        val intent = markWatchedIntent(app, mark)
+        val address = intent.data!!
+        assertFalse(intent.hasExtra("episode"))
+        intent.putExtra("episode", 4).putExtra("kiroku.marks", 4)
+        assertEquals(mark, intent.markWatched())
+        assertNull(intent.setData(address.buildUpon().appendQueryParameter("episode", "4").build()).markWatched())
+
+        val missing =
+            address
+                .buildUpon()
+                .clearQuery()
+                .appendQueryParameter("source", SOURCE)
+                .appendQueryParameter("owner", owner.value)
+                .build()
+        assertNull(intent.setData(missing).markWatched())
+        for (invalid in listOf("", "0", "-1", "3.5", "2147483648")) {
+            assertNull(intent.setData(missing.buildUpon().appendQueryParameter("episode", invalid).build()).markWatched())
+        }
+    }
+
+    @Test
+    fun `legacy actions and actions with blank or ambiguous owners cannot be taken`() {
+        val mark = MarkWatched(SOURCE, kagerou.id, 4, announcement(kagerou, 4).second, owner)
+        val intent = markWatchedIntent(app, mark)
+        val legacy =
+            intent
+                .data!!
+                .buildUpon()
+                .clearQuery()
+                .appendQueryParameter("source", SOURCE)
+                .appendQueryParameter("episode", "4")
+                .build()
+
+        assertNull(intent.setData(legacy).markWatched())
+        for (invalid in listOf("", " ")) {
+            assertNull(intent.setData(legacy.buildUpon().appendQueryParameter("owner", invalid).build()).markWatched())
+        }
+        val duplicate =
+            legacy
+                .buildUpon()
+                .appendQueryParameter("owner", "a")
+                .appendQueryParameter("owner", "b")
+                .build()
+        assertNull(intent.setData(duplicate).markWatched())
+    }
+
+    @Test
+    fun `a late failure follows the current action target even when the announced episode changes`() =
+        runBlocking {
+            val shown = notifications()
+            val old = MarkWatched(SOURCE, kagerou.id, 3, announcement(kagerou, 5, toWatch = 3, marks = 3).second, owner)
+            val current = announcement(kagerou, 5, toWatch = 2, marks = 4)
+            shown.post(current, alert = true)
+            val action = episode(kagerou)!!.actions.single().actionIntent
+
+            assertFalse(shown.couldNotSave(old, kagerou))
+            assertFalse(shown.couldNotSave(old, null))
+            assertEquals(action, episode(kagerou)!!.actions.single().actionIntent)
+
+            val later = announcement(kagerou, 6, toWatch = 4, marks = 3)
+            shown.post(later, alert = true)
+            assertTrue(shown.couldNotSave(old, null))
+            assertEquals("Could not save: episode\u00A03\u00A0watched", episode(kagerou)!!.text)
+            assertEquals(later.second, shown.shown()[kagerou.id])
+        }
+
+    @Test
+    fun `a failure for four cannot replace the action for three after progress went back`() =
+        runBlocking {
+            val shown = notifications()
+            shown.post(announcement(kagerou, 5, toWatch = 2, marks = 4), alert = true)
+            val former = episode(kagerou)!!.actions.single().actionIntent
+            val mark = checkNotNull(shadowOf(former).savedIntent.markWatched())
+            shown.post(announcement(kagerou, 5, toWatch = 3, marks = 3), alert = false)
+            val current = episode(kagerou)!!.actions.single().actionIntent
+
+            assertFalse(shown.couldNotSave(mark, null))
+            assertEquals(current, episode(kagerou)!!.actions.single().actionIntent)
+            assertEquals(3, shadowOf(current).savedIntent.markWatched()?.episode)
+        }
+
+    @Test
+    fun `a late failure cannot replace a different owner's notification even after a process restart`() =
+        runBlocking {
+            val (anime, said) = announcement(kagerou, 4)
+            val former = MarkWatched(SOURCE, anime.id, 4, said, owner)
+            notifications().post(anime, said, SignInId("b"), alert = true)
+            val action = episode(anime)!!.actions.single().actionIntent
+
+            assertFalse(notifications().couldNotSave(former, anime))
+            assertFalse(notifications().couldNotSave(former, null))
+
+            assertEquals(action, episode(anime)!!.actions.single().actionIntent)
+        }
+
     // A debug or preview build's sources share the device, and a title can be on the lists of two of them.
     @Test
     fun `the notifications of one source are neither shown, replaced nor withdrawn as another's`() =
@@ -343,8 +472,8 @@ class EpisodeNotificationsTest {
             val other = EpisodeNotifications(app, "another", { language }, Duration.ZERO)
             val (anime, said) = announcement(kagerou, 13)
             val others = said.copy(episode = 20, marks = 20)
-            own.post(anime, said, alert = true)
-            other.post(anime, others, alert = true)
+            own.post(anime, said, owner, alert = true)
+            other.post(anime, others, owner, alert = true)
 
             assertEquals(mapOf(anime.id to said), own.shown())
             assertEquals(mapOf(anime.id to others), other.shown())
@@ -388,11 +517,11 @@ class EpisodeNotificationsTest {
         runBlocking {
             val shown = notifications()
             val (anime, said) = announcement(kagerou, 5, toWatch = 3, marks = 3)
-            shown.post(anime, said, alert = true)
+            shown.post(anime, said, owner, alert = true)
             shown.post(announcement(shiokaze, 8), alert = true)
             val was = episode(kagerou)!!
 
-            assertTrue(shown.couldNotSave(kagerou.id, 3, kagerou, said.copy(marks = 1)))
+            assertTrue(shown.couldNotSave(MarkWatched(SOURCE, kagerou.id, 3, said.copy(marks = 1), owner), kagerou))
 
             val failed = episode(kagerou)!!
             assertEquals(kagerou.titles.romaji, failed.title)
@@ -408,7 +537,7 @@ class EpisodeNotificationsTest {
             assertEquals(0, failed.actions.orEmpty().size)
             assertEquals(kagerou.id, shadowOf(failed.contentIntent).savedIntent.tappedTitle())
             // The engine's next post for the title turns it back into an episode's notification.
-            shown.post(anime, said.copy(marks = 4), alert = false)
+            shown.post(anime, said.copy(marks = 4), owner, alert = false)
             assertEquals("Episode\u00A05\u00A0aired · 3\u00A0to watch", episode(kagerou)!!.text)
         }
 
@@ -418,9 +547,9 @@ class EpisodeNotificationsTest {
         runBlocking {
             val shown = notifications()
             val (anime, said) = announcement(kagerou, 5)
-            shown.post(anime, said, alert = true)
+            shown.post(anime, said, owner, alert = true)
 
-            shown.couldNotSave(kagerou.id, 5, kagerou, said)
+            shown.couldNotSave(MarkWatched(SOURCE, kagerou.id, 5, said, owner), kagerou)
 
             assertTrue(episode(kagerou)!!.flags and Notification.FLAG_ONLY_ALERT_ONCE != 0)
         }
@@ -432,7 +561,7 @@ class EpisodeNotificationsTest {
             val shown = notifications()
             val (_, said) = announcement(gekkou, 2)
 
-            assertTrue(shown.couldNotSave(gekkou.id, 2, gekkou, said))
+            assertTrue(shown.couldNotSave(MarkWatched(SOURCE, gekkou.id, 2, said, owner), gekkou))
 
             assertEquals(gekkou.titles.romaji, episode(gekkou)!!.title)
             assertEquals("Could not save: episode\u00A02\u00A0watched", episode(gekkou)!!.text)
@@ -448,7 +577,7 @@ class EpisodeNotificationsTest {
         runBlocking {
             val shown = notifications()
 
-            assertFalse(shown.couldNotSave(gekkou.id, 2, null, announcement(gekkou, 2).second))
+            assertFalse(shown.couldNotSave(MarkWatched(SOURCE, gekkou.id, 2, announcement(gekkou, 2).second, owner), null))
 
             assertShownExactly()
         }
@@ -459,8 +588,8 @@ class EpisodeNotificationsTest {
         runBlocking {
             val shown = notifications()
             val (anime, said) = announcement(kagerou, 16)
-            shown.post(anime, said, alert = true)
-            shown.couldNotSave(kagerou.id, 16, null, said)
+            shown.post(anime, said, owner, alert = true)
+            shown.couldNotSave(MarkWatched(SOURCE, kagerou.id, 16, said, owner), null)
             assertEquals("Не удалось сохранить: серия\u00A016\u00A0просмотрена", episode(kagerou)!!.text)
             assertEquals(kagerou.titles.romaji, episode(kagerou)!!.title)
         }
@@ -471,7 +600,7 @@ class EpisodeNotificationsTest {
         runBlocking {
             val other = EpisodeNotifications(app, "another", { language }, Duration.ZERO)
             val own = announcement(kagerou, 5, marks = 4)
-            val others = announcement(kagerou, 7, marks = 6)
+            val others = announcement(kagerou, 7, marks = 4)
             notifications().post(own, alert = true)
             other.post(others, alert = true)
             val actions =
@@ -485,7 +614,7 @@ class EpisodeNotificationsTest {
                         ).savedIntent.markWatched()
                     }.toSet()
             assertEquals(
-                setOf(MarkWatched(SOURCE, kagerou.id, 4, own.second), MarkWatched("another", kagerou.id, 6, others.second)),
+                setOf(MarkWatched(SOURCE, kagerou.id, 4, own.second, owner), MarkWatched("another", kagerou.id, 4, others.second, owner)),
                 actions,
             )
         }

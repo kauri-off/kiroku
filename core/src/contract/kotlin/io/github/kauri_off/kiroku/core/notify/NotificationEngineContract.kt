@@ -235,15 +235,16 @@ abstract class NotificationEngineContract {
         @Volatile
         var lagging = false
 
-        override suspend fun shown(): Map<AnimeId, Shown> {
+        override suspend fun posted(): Map<AnimeId, PostedNotification> {
             yield()
             if (lagging) return emptyMap()
-            return inner.shown()
+            return inner.posted()
         }
 
         override suspend fun post(
             anime: Anime,
             notification: Shown,
+            owner: SignInId,
             alert: Boolean,
         ): Boolean {
             yield()
@@ -252,7 +253,7 @@ abstract class NotificationEngineContract {
                 beforePost = null
                 it()
             }
-            return inner.post(anime, notification, alert).also { step() }
+            return inner.post(anime, notification, owner, alert).also { step() }
         }
 
         override suspend fun withdraw(titles: Set<AnimeId>) {
@@ -956,6 +957,7 @@ abstract class NotificationEngineContract {
                 w.engine.run(RunTrigger.AppOpened)
                 runCurrent()
                 assertEquals("$next", posts + 1, w.shown.posts.size)
+                assertEquals("$next", a.signIn, w.shown.posts[posts].owner)
                 assertEquals("$next", emptyMap<AnimeId, Says>(), w.showing)
                 assertEquals("$next", emptyList<SentNotification>(), w.sent())
                 assertEquals("$next", (next as? Session.SignedIn)?.signIn, w.inner.read().owner)
@@ -1360,6 +1362,7 @@ abstract class NotificationEngineContract {
                     .notification.airedAt,
             )
             assertEquals(3, w.shown.posts.size)
+            assertEquals(listOf(a.signIn, a.signIn, a.signIn), w.shown.posts.map { it.owner })
 
             // Nothing changed: no run posts the same again.
             w.engine.run(RunTrigger.Periodic)
@@ -1536,7 +1539,7 @@ abstract class NotificationEngineContract {
             listOf(SentNotification(title, 2, week(1), week(1), week(1), Recheck.NotAsked)),
             Instant.EPOCH,
         )
-        w.shown.post(title, Shown(2, toWatch = 2, marks = 1, week(1), week(1)), alert = true)
+        w.shown.post(title, Shown(2, toWatch = 2, marks = 1, week(1), week(1)), owner, alert = true)
         w.alarm.set(week(2))
         return w
     }

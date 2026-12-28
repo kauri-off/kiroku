@@ -3,6 +3,7 @@ package io.github.kauri_off.kiroku.data.manga
 import io.github.kauri_off.kiroku.core.error.DataError
 import io.github.kauri_off.kiroku.core.error.Outcome
 import io.github.kauri_off.kiroku.core.model.MangaId
+import io.github.kauri_off.kiroku.core.model.MangaListEntry
 import io.github.kauri_off.kiroku.core.model.Session
 import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.model.owner
@@ -10,19 +11,20 @@ import io.github.kauri_off.kiroku.core.repository.MangaListEdit
 import io.github.kauri_off.kiroku.core.repository.readingStatus
 import io.github.kauri_off.kiroku.data.network.AUTHORIZATION
 import io.github.kauri_off.kiroku.data.network.MalHttp
-import io.github.kauri_off.kiroku.data.network.MalJson
 import io.github.kauri_off.kiroku.data.network.ReadAdmission
+import io.github.kauri_off.kiroku.data.network.RepairedAnswer
+import io.github.kauri_off.kiroku.data.network.checkListContinuation
+import io.github.kauri_off.kiroku.data.network.checkUnredirectedSuccess
+import io.github.kauri_off.kiroku.data.network.listObject
+import io.github.kauri_off.kiroku.data.network.listOffset
 import io.github.kauri_off.kiroku.data.session.MalSession
 import io.github.kauri_off.kiroku.data.session.authorised
 import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.ResponseBody
-import retrofit2.HttpException
 import retrofit2.Response
 import retrofit2.http.DELETE
 import retrofit2.http.FieldMap
@@ -44,21 +46,23 @@ internal class MalMangaList(
         expectedOwner: SignInId,
         firstRead: (() -> ReadAdmission)? = null,
     ): Outcome<MangaListDownload> {
-        val entries = mutableListOf<MangaListRow>()
+        val entries = mutableListOf<MangaListEntry>()
         val ids = mutableSetOf<MangaId>()
+        val repairs = mutableSetOf<String>()
+        var previousOffset: Int? = null
         var offset = 0
         while (true) {
             val page =
-                when (val answer = page(offset, expectedOwner, firstRead.takeIf { offset == 0 })) {
+                when (val answer = page(offset, previousOffset, ids, repairs, expectedOwner, firstRead.takeIf { offset == 0 })) {
                     is Outcome.Failure -> return answer
                     is Outcome.Success -> answer.value
                 }
-            for (entry in page.entries) {
-                if (!ids.add(entry.id)) return Outcome.Failure(DataError.ServerError)
-                entries += entry
-            }
-            offset = page.next ?: return Outcome.Success(MangaListDownload(expectedOwner, entries))
+            entries += page.entries
+            previousOffset = offset
+            offset = page.next ?: break
         }
+        if (repairs.isNotEmpty()) http.unexpected(RepairedAnswer(repairs))
+        return Outcome.Success(MangaListDownload(expectedOwner, entries))
     }
 
     suspend fun patch(
@@ -88,18 +92,15 @@ internal class MalMangaList(
 
     private suspend fun page(
         offset: Int,
+        previousOffset: Int?,
+        seen: MutableSet<MangaId>,
+        repairs: MutableSet<String>,
         expectedOwner: SignInId,
         firstRead: (() -> ReadAdmission)?,
-    ): Outcome<MangaListPage> =
+    ): Outcome<MangaListPage<MangaListEntry>> =
         request(expectedOwner, firstRead) { authorization ->
             val response = api.page(MangaListQuery + ("offset" to offset.toString()), authorization)
-            response.checkUnredirectedSuccess()
-            val payload =
-                checkNotNull(response.body()).use {
-                    check(response.code() == 200) { "The manga list page did not return OK" }
-                    it.string()
-                }
-            MalJson.parseToJsonElement(payload).jsonObject.mangaListPage(offset)
+            response.mangaListPage(offset, previousOffset, seen, repairs)
         }
 
     private suspend fun <T> request(
@@ -125,26 +126,41 @@ private const val VALUES = "status,score,num_chapters_read,num_volumes_read,upda
 private const val FIELDS = "id,title,main_picture,alternative_titles,media_type,status,num_chapters,num_volumes,list_status{$VALUES}"
 internal val MangaListQuery = mapOf("fields" to FIELDS, "nsfw" to "true", "sort" to "manga_title", "limit" to "1000")
 
-internal class MangaListPage(
-    val entries: List<MangaListRow>,
+internal class MangaListPage<T>(
+    val entries: List<T>,
     val next: Int?,
 )
 
-internal fun JsonObject.mangaListPage(offset: Int): MangaListPage {
+internal fun Response<ResponseBody>.mangaListPage(
+    offset: Int,
+    previousOffset: Int?,
+    seen: MutableSet<MangaId>,
+    repairs: MutableSet<String>,
+): MangaListPage<MangaListEntry> {
+    val page = listObject().mangaListPage(offset, previousOffset)
+    check(page.entries.all { seen.add(it.id) })
+    return MangaListPage(page.entries.map { it.toEntry(repairs) }, page.next)
+}
+
+internal fun JsonObject.mangaListPage(
+    offset: Int,
+    previousOffset: Int?,
+): MangaListPage<MangaListRow> {
     val data = getValue("data") as JsonArray
     check(data.size <= MAX_ENTRIES - offset) { "The manga list exceeds its bound" }
     val end = offset + data.size
-    val next = getValue("paging").jsonObject.mangaOffset("next")
+    val paging = getValue("paging").jsonObject
+    paging.checkListContinuation(previousOffset, data.size)
+    val next = paging.listOffset("next")
     check(next == null || (data.isNotEmpty() && next == end && next < MAX_ENTRIES)) {
         "The next manga list page does not follow this one"
     }
     return MangaListPage(data.map { it.jsonObject.membership() }, next)
 }
 
-// Membership-checked rows still require private field mapping before cache replacement.
 internal class MangaListDownload(
     val owner: SignInId,
-    val rows: List<MangaListRow>,
+    val rows: List<MangaListEntry>,
 )
 
 internal class MangaListRow(
@@ -162,14 +178,6 @@ private fun JsonObject.membership(): MangaListRow {
     val status = (values["status"] as? JsonPrimitive)?.takeIf { it.isString }?.content
     check(!status.isNullOrBlank()) { "Missing manga list status" }
     return MangaListRow(MangaId(id), status, this)
-}
-
-internal fun JsonObject.mangaOffset(relation: String): Int? {
-    val link = get(relation)
-    if (link == null || link is JsonNull) return null
-    val url = (link as? JsonPrimitive)?.takeIf { it.isString }?.content?.toHttpUrlOrNull()
-    val offset = url?.queryParameterValues("offset")?.singleOrNull()?.toIntOrNull()
-    return checkNotNull(offset?.takeIf { it >= 0 }) { "Invalid manga list offset" }
 }
 
 internal fun MangaListEdit.form(): Map<String, String> =
@@ -190,15 +198,6 @@ private fun Response<ResponseBody>.writeAnswer(): MangaListWriteAnswer {
     checkUnredirectedSuccess()
     val type = headers()["Content-Type"]
     return MangaListWriteAnswer(code(), body()?.use { it.string() }, type)
-}
-
-private fun Response<ResponseBody>.checkUnredirectedSuccess() {
-    if (generateSequence(raw().priorResponse) { it.priorResponse }.any { it.isRedirect }) {
-        body()?.close()
-        errorBody()?.close()
-        error("Redirected manga list request")
-    }
-    if (!isSuccessful) throw HttpException(this)
 }
 
 private const val ENTRY = "manga/{id}/my_list_status"

@@ -29,8 +29,12 @@ import io.github.kauri_off.kiroku.core.notify.NotificationSettings
 import io.github.kauri_off.kiroku.core.notify.SentNotification
 import io.github.kauri_off.kiroku.core.user.UserListState
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.transformWhile
 import java.time.Instant
 import java.time.LocalDate
 
@@ -44,6 +48,7 @@ interface SessionRepository {
 sealed interface ListWrite {
     val anime: Anime
     val madeIn: SignInId? get() = null
+    val addOnly: Boolean get() = false
 
     // Sets [only] these values over the entry as it is when sent, or all of them.
     data class Save(
@@ -51,13 +56,18 @@ sealed interface ListWrite {
         val values: ListValues,
         val only: Set<ListField>? = null,
         override val madeIn: SignInId? = null,
+        override val addOnly: Boolean = false,
     ) : ListWrite {
         init {
             require(only == null || only.isNotEmpty())
         }
 
         fun over(current: ListValues?): ListValues =
-            if (current == null) values else values.over(current, only ?: ListField.entries.toSet())
+            when {
+                current == null -> values
+                addOnly -> current
+                else -> values.over(current, only ?: ListField.entries.toSet())
+            }
     }
 
     data class Remove(
@@ -111,11 +121,20 @@ sealed interface ListWrite {
         val failure: WriteFailure,
     ) : ListWrite {
         override val anime: Anime get() = failure.write.anime
+        override val addOnly: Boolean get() = failure.write.addOnly
     }
 
     // "+1", the stepper and "Mark watched" move the count by a step rather than set it (section 7.3).
     val steps: Boolean
         get() = this is MarkWatched || this is MarkNextWatched || this is StepWatched || (this is Retry && failure.write.steps)
+
+    val actionPending: StateFlow<Boolean>?
+        get() =
+            when (this) {
+                is Undo -> change.undoPending
+                is Retry -> failure.actionPending
+                else -> null
+            }
 
     // An owner-bound write belongs to the list that initiated it.
     val bound: Boolean get() = this is Undo || this is Retry || madeIn != null
@@ -143,16 +162,22 @@ sealed interface ListWrite {
                         it.values
                     }
                 }
-            is MarkNextWatched ->
-                current?.let { it.values.markWatched(it.values.watchedEpisodes + 1, it.anime.malEpisodes, today) }
+            is MarkNextWatched -> current?.stepWatched(1, today)
             is SetWatched -> current?.let { it.values.withWatched(watched, it.anime.malEpisodes, today) }
-            is StepWatched ->
-                current?.let {
-                    it.values.withWatched((it.values.watchedEpisodes + by).coerceAtLeast(0), it.anime.malEpisodes, today)
-                }
+            is StepWatched -> current?.stepWatched(by, today)
             is Undo -> change.revert(current)
             is Retry -> failure.left(current?.values)?.applyTo(current, today) ?: current?.values
         }
+}
+
+private fun ListValues.steppedCount(by: Int): Int = (watchedEpisodes.toLong() + by).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+
+private fun ListEntry.stepWatched(
+    by: Int,
+    today: LocalDate,
+): ListValues {
+    val count = values.steppedCount(by)
+    return if (count == values.watchedEpisodes) values else values.withWatched(count, anime.malEpisodes, today)
 }
 
 // What one write did to its entry in the list of one sign-in, read and applied as one step (W3).
@@ -166,6 +191,41 @@ data class ListChange(
         require(before != null || after != null)
     }
 
+    private val pending = MutableStateFlow(true)
+    internal val undoPending = pending.asStateFlow()
+
+    @ConsistentCopyVisibility
+    data class Application internal constructor(
+        val before: ListValues?,
+        val after: ListValues?,
+        internal val settled: Boolean = false,
+    ) {
+        val completed: Boolean get() = after?.status == ListStatus.Completed && before?.status != ListStatus.Completed
+    }
+
+    private val projection = MutableStateFlow(Application(before?.values, after?.values))
+
+    val applications: Flow<Application> =
+        projection.transformWhile {
+            emit(it)
+            !it.settled
+        }
+
+    internal var application: Application
+        get() = projection.value
+        set(value) {
+            projection.value = value
+        }
+
+    internal fun settle() {
+        projection.value = projection.value.copy(settled = true)
+    }
+
+    internal fun discard() {
+        pending.value = false
+        settle()
+    }
+
     @Volatile
     internal var confirmedCappedWatched: Int? = null
 
@@ -173,7 +233,8 @@ data class ListChange(
     internal var completionProgressReplaced = false
 
     fun matchesAfter(values: ListValues?): Boolean {
-        val applied = after?.values
+        if (!pending.value) return false
+        val applied = projection.value.after
         val capped = confirmedCappedWatched
         val matchesCap = !completionProgressReplaced && capped != null && values.sameAsWritten(applied?.copy(watchedEpisodes = capped))
         return values.sameAsWritten(applied) || matchesCap
@@ -183,27 +244,33 @@ data class ListChange(
 
     // None for a change off a status the app does not know: that status is never sent, so it cannot be put back.
     val undo: ListWrite?
-        get() = if (before?.status is EntryStatus.Unrecognized && after?.status != before.status) null else ListWrite.Undo(this)
+        get() {
+            val (from, to) = projection.value
+            return if (from?.status is EntryStatus.Unrecognized && to?.status != from.status) null else ListWrite.Undo(this)
+        }
 
     // W7 moved the title to Completed.
-    val completed: Boolean get() = after?.status == ListStatus.Completed && before?.status != ListStatus.Completed
+    val completed: Boolean get() = projection.value.completed
 
     // A stepped count steps back; any other value goes back only while it still holds what this change put there.
     internal fun revert(
         current: ListEntry?,
         progressUnsettled: Boolean = false,
+        applied: Application = application,
+        capped: Int? = confirmedCappedWatched,
     ): ListValues? {
-        val before = before?.values ?: return null
-        val after = after?.values ?: return current?.values ?: before
+        if (!pending.value) return current?.values
+        val before = applied.before ?: return null
+        val after = applied.after ?: return current?.values ?: before
         val now = current?.values ?: return null
 
         fun <T> back(field: (ListValues) -> T): T = if (field(now) == field(after)) field(before) else field(now)
         val watched =
             if (stepped) {
-                (now.watchedEpisodes - (after.watchedEpisodes - before.watchedEpisodes)).coerceAtLeast(0)
+                now.steppedCount(before.watchedEpisodes - after.watchedEpisodes)
             } else if (completionProgressReplaced || progressUnsettled) {
                 now.watchedEpisodes
-            } else if (now.watchedEpisodes == confirmedCappedWatched && now.status == after.status) {
+            } else if (now.watchedEpisodes == capped && now.status == after.status) {
                 before.watchedEpisodes
             } else {
                 back { it.watchedEpisodes }
@@ -222,8 +289,31 @@ data class WriteFailure(
 ) {
     val retry: ListWrite.Retry get() = ListWrite.Retry(this)
 
+    private val pending = if (write is ListWrite.Remove) MutableStateFlow(true) else null
+    internal val actionPending = pending?.asStateFlow() ?: write.actionPending
+    internal val superseded: Boolean get() = pending?.value == false
+
+    @Volatile
+    internal var observedRemoval: ListValues? = null
+
+    internal val uncertainMembership: Boolean
+        get() = write is ListWrite.Remove && untouched != null && null in untouched.values && untouched.values.size > 1
+
+    internal fun observeRemoval(values: ListValues?): Boolean {
+        if (values == null || left(values) == null || observedRemoval?.sameAsWritten(values) == false) return false
+        observedRemoval = values
+        return true
+    }
+
+    internal fun retireRemoval() {
+        pending?.value = false
+    }
+
     // W2: what a Retry over [current] still sets, each unit changed since the failure left out; null when none is left.
     fun left(current: ListValues?): ListWrite? {
+        if (actionPending?.value == false) return null
+        if (write.addOnly && current != null) return null
+        if (write is ListWrite.Remove && untouched == null && observedRemoval?.sameAsWritten(current) == false) return null
         val untouched = untouched ?: return write
         return when (write) {
             is ListWrite.Save -> {
@@ -252,7 +342,7 @@ data class WriteFailure(
         when (val left = left(current)) {
             null -> true
             is ListWrite.Save -> current != null && left.over(current) == current
-            is ListWrite.Remove -> current == null
+            is ListWrite.Remove -> current == null && !uncertainMembership
             else -> false
         }
 }
@@ -295,7 +385,16 @@ interface ListSource {
     suspend fun sync(expectedOwner: SignInId? = null): Outcome<Unit>
 }
 
-interface ListRepository : ListSource {
+interface ListEditSource : ListSource {
+    suspend fun entryForEdit(
+        id: AnimeId,
+        owner: SignInId,
+    ): Outcome<ListEntry?>
+}
+
+interface ListRepository : ListEditSource {
+    fun observeMembership(id: AnimeId): Flow<ListValues?>
+
     // One collector hears each failure; one made with none waits for the next, until its list ends or MAL holds its values.
     fun observeWriteFailures(): Flow<WriteFailure>
 

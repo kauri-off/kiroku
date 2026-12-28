@@ -55,6 +55,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import mockwebserver3.RecordedRequest
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -507,7 +508,7 @@ class LiveListTest {
 
             val restartedParts = parts(process())
             val restarted = LiveGraph(restartedParts, listStore = { InMemoryLocalList() })
-            assertEquals(Session.Expired(owner), restarted.session.observeSession().first())
+            assertEquals(Session.SignedOut, restarted.session.observeSession().first())
             assertEquals(Outcome.Failure(DataError.ListEnded), restarted.mangaList.stored(owner))
             assertEquals(Outcome.Failure(DataError.ListEnded), restarted.mangaList.refresh(owner))
             assertEquals(1L, mangaRows(restartedParts))
@@ -516,7 +517,7 @@ class LiveListTest {
             withTimeout(5_000) {
                 while (mangaRows(restartedParts) != 0L) delay(10)
             }
-            assertEquals(Session.Expired(owner), restarted.account.currentSession())
+            assertEquals(Session.SignedOut, restarted.account.currentSession())
             assertEquals(Outcome.Failure(DataError.ListEnded), restarted.mangaList.stored(owner))
             assertTrue(mal.asked.isEmpty())
         }
@@ -631,7 +632,8 @@ class LiveListTest {
             assertEquals(asked, mal.asked.size)
 
             // Another user, whose list is one page; the List still open downloads it by itself.
-            mal.pages = listOf(ServedMal.recorded("list_public_3.200.json"))
+            val terminal = JSONObject(ServedMal.publicPages.last()).apply { getJSONObject("paging").remove("previous") }.toString()
+            mal.pages = listOf(terminal)
             val ids = ServedMal.ids(mal.pages).toSet()
             graph.signInOnce()
             assertTrue(ids.containsAll(graph.ids()))

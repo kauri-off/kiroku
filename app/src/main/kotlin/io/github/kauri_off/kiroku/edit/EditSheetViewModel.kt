@@ -5,7 +5,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import io.github.kauri_off.kiroku.core.error.DataError
 import io.github.kauri_off.kiroku.core.error.DataException
+import io.github.kauri_off.kiroku.core.error.Outcome
 import io.github.kauri_off.kiroku.core.model.Anime
 import io.github.kauri_off.kiroku.core.model.AnimeId
 import io.github.kauri_off.kiroku.core.model.SignInId
@@ -13,7 +15,7 @@ import io.github.kauri_off.kiroku.core.model.TitleLanguage
 import io.github.kauri_off.kiroku.core.repository.AiringRepository
 import io.github.kauri_off.kiroku.core.repository.AnimeRepository
 import io.github.kauri_off.kiroku.core.repository.ListChange
-import io.github.kauri_off.kiroku.core.repository.ListSource
+import io.github.kauri_off.kiroku.core.repository.ListEditSource
 import io.github.kauri_off.kiroku.core.repository.ListWrite
 import io.github.kauri_off.kiroku.notShown
 import io.github.kauri_off.kiroku.shell.ShellMessage
@@ -27,7 +29,7 @@ import java.time.ZonedDateTime
 
 // The edit sheet of the screen that opened it: a draft of the user's input, read once from the store.
 class EditSheetViewModel(
-    private val list: ListSource,
+    private val list: ListEditSource,
     private val animeRepository: AnimeRepository,
     private val airing: AiringRepository,
     private val clock: Clock,
@@ -46,6 +48,7 @@ class EditSheetViewModel(
     private var anime: Anime? = null
     private var loading = false
     private var restored = false
+    private val sheetOwner: SignInId? get() = saved.get<String>(OWNER)?.let(::SignInId)
 
     // Reopens the sheet that was open when the process died; its route calls it once shown.
     @MainThread
@@ -54,7 +57,8 @@ class EditSheetViewModel(
         restored = true
         saved.get<Long>(ID)?.let { id ->
             val sheet = SavedSheet.read(saved)
-            if (sheet == null || sheet.closing) forget() else load(AnimeId(id), sheet, known = null)
+            val madeIn = sheetOwner
+            if (sheet == null || sheet.closing || madeIn == null) forget() else load(AnimeId(id), sheet, null, madeIn)
         }
     }
 
@@ -62,29 +66,31 @@ class EditSheetViewModel(
     fun open(
         id: AnimeId,
         known: Anime? = null,
+        madeIn: SignInId? = owner,
     ) {
         restored = true
         if (shown.value != null || loading) return
         saved[ID] = id.value
-        load(id, null, known)
+        load(id, null, known, madeIn)
     }
 
     fun onEvent(event: EditSheetEvent) {
         val before = shown.value ?: return
+        val madeIn = sheetOwner ?: return
         val after = before.after(event)
         shown.value = after
         val anime = anime
         when (event) {
             EditSheetEvent.SaveClicked ->
                 if (anime != null && after.closing && !before.closing && (after.hasChanges || after.isNew)) {
-                    messages.write(ListWrite.Save(anime, after.draft, after.set, madeIn = owner), onSaved)
+                    messages.write(ListWrite.Save(anime, after.draft, after.set, madeIn = madeIn), onSaved)
                 }
             EditSheetEvent.RemoveConfirmed ->
                 if (anime != null &&
                     !before.closing &&
                     !after.isNew
                 ) {
-                    messages.write(ListWrite.Remove(anime, madeIn = owner))
+                    messages.write(ListWrite.Remove(anime, madeIn = madeIn))
                 }
             EditSheetEvent.Dismissed -> {
                 sheetRead?.cancel()
@@ -102,28 +108,38 @@ class EditSheetViewModel(
         id: AnimeId,
         restored: SavedSheet?,
         known: Anime?,
+        madeIn: SignInId?,
     ) {
         loading = true
         sheetRead =
             viewModelScope.launch {
-                val entry =
+                val owned =
                     try {
-                        if (owner == null) {
-                            list.observeEntry(id).first()
-                        } else {
-                            val owned = list.observeOwnedEntriesOf(setOf(id)).first()
-                            if (owned.owner != owner) {
-                                loading = false
-                                forget()
-                                return@launch
-                            }
-                            owned.entries.firstOrNull { it.anime.id == id }
-                        }
+                        list.observeOwnedEntriesOf(setOf(id)).first()
                     } catch (_: DataException) {
-                        loading = false
-                        forget()
-                        return@launch
+                        null
                     }
+                val signIn = owned?.owner
+                if (signIn == null || (owner != null && owner != signIn) || (madeIn != null && madeIn != signIn)) {
+                    loading = false
+                    forget()
+                    return@launch
+                }
+                saved[OWNER] = signIn.value
+                var entry = owned.entries.firstOrNull { it.anime.id == id }
+                if (entry == null && restored == null) {
+                    when (val checked = list.entryForEdit(id, signIn)) {
+                        is Outcome.Success -> entry = checked.value
+                        is Outcome.Failure -> {
+                            loading = false
+                            forget()
+                            if (checked.error != DataError.ListEnded && checked.error != DataError.SessionExpired) {
+                                messages.post(ShellMessage(ShellMessage.Text.RefreshFailed(checked.error)))
+                            }
+                            return@launch
+                        }
+                    }
+                }
                 val found = entry?.anime ?: animeRepository.observeAnime(id).first() ?: known
                 if (found == null) {
                     loading = false
@@ -155,10 +171,12 @@ class EditSheetViewModel(
 
     private fun forget() {
         saved.remove<Long>(ID)
+        saved.remove<String>(OWNER)
         SavedSheet.clear(saved)
     }
 
     private companion object {
         val ID = notShown("edit.id")
+        val OWNER = notShown("edit.owner")
     }
 }

@@ -29,6 +29,7 @@ import io.github.kauri_off.kiroku.core.model.Session
 import io.github.kauri_off.kiroku.core.model.TitleLanguage
 import io.github.kauri_off.kiroku.core.model.TitlePicture
 import io.github.kauri_off.kiroku.core.model.Titles
+import io.github.kauri_off.kiroku.core.model.owner
 import io.github.kauri_off.kiroku.core.repository.ListWrite
 import io.github.kauri_off.kiroku.design.MotionBounds
 import io.github.kauri_off.kiroku.screenshots.ArrivingPoster
@@ -59,6 +60,9 @@ class TitleScreenshots : ScreenshotRegistry() {
     override val cases =
         listOf(
             case("not-on-list") { Screen(TitleFixtures.of(FixtureAnime.notOnListAiring)) },
+            case("awaiting-list", largeText = true) {
+                Screen(TitleFixtures.of(FixtureAnime.exactToWatch, entry = null, airing = null, details = null).copy(listOwner = null))
+            },
             case("airing-estimated") { Screen(TitleFixtures.of(FixtureAnime.estimatedToWatch)) },
             case("airing-estimated-caught-up") { Screen(TitleFixtures.of(FixtureAnime.estimatedCaughtUp)) },
             case("airing-unknown") { Screen(TitleFixtures.of(FixtureAnime.airedUnknown)) },
@@ -230,7 +234,7 @@ object TitleFixtures {
         details: AnimeDetails? = set.details[anime.id],
         session: Session = set.session,
         moment: TitleMoment = TitleMoment(),
-    ): TitleState.Shown = TitleState.Shown(page(anime, entry, airing, details), session, moment)
+    ): TitleState.Shown = TitleState.Shown(page(anime, entry, airing, details), session, moment, listOwner = session.owner)
 
     val pairedOwned: TitleState.Shown
         get() {
@@ -330,15 +334,19 @@ object TitleFixtures {
         entry: ListEntry? = set.entryFor(FixtureAnime.exactToWatch.id),
         details: AnimeDetails? = set.details[FixtureAnime.exactToWatch.id],
     ): TitleState.Shown =
-        TitleState.Shown(page(FixtureAnime.exactToWatch, entry = entry, details = details, chainPages = chainOfFourPages), set.session)
+        TitleState.Shown(
+            page(FixtureAnime.exactToWatch, entry = entry, details = details, chainPages = chainOfFourPages),
+            set.session,
+            listOwner = set.session.signIn,
+        )
 
     // The walk has run for a second: the chain is what the title's own page tells, with the indicator under it.
     val chainLoading: TitleState.Shown
-        get() = TitleState.Shown(page(FixtureAnime.exactToWatch, chainPages = emptyMap()), set.session, chainLoading = true)
+        get() = chainFailed.copy(chainLoading = true)
 
     // The walk's first request failed: the page stays as the title's own page tells it, and says nothing.
     val chainFailed: TitleState.Shown
-        get() = TitleState.Shown(page(FixtureAnime.exactToWatch, chainPages = emptyMap()), set.session)
+        get() = TitleState.Shown(page(FixtureAnime.exactToWatch, chainPages = emptyMap()), set.session, listOwner = set.session.signIn)
 
     // "Add to list" was tapped: the title is Planned and the snackbar offers "Change".
     val added: TitleState.Shown

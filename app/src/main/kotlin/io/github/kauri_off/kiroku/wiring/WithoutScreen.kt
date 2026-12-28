@@ -5,6 +5,8 @@ import io.github.kauri_off.kiroku.core.error.Outcome
 import io.github.kauri_off.kiroku.core.model.Anime
 import io.github.kauri_off.kiroku.core.model.AnimeId
 import io.github.kauri_off.kiroku.core.model.Session
+import io.github.kauri_off.kiroku.core.model.SignInId
+import io.github.kauri_off.kiroku.core.model.owner
 import io.github.kauri_off.kiroku.core.notify.NotificationRuns
 import io.github.kauri_off.kiroku.core.repository.AiringRepository
 import io.github.kauri_off.kiroku.core.repository.ListRepository
@@ -56,6 +58,13 @@ interface WithoutScreen {
 
     // The session as stored, with nothing sent; it waits while the store cannot be read.
     suspend fun session(): Session
+
+    suspend fun enqueueTap(
+        owner: SignInId,
+        enqueue: suspend () -> Unit,
+    ) {
+        if (session().owner == owner) enqueue()
+    }
 
     // What may tell, in a title's notification, that marking an episode watched could not be saved; none in a graph that posts none.
     val notSaved: NotSavedNotice?

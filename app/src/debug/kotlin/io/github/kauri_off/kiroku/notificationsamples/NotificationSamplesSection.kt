@@ -20,6 +20,7 @@ import io.github.kauri_off.kiroku.core.error.DataException
 import io.github.kauri_off.kiroku.core.fixtures.FixtureAnime
 import io.github.kauri_off.kiroku.core.model.Anime
 import io.github.kauri_off.kiroku.core.model.ListStatus
+import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.notify.Shown
 import io.github.kauri_off.kiroku.core.repository.ListSource
 import io.github.kauri_off.kiroku.debugmenu.SectionDetail
@@ -55,7 +56,9 @@ fun NotificationSamplesRoute() {
             notifications.withdraw(notifications.shown().keys)
             // The device's time, not the source's: the demo's clock stands still.
             val now = Instant.now()
-            samples(event, sampleTitles(graph.list), now).forEach { (anime, shown) -> notifications.post(anime, shown, alert = true) }
+            samples(event, sampleTitles(graph.list), now).forEach { (anime, shown) ->
+                notifications.post(anime, shown, SignInId(SAMPLES), alert = true)
+            }
             state = NotificationSamplesState(notifications.enabled())
         }
     }

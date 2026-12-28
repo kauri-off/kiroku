@@ -73,7 +73,7 @@ import io.github.kauri_off.kiroku.core.error.DataError
 import io.github.kauri_off.kiroku.core.model.AnimeDetails
 import io.github.kauri_off.kiroku.core.model.Genre
 import io.github.kauri_off.kiroku.core.model.ListStatus
-import io.github.kauri_off.kiroku.core.model.ListValues
+import io.github.kauri_off.kiroku.core.model.Session
 import io.github.kauri_off.kiroku.core.model.TitleStatistics
 import io.github.kauri_off.kiroku.design.component.PosterCard
 import io.github.kauri_off.kiroku.design.component.RefreshBox
@@ -218,7 +218,7 @@ private fun TitleContent(
             item(key = Section.List) {
                 Gap {
                     Column(verticalArrangement = Arrangement.spacedBy(Spacing.m)) {
-                        Box(Modifier.testTag(TitleTags.list)) { ListBlock(page.entry, page.total, onEvent) }
+                        Box(Modifier.testTag(TitleTags.list)) { ListBlock(state, onEvent) }
                         page.airing?.let { AiringItem(it, page, Modifier.testTag(TitleTags.airing)) }
                     }
                 }
@@ -338,17 +338,20 @@ private fun SupportingText(
 
 @Composable
 private fun ListBlock(
-    entry: ListValues?,
-    total: Int?,
+    state: TitleState.Shown,
     onEvent: (TitleEvent) -> Unit,
 ) {
+    val entry = state.page.entry
     if (entry == null) {
+        val guest = state.session == Session.SignedOut
         TitleAddButton(
-            onClick = { onEvent(TitleEvent.AddToList) },
+            onClick = { onEvent(if (guest) TitleEvent.SignIn else TitleEvent.AddToList) },
             modifier = Modifier.padding(horizontal = Spacing.l).fillMaxWidth(),
+            enabled = guest || (state.session is Session.SignedIn && state.listOwner == state.session.signIn),
         )
         return
     }
+    val total = state.page.total
     val progress =
         if (total == null) {
             stringResource(R.string.list_progress_unknown_total, entry.watchedEpisodes)
@@ -360,6 +363,7 @@ private fun ListBlock(
         summary = listOfNotNull(progress, entry.score?.let { stringResource(R.string.title_your_score_spoken, it) }),
         onEdit = { onEvent(TitleEvent.Edit) },
         modifier = Modifier.fillMaxWidth().padding(horizontal = Spacing.l),
+        enabled = state.listOwner != null,
     )
 }
 
@@ -386,13 +390,14 @@ internal fun TitleListStatus(
     summary: List<String>,
     onEdit: () -> Unit,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
 ) {
     Column(
         modifier,
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(Spacing.m),
     ) {
-        TitleStatusButton(label, onEdit)
+        TitleStatusButton(label, onEdit, enabled)
         if (summary.isNotEmpty()) {
             Text(
                 summary.joinToString(stringResource(R.string.common_separator)),
@@ -407,9 +412,11 @@ internal fun TitleListStatus(
 private fun TitleStatusButton(
     label: String,
     onClick: () -> Unit,
+    enabled: Boolean,
 ) {
     FilledTonalButton(
         onClick = onClick,
+        enabled = enabled,
         shapes = ButtonDefaults.shapesFor(PrimaryButtonHeight),
         contentPadding = ButtonDefaults.contentPaddingFor(PrimaryButtonHeight, hasEndIcon = true),
         modifier = Modifier.fillMaxWidth().heightIn(min = PrimaryButtonHeight),

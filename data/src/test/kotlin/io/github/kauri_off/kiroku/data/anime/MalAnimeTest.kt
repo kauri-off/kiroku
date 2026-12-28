@@ -454,6 +454,8 @@ class MalAnimeTest {
     fun `an episode count, a mean or a rank that is not a number, or out of range, is absent`() {
         assertEquals(airing.withAnime { copy(malEpisodes = null) }, airingEdited("num_episodes", value = JsonPrimitive("twelve")))
         assertEquals(airing.withAnime { copy(malEpisodes = null) }, airingEdited("num_episodes", value = JsonPrimitive(-1)))
+        val overflow = JsonPrimitive("18446744073709551617")
+        assertEquals(airing.withAnime { copy(malEpisodes = null) }, airingEdited("num_episodes", value = overflow))
         assertEquals(airing.withAnime { copy(meanScore = null) }, airingEdited("mean", value = JsonPrimitive(10.5)))
         assertEquals(airing.withAnime { copy(meanScore = null) }, airingEdited("mean", value = JsonPrimitive("high")))
         assertEquals(airing.withAnime { copy(rank = null) }, airingEdited("rank", value = JsonPrimitive(0)))

@@ -81,6 +81,17 @@ class SendRulesTest {
         }
 
     @Test
+    fun `a write admitted from the queue checks its owner again at the network`() =
+        runBlocking {
+            val checks = AtomicInteger()
+            network.api.enqueue(answer())
+            val result = network.http.call(maySendWrite = { checks.incrementAndGet() == 1 }) { things.write(1) }
+            assertEquals(MalAnswer.Failed(DataError.ListEnded), result)
+            assertEquals(2, checks.get())
+            assertTrue(sent().isEmpty())
+        }
+
+    @Test
     fun `a write whose connection drops is sent once`() {
         useConnection()
         network.api.enqueue(dropped())

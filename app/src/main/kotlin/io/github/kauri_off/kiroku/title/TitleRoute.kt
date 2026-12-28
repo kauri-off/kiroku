@@ -93,7 +93,7 @@ fun TitleRoute(
             if (change.before?.values?.watchedEpisodes != change.after?.values?.watchedEpisodes) completionMessage(change) else null
         }
     val context = LocalContext.current
-    val state by title.state.collectAsScreenState()
+    val state = title.state.collectAsScreenState().value
     val recordableOwner = owner ?: key.opened?.session?.owner
     val shown = state as? TitleState.Shown
     val anime =
@@ -126,14 +126,14 @@ fun TitleRoute(
                             null,
                         ),
                     )
-                TitleEvent.Edit -> editor.open(id)
+                TitleEvent.Edit -> (state as? TitleState.Shown)?.listOwner?.let { editor.open(id, madeIn = it) }
                 is TitleEvent.OpenRelated -> links.openTitle(event.id, title.summaryOf(event.id))
                 TitleEvent.SeeAllRelated -> links.seeAllRelated(id, title.summaryOf(id))
                 TitleEvent.OpenDetails -> links.details(id, title.summaryOf(id))
                 TitleEvent.OpenScores -> links.scores(id)
                 TitleEvent.OpenRecommendations -> links.recommendations(id, title.summaryOf(id))
                 TitleEvent.SignIn -> links.signIn()
-                else -> title.onEvent(event)
+                else -> title.onEvent(event, state)
             }
         }
     val unowned = shown != null && shown.session == null && shown.page.entry == null

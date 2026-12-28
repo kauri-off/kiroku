@@ -66,6 +66,7 @@ private fun animeListPane(
         }
     val editor = editSheetViewModel(graph, messages)
     val state by list.state.collectAsScreenState()
+    val owner = state.listOwner
     CountAsShown(list.shown)
     if (state.content == ListContent.Loading) KeepSplash()
     EditSheetRoute(editor, messages)
@@ -74,10 +75,10 @@ private fun animeListPane(
         onEvent = { event ->
             when (event) {
                 is ListEvent.Open -> onOpenTitle(event.id, list.summaryOf(event.id))
-                is ListEvent.Edit -> editor.open(event.id)
+                is ListEvent.Edit -> owner?.let { editor.open(event.id, madeIn = it) }
                 ListEvent.Search -> onSearch()
                 ListEvent.SignIn -> onSignIn()
-                else -> list.onEvent(event)
+                else -> list.onEvent(event, owner)
             }
         },
     )

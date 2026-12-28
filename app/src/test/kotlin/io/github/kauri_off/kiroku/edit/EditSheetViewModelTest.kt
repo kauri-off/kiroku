@@ -179,9 +179,49 @@ class EditSheetViewModelTest {
         }
 
     @Test
+    fun `a Search edit before the first download keeps existing progress and saves the chosen score`() =
+        test(open = null, before = { it.demo.store.clear(Fixtures.reference.session.signIn) }) { s ->
+            val server = s.graph.demo.server
+            val watching = checkNotNull(server.entry(anime.id)).values
+            assertNull(s.values(anime))
+            s.editor.open(anime.id, anime, Fixtures.reference.session.signIn)
+            advanceUntilIdle()
+            s.editor.onEvent(EditSheetEvent.ScoreChanged(9))
+            s.editor.onEvent(EditSheetEvent.SaveClicked)
+            advanceUntilIdle()
+            assertEquals(watching.copy(score = 9), server.entry(anime.id)?.values)
+            val sent = server.requests.single().values
+            assertEquals(setOf(ListField.Score), sent?.fields)
+            assertEquals(watching.copy(score = 9), s.values(anime))
+        }
+
+    @Test
+    fun `a failed membership read leaves Search free to reopen the editor with the right status`() =
+        test(open = null, before = { it.demo.store.clear(Fixtures.reference.session.signIn) }) { s ->
+            val server = s.graph.demo.server
+            server.offline.value = true
+            s.editor.open(anime.id, anime)
+            advanceUntilIdle()
+            assertNull(s.editor.sheet)
+            assertNull(s.values(anime))
+            server.offline.value = false
+            s.editor.open(anime.id, anime)
+            advanceUntilIdle()
+            assertEquals(server.entry(anime.id)?.values, s.sheet.saved)
+            s.editor.onEvent(EditSheetEvent.StatusChosen(ListStatus.OnHold))
+            s.editor.onEvent(EditSheetEvent.SaveClicked)
+            advanceUntilIdle()
+            assertEquals(ListStatus.OnHold, server.entry(anime.id)?.status)
+            val sent = server.requests.single().values
+            assertEquals(setOf(ListField.Status), sent?.fields)
+        }
+
+    @Test
     fun `a title neither on the list nor in the store opens from what the caller knows of it, as a new entry`() =
         test(open = null) { s ->
             val unknown = FixtureAnime.notOnListAiring.copy(id = AnimeId(UNKNOWN_ID))
+            s.graph.demo.server
+                .retitle(unknown)
             s.editor.open(unknown.id)
             advanceUntilIdle()
             assertNull(s.editor.sheet)
@@ -313,6 +353,43 @@ class EditSheetViewModelTest {
         }
 
     @Test
+    fun `Save and Remove keep the owner the sheet read`() {
+        for (remove in listOf(false, true)) {
+            test { s ->
+                s.editor.onEvent(if (remove) EditSheetEvent.RemoveClicked else EditSheetEvent.ScoreChanged(3))
+                s.graph.session.signOut()
+                assertEquals(Outcome.Success(Unit), s.graph.demo.reset())
+                s.editor.onEvent(if (remove) EditSheetEvent.RemoveConfirmed else EditSheetEvent.SaveClicked)
+                advanceUntilIdle()
+                assertEquals(0, s.graph.demo.server.requests.size)
+                assertEquals(8, s.values(anime)?.score)
+            }
+        }
+    }
+
+    @Test
+    fun `a saved draft is not restored over the replacement list`() {
+        val saved = SavedStateHandle()
+        test(saved = saved) { s -> s.editor.onEvent(EditSheetEvent.ScoreChanged(3)) }
+        test(
+            saved = SavedStateHandle(saved.keys().associateWith { saved.get<Any>(it) }),
+            open = null,
+            before = { graph ->
+                graph.session.signOut()
+                assertEquals(Outcome.Success(Unit), graph.demo.reset())
+            },
+        ) { s ->
+            assertNull(s.editor.sheet)
+            s.editor.open(anime.id, madeIn = Fixtures.reference.session.signIn)
+            advanceUntilIdle()
+            assertNull(s.editor.sheet)
+            s.editor.open(anime.id)
+            advanceUntilIdle()
+            assertEquals(8, s.sheet.draft.score)
+        }
+    }
+
+    @Test
     fun `Remove asks first and then deletes the entry`() =
         test { s ->
             s.editor.onEvent(EditSheetEvent.RemoveClicked)
@@ -357,14 +434,14 @@ class EditSheetViewModelTest {
         lateinit var before: EditSheetState
         test(saved = saved) { s ->
             s.editor.onEvent(EditSheetEvent.DatePicked(DateField.Start, LocalDate.of(2025, 9, 1)))
-            s.type("2", "26")
+            s.type("2", Int.MAX_VALUE.toString())
             s.editor.onEvent(EditSheetEvent.DateOpened(DateField.Finish))
             before = s.sheet
         }
         test(saved = SavedStateHandle(saved.keys().associateWith { saved.get<Any>(it) }), open = null) { s ->
             assertEquals(before, s.sheet)
-            assertEquals("26", s.sheet.typed)
-            assertEquals(26, s.sheet.draft.watchedEpisodes)
+            assertEquals(Int.MAX_VALUE.toString(), s.sheet.typed)
+            assertEquals(Int.MAX_VALUE, s.sheet.draft.watchedEpisodes)
             assertEquals(EditDialog.PickDate(DateField.Finish), s.sheet.dialog)
             s.type("")
             assertEquals(12, s.sheet.draft.watchedEpisodes)

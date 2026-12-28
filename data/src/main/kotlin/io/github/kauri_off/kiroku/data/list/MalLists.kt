@@ -2,6 +2,7 @@ package io.github.kauri_off.kiroku.data.list
 
 import io.github.kauri_off.kiroku.core.error.DataError
 import io.github.kauri_off.kiroku.core.error.Outcome
+import io.github.kauri_off.kiroku.core.model.AnimeId
 import io.github.kauri_off.kiroku.core.model.ListEntry
 import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.data.anime.Repairs
@@ -11,9 +12,12 @@ import io.github.kauri_off.kiroku.data.network.MalHttp
 import io.github.kauri_off.kiroku.data.network.RepairedAnswer
 import io.github.kauri_off.kiroku.data.network.anotherUsersListError
 import io.github.kauri_off.kiroku.data.network.clientIdOutcome
+import io.github.kauri_off.kiroku.data.network.listObject
 import io.github.kauri_off.kiroku.data.session.MalSession
 import io.github.kauri_off.kiroku.data.session.authorised
 import kotlinx.serialization.json.JsonObject
+import okhttp3.ResponseBody
+import retrofit2.Response
 import retrofit2.http.GET
 import retrofit2.http.Header
 import retrofit2.http.Path
@@ -39,7 +43,8 @@ class MalLists internal constructor(
 ) {
     constructor(http: MalHttp) : this(http, MAX_ENTRIES)
 
-    private val api by http.api(ListApi::class)
+    private val publicLists by http.api(ListApi::class)
+    private val ownList by http.api(ListApi::class, followRedirects = false)
 
     suspend fun list(user: ListUser): Outcome<List<ListEntry>> {
         val entries = mutableListOf<ListEntry>()
@@ -53,15 +58,18 @@ class MalLists internal constructor(
     ): Outcome<Unit> {
         if (user is ListUser.Named && !isUserSegment(user.name)) return Outcome.Failure(DataError.UnknownUser)
         val repaired = mutableListOf<Set<String>>()
+        val seen = if (user is ListUser.SignedIn) mutableSetOf<AnimeId>() else null
+        var previousOffset: Int? = null
         var offset = 0
         while (true) {
             val read =
-                when (val outcome = page(user, offset)) {
+                when (val outcome = page(user, offset, previousOffset, seen)) {
                     is Outcome.Failure -> return outcome
                     is Outcome.Success -> outcome.value
                 }
             if (read.repaired.isNotEmpty()) repaired += read.repaired
             each(read.entries)
+            previousOffset = offset
             offset = read.next ?: break
         }
         for (fields in repaired) http.unexpected(RepairedAnswer(fields))
@@ -72,27 +80,31 @@ class MalLists internal constructor(
     private suspend fun page(
         user: ListUser,
         offset: Int,
+        previousOffset: Int?,
+        seen: MutableSet<AnimeId>?,
     ): Outcome<ListPage> {
-        suspend fun read(authorization: String?): ListPage {
-            val page = api.page(user.path, Asked + ("offset" to "$offset"), authorization).toListPage(Repairs())
+        val query = Asked + ("offset" to "$offset")
+
+        fun read(answer: JsonObject): ListPage {
+            val page = answer.toListPage(Repairs(), personal = user is ListUser.SignedIn, previousOffset = previousOffset)
+            if (seen != null) {
+                check(page.entries.size <= maxEntries - offset) { "The personal list exceeds its bound" }
+                check(page.entries.all { seen.add(it.anime.id) }) { "Duplicate anime in personal list" }
+            }
             val next = page.next ?: return page
             check(page.entries.isNotEmpty() && next == offset + page.entries.size) { "The next page is not after this one" }
             check(next < maxEntries) { "The list does not end" }
             return page
         }
         return when (user) {
-            is ListUser.SignedIn -> user.session.authorised(http, user.expectedOwner) { read(it) }
+            is ListUser.SignedIn -> user.session.authorised(http, user.expectedOwner) { read(ownList.ownPage(query, it).listObject()) }
             is ListUser.Named ->
-                http.call(listError = { status, body, _ -> anotherUsersListError(status, body) }) { read(null) }.clientIdOutcome()
+                http
+                    .call(listError = { status, body, _ -> anotherUsersListError(status, body) }) {
+                        read(publicLists.page(user.name, query))
+                    }.clientIdOutcome()
         }
     }
-
-    private val ListUser.path: String
-        get() =
-            when (this) {
-                is ListUser.SignedIn -> ME
-                is ListUser.Named -> name
-            }
 
     private companion object {
         // In the titles' order, which no edit changes, with adult titles, so that none leaves the list.
@@ -114,6 +126,11 @@ private interface ListApi {
     suspend fun page(
         @Path("user") user: String,
         @QueryMap query: Map<String, String>,
-        @Header(AUTHORIZATION) authorization: String?,
     ): JsonObject
+
+    @GET("users/@me/animelist")
+    suspend fun ownPage(
+        @QueryMap query: Map<String, String>,
+        @Header(AUTHORIZATION) authorization: String,
+    ): Response<ResponseBody>
 }

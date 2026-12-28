@@ -145,6 +145,7 @@ abstract class ListEngineContract {
         private val inner: RemoteList,
         private val session: () -> Session?,
     ) : RemoteList {
+        val expectedOwners = CopyOnWriteArrayList<SignInId?>()
         val putsUnder = CopyOnWriteArrayList<Session?>()
         val readsUnder = CopyOnWriteArrayList<Session?>()
         val fetchesUnder = CopyOnWriteArrayList<Session?>()
@@ -152,6 +153,8 @@ abstract class ListEngineContract {
         // Runs when MAL has answered a write, before the engine hears the answer.
         @Volatile
         var afterPut: () -> Unit = {}
+
+        var storedAnswer: (ListEntry) -> ListEntry = { it }
 
         @Volatile
         var throwing: Exception? = null
@@ -191,6 +194,7 @@ abstract class ListEngineContract {
             expectedOwner: SignInId?,
         ): Outcome<ListEntry?> {
             entryReads++
+            expectedOwners += expectedOwner
             readsUnder += session()
             fault()
             failingEntries[id]?.let { return Outcome.Failure(it) }
@@ -202,6 +206,7 @@ abstract class ListEngineContract {
             values: SentValues?,
             expectedOwner: SignInId?,
         ): Outcome<ListEntry?> {
+            expectedOwners += expectedOwner
             putsUnder += session()
             fault()
             val answer = inner.put(anime, values, expectedOwner).also { afterPut() }
@@ -209,7 +214,8 @@ abstract class ListEngineContract {
                 unreadAnswers--
                 return Outcome.Failure(unreadAs)
             }
-            return answer.answered().also { fault() }
+            val stored = if (answer is Outcome.Success) Outcome.Success(answer.value?.let(storedAnswer)) else answer
+            return stored.answered().also { fault() }
         }
 
         private fun Outcome<ListEntry?>.answered() =
@@ -281,7 +287,13 @@ abstract class ListEngineContract {
 
         override suspend fun read(id: AnimeId): StoredTitle? = reading("read") { inner.read(id) }
 
-        override suspend fun readAll(): Map<AnimeId, StoredEntry> = reading("readAll") { inner.readAll() }
+        var failReadAllAt = 0
+
+        override suspend fun readAll(): Map<AnimeId, StoredEntry> =
+            reading("readAll") {
+                if (failReadAllAt > 0 && --failReadAllAt == 0) throw IOException("The list could not be read")
+                inner.readAll()
+            }
 
         override suspend fun write(entries: Map<AnimeId, StoredEntry?>) = writing("write") { inner.write(entries) }
 
@@ -537,6 +549,72 @@ abstract class ListEngineContract {
         }
 
     @Test
+    fun `W3 a rejected completion and a step cancelled behind it cannot undo the rollback`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            s.editOnWebsite(anime, 23)
+            assertEquals(Outcome.Success(Unit), s.list.sync())
+            s.server.refusingWrites.value = true
+            val completed = checkNotNull(s.list.write(ListWrite.MarkNextWatched(anime)))
+            assertTrue(completed.completed)
+            val undo = checkNotNull(completed.undo)
+            val cancelled = checkNotNull(s.list.write(ListWrite.StepWatched(anime, -1))?.undo)
+            settle()
+            s.server.refusingWrites.value = false
+            assertEquals(23, s.shownWatched(anime))
+            assertNull(s.list.write(undo))
+            assertNull(s.list.write(cancelled))
+            assertEquals(Outcome.Success(Unit), s.list.send(undo))
+            assertEquals(Outcome.Success(Unit), s.list.send(cancelled))
+            settle()
+            assertEquals(1, s.server.requests.size)
+            assertEquals(23, s.serverWatched(anime))
+            assertEquals(23, s.shownWatched(anime))
+        }
+
+    @Test
+    fun `W3 an unanswered step cannot undo the rollback or a matching step found later`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.oneShortOfTotal
+            s.mal.unreadAnswers = 1
+            s.server.failingLoads.value = true
+            val undo = checkNotNull(s.list.write(ListWrite.MarkNextWatched(anime))?.undo)
+            settle()
+            assertEquals(11, s.shownWatched(anime))
+            assertEquals(12, s.serverWatched(anime))
+            assertNull(s.list.write(undo))
+            s.server.failingLoads.value = false
+            assertEquals(Outcome.Success(Unit), s.list.sync())
+            assertEquals(12, s.shownWatched(anime))
+            assertNull(s.list.write(undo))
+            settle()
+            assertEquals(1, s.server.requests.size)
+        }
+
+    @Test
+    fun `W3 a failure under the store discards only the affected edits and leaves an earlier step undoable`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            val earlier = checkNotNull(s.list.write(ListWrite.MarkNextWatched(anime))?.undo)
+            settle()
+            s.server.refusingWrites.value = true
+            val failed = checkNotNull(s.list.write(ListWrite.MarkNextWatched(anime))?.undo)
+            val dropped = checkNotNull(s.list.write(ListWrite.MarkNextWatched(anime))?.undo)
+            s.local.writesToFail = 1
+            settle()
+            s.server.refusingWrites.value = false
+            assertEquals(13, s.shownWatched(anime))
+            assertNull(s.list.write(dropped))
+            assertNull(s.list.write(failed))
+            checkNotNull(s.list.write(earlier))
+            settle()
+            assertEquals(12, s.serverWatched(anime))
+        }
+
+    @Test
     fun `W3 Undo of a completing step keeps a score saved and a step made after it`() =
         runTest {
             val s = subject()
@@ -660,6 +738,1662 @@ abstract class ListEngineContract {
             assertEquals(listOf(saved.carrying(ListField.Status, ListField.Score)), s.server.requests.map { it.values })
             assertEquals(saved, s.server.entry(anime.id)?.values)
             assertEquals(saved, s.shown(anime.id)?.values)
+        }
+
+    @Test
+    fun `Add after sign-in preserves a Watching entry before the first download`() =
+        runTest {
+            val s = subject(session = b)
+            val anime = FixtureAnime.exactToWatch
+            val existing = fixtureValues(anime)
+            val planned = ListValues(ListStatus.Planned, 0, null, null, null)
+            assertEquals(OwnedEntries(b.signIn, emptyList()), s.list.observeOwnedEntriesOf(setOf(anime.id)).first())
+            assertNull(s.syncedAt())
+            assertEquals(ListStatus.Watching, existing.status)
+            val change = s.list.write(ListWrite.Save(anime, planned, madeIn = b.signIn, addOnly = true))
+            settle()
+            assertEquals(existing, s.server.entry(anime.id)?.values)
+            assertTrue(s.server.requests.isEmpty())
+            assertEquals(existing, s.shown(anime.id)?.values)
+            assertNull(change)
+            assertNull(s.syncedAt())
+            assertEquals(listOf(b.signIn), s.mal.expectedOwners)
+        }
+
+    @Test
+    fun `Add after a failed first download retries the entry check without overwriting progress`() =
+        runTest {
+            val s = subject(session = b)
+            val failures = failures(s)
+            val anime = FixtureAnime.exactToWatch
+            val planned = ListValues(ListStatus.Planned, 0, null, null, null)
+            s.server.failingLoads.value = true
+            assertEquals(Outcome.Failure(DataError.ServerError), s.list.sync())
+            assertNull(s.list.write(ListWrite.Save(anime, planned, madeIn = b.signIn, addOnly = true)))
+            settle()
+            assertNull(s.shown(anime.id))
+            assertEquals(DataError.ServerError, failures.single().error)
+            s.server.failingLoads.value = false
+            assertNull(s.list.write(failures.single().retry))
+            settle()
+            assertEquals(fixtureValues(anime), s.shown(anime.id)?.values)
+            assertTrue(s.server.requests.isEmpty())
+            assertEquals(listOf(b.signIn, b.signIn), s.mal.expectedOwners)
+        }
+
+    @Test
+    fun `a failed Add lookup write leaves the Watching entry to the first sync and Retry leaves it alone`() =
+        runTest {
+            val s = subject(session = b)
+            val failures = failures(s)
+            val anime = FixtureAnime.exactToWatch
+            val sync = async { s.list.sync() }
+            advanceTimeBy(500.milliseconds)
+            s.local.writesToFail = 1
+            val planned = ListValues(ListStatus.Planned, 0, null, null, null)
+            assertNull(s.list.write(ListWrite.Save(anime, planned, madeIn = b.signIn, addOnly = true)))
+            assertEquals(Outcome.Success(Unit), sync.await())
+            assertEquals(DataError.StorageError, failures.single().error)
+            assertEquals(fixtures.now, s.syncedAt())
+            val retried = s.list.write(failures.single().retry)
+            settle()
+            assertTrue(s.server.requests.isEmpty())
+            assertNull(retried)
+            assertEquals(fixtureValues(anime), s.shown(anime.id)?.values)
+            assertEquals(fixtureValues(anime), s.server.entry(anime.id)?.values)
+        }
+
+    @Test
+    fun `a lookup that the store cannot keep leaves the held Add failure for the shell`() =
+        runTest {
+            val s = subject(session = b)
+            val anime = FixtureAnime.exactToWatch
+            val planned = ListValues(ListStatus.Planned, 0, null, null, null)
+            s.mal.failingEntries = mapOf(anime.id to DataError.NoConnection)
+            assertNull(s.list.write(ListWrite.Save(anime, planned, madeIn = b.signIn, addOnly = true)))
+            s.mal.failingEntries = emptyMap()
+            s.local.writesToFail = 1
+            assertEquals(Outcome.Failure(DataError.StorageError), s.list.entryForEdit(anime.id, b.signIn))
+            assertNull(s.shown(anime.id))
+            assertEquals(DataError.NoConnection, failures(s).single().error)
+        }
+
+    @Test
+    fun `W4 Add checks one absent title and the first sync cannot remove it`() =
+        runTest {
+            val s = subject(session = b)
+            val anime = FixtureAnime.notOnListAiring
+            s.server.retitle(anime)
+            s.server.writeLatency = { Duration.ZERO }
+            val sync = async { s.list.sync() }
+            advanceTimeBy(500.milliseconds)
+            val planned = ListValues(ListStatus.Planned, 0, null, null, null)
+            val add = ListWrite.Save(anime, planned, madeIn = b.signIn, addOnly = true)
+            val change = s.list.write(add)
+            assertEquals(planned, change?.after?.values)
+            runCurrent()
+            assertEquals(planned, s.server.entry(anime.id)?.values)
+            assertEquals(Outcome.Success(Unit), sync.await())
+            assertEquals(planned, s.shown(anime.id)?.values)
+            assertEquals(1, s.server.listDownloads)
+            assertEquals(1, s.mal.entryReads)
+            assertEquals(listOf(b.signIn, b.signIn), s.mal.expectedOwners)
+        }
+
+    @Test
+    fun `Add admission survives caller cancellation during its lookup and the caller hears cancellation`() =
+        runTest {
+            val s = subject(session = b)
+            val anime = FixtureAnime.notOnListAiring
+            s.server.retitle(anime)
+            val planned = ListValues(ListStatus.Planned, 0, null, null, null)
+            var returned = false
+            val caller =
+                launch {
+                    s.list.write(ListWrite.Save(anime, planned, madeIn = b.signIn, addOnly = true))
+                    returned = true
+                }
+            runCurrent()
+            assertEquals(1, s.mal.entryReads)
+            caller.cancel()
+            settle()
+            assertEquals(planned, s.server.entry(anime.id)?.values)
+            assertEquals(planned, s.shown(anime.id)?.values)
+            assertEquals(listOf(b.signIn, b.signIn), s.mal.expectedOwners)
+            assertFalse(returned)
+            assertTrue(s.unexpected.isEmpty())
+        }
+
+    @Test
+    fun `closing the page cancels entryForEdit without a report or a write`() =
+        runTest {
+            val s = subject(session = b)
+            val anime = FixtureAnime.exactToWatch
+            var returned = false
+            val page =
+                launch {
+                    s.list.entryForEdit(anime.id, b.signIn)
+                    returned = true
+                }
+            runCurrent()
+            assertEquals(1, s.mal.entryReads)
+            page.cancel()
+            settle()
+            assertTrue(s.unexpected.isEmpty())
+            assertFalse(returned)
+            assertTrue(s.server.requests.isEmpty())
+            assertNull(s.shown(anime.id))
+        }
+
+    @Test
+    fun `Add cannot carry the entry check or the new title into a replacement list`() =
+        runTest {
+            for (anime in listOf(FixtureAnime.exactToWatch, FixtureAnime.notOnListAiring)) {
+                val s = subject(session = b)
+                s.server.retitle(anime)
+                val planned = ListValues(ListStatus.Planned, 0, null, null, null)
+                val add = async { s.list.write(ListWrite.Save(anime, planned, madeIn = b.signIn, addOnly = true)) }
+                runCurrent()
+                assertEquals(listOf(b.signIn), s.mal.expectedOwners)
+                s.session.value = a
+                settle()
+                assertNull(add.await())
+                assertTrue(s.server.requests.isEmpty())
+                assertEquals(OwnedEntries(a.signIn, emptyList()), s.list.observeOwnedEntries().first())
+            }
+        }
+
+    @Test
+    fun `a downloaded list needs no additional read to Add an absent title`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.notOnListAiring
+            val planned = ListValues(ListStatus.Planned, 0, null, null, null)
+            assertEquals(Outcome.Success(null), s.list.entryForEdit(anime.id, a.signIn))
+            val add = ListWrite.Save(anime, planned, madeIn = a.signIn, addOnly = true)
+            val change = s.list.write(add)
+            assertEquals(planned, change?.after?.values)
+            settle()
+            assertEquals(0, s.mal.entryReads)
+            assertEquals(0, s.server.listDownloads)
+            assertEquals(planned, s.server.entry(anime.id)?.values)
+        }
+
+    @Test
+    fun `a delayed Add check cannot undo a removal made after the first sync`() =
+        runTest {
+            val s = subject(session = b)
+            val anime = FixtureAnime.exactToWatch
+            val planned = ListValues(ListStatus.Planned, 0, null, null, null)
+            val add = async { s.list.write(ListWrite.Save(anime, planned, madeIn = b.signIn, addOnly = true)) }
+            runCurrent()
+            s.server.latency = Duration.ZERO
+            assertEquals(Outcome.Success(Unit), s.list.sync())
+            s.list.write(ListWrite.Remove(anime, b.signIn))
+            runCurrent()
+            assertNull(s.shown(anime.id))
+            assertNull(add.await())
+            settle()
+            assertNull(s.server.entry(anime.id))
+            assertEquals(listOf(ListRequest(anime.id, null)), s.server.requests)
+        }
+
+    @Test
+    fun `a quick Add after removal keeps both writes in order`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            val planned = ListValues(ListStatus.Planned, 0, null, null, null)
+            s.list.write(ListWrite.Remove(anime, a.signIn))
+            runCurrent()
+            assertNull(s.shown(anime.id))
+            val added = s.list.write(ListWrite.Save(anime, planned, madeIn = a.signIn, addOnly = true))
+            assertEquals(planned, added?.after?.values)
+            settle()
+            assertEquals(2, s.server.requests.size)
+            assertNull(s.server.requests[0].values)
+            assertEquals(planned, s.server.entry(anime.id)?.values)
+            assertEquals(planned, s.shown(anime.id)?.values)
+        }
+
+    @Test
+    fun `Add cannot replace an existing entry even on Retry after a failed local read`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            val add = ListWrite.Save(anime, ListValues(ListStatus.Planned, 0, null, null, null), madeIn = a.signIn, addOnly = true)
+            val failures = failures(s)
+            s.local.throwing = true
+            assertNull(s.list.write(add))
+            s.local.throwing = false
+            runCurrent()
+            val failure = failures.single()
+            assertEquals(DataError.StorageError, failure.error)
+            assertNull(s.list.write(failure.retry))
+            assertNull(s.list.write(add))
+            assertTrue(failure.settledBy(fixtureValues(anime)))
+            settle()
+            assertEquals(fixtureValues(anime), s.shown(anime.id)?.values)
+            assertTrue(s.server.requests.isEmpty())
+        }
+
+    @Test
+    fun `Add leaves an entry confirmed by a request already in flight alone`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.notOnListAiring
+            val existing = fixtureValues(FixtureAnime.exactToWatch)
+            s.server.retitle(anime)
+            val first = async { s.list.send(ListWrite.Save(anime, existing)) }
+            runCurrent()
+            val planned = ListValues(ListStatus.Planned, 0, null, null, null)
+            s.list.write(ListWrite.Save(anime, planned, madeIn = a.signIn, addOnly = true))
+            assertEquals(Outcome.Success(Unit), first.await())
+            settle()
+            assertEquals(1, s.server.requests.size)
+            assertEquals(existing, s.server.entry(anime.id)?.values)
+            assertEquals(existing, s.shown(anime.id)?.values)
+        }
+
+    @Test
+    fun `a failed Add can only retry while the entry is absent`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.notOnListAiring
+            s.server.retitle(anime)
+            val planned = ListValues(ListStatus.Planned, 0, null, null, null)
+            val add = ListWrite.Save(anime, planned, madeIn = a.signIn, addOnly = true)
+            val failures = failures(s)
+            s.server.offline.value = true
+            s.list.write(add)
+            settle()
+            assertNull(s.shown(anime.id))
+            val failure = failures.single()
+            s.server.offline.value = false
+            val retried = s.list.write(failure.retry)
+            assertEquals(planned, retried?.after?.values)
+            settle()
+            val website = planned.copy(score = 8)
+            s.server.editOnWebsite(anime, website)
+            assertEquals(Outcome.Success(Unit), s.list.sync())
+            assertNull(failure.left(website))
+            assertNull(s.list.write(failure.retry))
+            settle()
+            assertEquals(website, s.server.entry(anime.id)?.values)
+            assertEquals(website, s.shown(anime.id)?.values)
+        }
+
+    @Test
+    fun `W2 a removal left hidden after rollback and recovery fail can be retried or removed from Search`() =
+        runTest {
+            for (retry in listOf(true, false)) {
+                val s = subject()
+                val anime = FixtureAnime.exactToWatch
+                val before = fixtureValues(anime)
+                val failures = failures(s)
+                val remove = ListWrite.Remove(anime, a.signIn)
+                s.server.refusingWrites.value = true
+                s.list.write(remove)
+                s.local.writesToFail = 2
+                s.server.failingLoads.value = true
+                settle()
+                assertNull(s.shown(anime.id))
+                assertEquals(before, s.server.entry(anime.id)?.values)
+                assertEquals(DataError.StorageError, failures.single().error)
+                s.server.refusingWrites.value = false
+                s.server.failingLoads.value = false
+                if (!retry) {
+                    val opened = s.list.entryForEdit(anime.id, a.signIn) as Outcome.Success
+                    assertEquals(before, opened.value?.values)
+                }
+                val change = s.list.write(if (retry) failures.single().retry else remove)
+                assertEquals(before, change?.before?.values)
+                assertNull(change?.after)
+                settle()
+                assertEquals(2, s.server.requests.size)
+                assertNull(s.server.entry(anime.id))
+                assertNull(s.local.read(anime.id)?.entry)
+            }
+        }
+
+    @Test
+    fun `W2 Add after a hidden removal checks whether MAL removed the entry or kept newer progress`() =
+        runTest {
+            for (changed in listOf(false, true)) {
+                val s = subject()
+                val anime = FixtureAnime.exactToWatch
+                val failures = failures(s)
+                checkNotNull(s.list.write(ListWrite.Remove(anime)))
+                s.local.writesToFail = 2
+                s.server.failingLoads.value = true
+                settle()
+                assertNull(s.shown(anime.id))
+                assertNull(s.server.entry(anime.id))
+                assertEquals(DataError.StorageError, failures.single().error)
+                s.server.failingLoads.value = false
+                val website = fixtureValues(anime).copy(watchedEpisodes = 15)
+                if (changed) s.server.editOnWebsite(anime, website)
+                val planned = ListValues(ListStatus.Planned, 0, null, null, null)
+                val add = s.list.write(ListWrite.Save(anime, planned, addOnly = true))
+                assertEquals(!changed, add != null)
+                settle()
+                val expected = if (changed) website else planned
+                assertEquals(expected, s.server.entry(anime.id)?.values)
+                assertEquals(expected, s.shown(anime.id)?.values)
+                assertNull(s.list.write(failures.single().retry))
+                assertEquals(if (changed) 1 else 2, s.server.requests.size)
+            }
+        }
+
+    @Test
+    fun `W2 removing an Add left showing after recovery failed checks for changed membership`() = runTest { removeAfterLostAdd() }
+
+    @Test
+    fun `W2 a failed membership check can retry removing only the unanswered Add`() = runTest { removeAfterLostAdd(failCheck = true) }
+
+    private suspend fun TestScope.removeAfterLostAdd(failCheck: Boolean = false) {
+        for (changed in listOf(false, true)) {
+            val s = subject()
+            val anime = FixtureAnime.notOnListAiring
+            val planned = ListValues(ListStatus.Planned, 0, null, null, null)
+            s.server.retitle(anime)
+            checkNotNull(s.list.write(ListWrite.Save(anime, planned, addOnly = true)))
+            s.local.writesToFail = 2
+            s.server.failingLoads.value = true
+            settle()
+            assertEquals(planned, s.shown(anime.id)?.values)
+            assertEquals(planned, s.server.entry(anime.id)?.values)
+            val failures = failures(s)
+            val remove = ListWrite.Remove(anime)
+            if (failCheck) {
+                assertNull(s.list.write(remove))
+                settle()
+                assertEquals(1, s.server.requests.size)
+                assertEquals(DataError.ServerError, failures.last().error)
+            }
+            s.server.failingLoads.value = false
+            val website = fixtureValues(FixtureAnime.exactToWatch)
+            if (changed) s.server.editOnWebsite(anime, website)
+            val change = s.list.write(if (failCheck) failures.last().retry else remove)
+            settle()
+            assertEquals(!changed, change != null)
+            val expected = if (changed) website else null
+            assertEquals(expected, s.server.entry(anime.id)?.values)
+            assertEquals(expected, s.shown(anime.id)?.values)
+            assertEquals(if (changed) 1 else 2, s.server.requests.size)
+        }
+    }
+
+    @Test
+    fun `W2 a removal Retry held through a quick remove and identical Add cannot delete the new entry`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.notOnListAiring
+            val planned = ListValues(ListStatus.Planned, 0, null, null, null)
+            val add = ListWrite.Save(anime, planned, addOnly = true)
+            val remove = ListWrite.Remove(anime)
+            val failures = failures(s)
+            s.list.write(add)
+            settle()
+            s.server.failingLoads.value = true
+            s.server.refusingWrites.value = true
+            checkNotNull(s.list.write(remove))
+            s.local.throwing = true
+            settle()
+            val retry = failures.single().retry
+            assertEquals(DataError.StorageError, retry.failure.error)
+            s.local.throwing = false
+            s.server.failingLoads.value = false
+            s.server.refusingWrites.value = false
+            assertNull(s.shown(anime.id))
+            val opened = s.list.entryForEdit(anime.id, a.signIn) as Outcome.Success
+            assertEquals(planned, opened.value?.values)
+            checkNotNull(s.list.write(remove))
+            assertNull(s.list.write(remove))
+            checkNotNull(s.list.write(add))
+            assertNull(s.list.write(retry))
+            settle()
+            assertEquals(planned, s.server.entry(anime.id)?.values)
+            val requests = s.server.requests.size
+            assertNull(s.list.write(retry))
+            assertEquals(Outcome.Success(Unit), s.list.send(retry))
+            settle()
+            assertEquals(requests, s.server.requests.size)
+            assertEquals(planned, s.server.entry(anime.id)?.values)
+            assertEquals(planned, s.shown(anime.id)?.values)
+        }
+
+    @Test
+    fun `W2 an explicit removal waiting for rollback retires the held failure before its own answer`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            val remove = ListWrite.Remove(anime)
+            s.server.refusingWrites.value = true
+            checkNotNull(s.list.write(remove))
+            val gate = CompletableDeferred<Unit>()
+            s.local.writeGate = gate
+            advanceTimeBy(1500.milliseconds)
+            assertEquals(1, s.server.requests.size)
+            val next = async { s.list.write(remove) }
+            runCurrent()
+            assertFalse(next.isCompleted)
+            s.server.refusingWrites.value = false
+            gate.complete(Unit)
+            assertEquals(fixtureValues(anime), next.await()?.before?.values)
+            val heard = failures(s)
+            assertEquals(1, s.server.requests.size)
+            settle()
+            assertTrue(heard.isEmpty())
+            assertEquals(2, s.server.requests.size)
+            assertNull(s.server.entry(anime.id))
+        }
+
+    @Test
+    fun `W2 a download that removes the entry settles its Retry even after identical values return`() =
+        runTest {
+            observedRemoval { s, anime ->
+                assertEquals(Outcome.Success(Unit), s.list.sync())
+                assertNull(s.shown(anime.id))
+            }
+        }
+
+    @Test
+    fun `W2 downloaded progress protects the entry when the first store read fails`() = runTest { failedDownloadRead(1) }
+
+    @Test
+    fun `W2 downloaded progress protects the entry when the final store read fails`() = runTest { failedDownloadRead(2) }
+
+    private suspend fun TestScope.failedDownloadRead(read: Int) {
+        val s = subject()
+        val anime = FixtureAnime.exactToWatch
+        val other = FixtureAnime.oneShortOfTotal
+        val failures = failures(s)
+        s.server.refusingWrites.value = true
+        s.list.write(ListWrite.Remove(anime))
+        s.list.write(ListWrite.Remove(other))
+        settle()
+        s.server.refusingWrites.value = false
+        s.editOnWebsite(anime, 13)
+        s.local.failReadAllAt = read
+        assertEquals(Outcome.Failure(DataError.StorageError), s.list.sync())
+        assertEquals(12, s.shownWatched(anime))
+        assertEquals(13, s.serverWatched(anime))
+        s.list.write(failures.first().retry)
+        checkNotNull(s.list.write(failures.last().retry))
+        settle()
+        assertEquals(13, s.serverWatched(anime))
+        assertNull(s.server.entry(other.id))
+        assertEquals(1, s.server.requests.count { it.id == anime.id })
+    }
+
+    @Test
+    fun `W2 one unavailable baseline cannot hide a download's evidence for a second removal`() =
+        runTest {
+            val s = subject()
+            val first = FixtureAnime.exactToWatch
+            val second = FixtureAnime.oneShortOfTotal
+            val failures = failures(s)
+            s.local.throwing = true
+            assertNull(s.list.write(ListWrite.Remove(first)))
+            assertNull(s.list.write(ListWrite.Remove(second)))
+            runCurrent()
+            s.editOnWebsite(first, 13)
+            s.editOnWebsite(second, 10)
+            assertEquals(Outcome.Failure(DataError.StorageError), s.list.sync())
+            s.local.throwing = false
+            for (failure in failures) assertNull(s.list.write(failure.retry))
+            settle()
+            assertEquals(2, failures.size)
+            assertTrue(s.server.requests.isEmpty())
+        }
+
+    @Test
+    fun `W4 a download started before a failed removal cannot retire its Retry`() =
+        runTest {
+            for (local in listOf(false, true)) {
+                val s = subject()
+                val anime = FixtureAnime.exactToWatch
+                val failures = failures(s)
+                s.editOnWebsite(anime, 13)
+                val sync = async { s.list.sync() }
+                advanceTimeBy(1500.milliseconds)
+                assertEquals(1, s.server.listDownloads)
+                s.editOnWebsite(anime, 12)
+                s.server.writeLatency = { Duration.ZERO }
+                s.server.refusingWrites.value = true
+                s.local.failingWrites = local
+                assertEquals(!local, s.list.write(ListWrite.Remove(anime)) != null)
+                runCurrent()
+                s.local.failingWrites = false
+                assertEquals(Outcome.Success(Unit), sync.await())
+                s.server.refusingWrites.value = false
+                checkNotNull(s.list.write(failures.single().retry))
+                settle()
+                assertNull(s.server.entry(anime.id))
+            }
+        }
+
+    @Test
+    fun `W2 a removal seen before a failed download write invalidates the old Retry`() =
+        runTest {
+            observedRemoval { s, _ ->
+                s.local.failingWrites = true
+                assertEquals(Outcome.Failure(DataError.StorageError), s.list.sync())
+                s.local.failingWrites = false
+                assertEquals(1, s.mal.entryReads)
+            }
+        }
+
+    @Test
+    fun `W2 a removal seen by Mark watched invalidates the old Retry even when nothing is sent`() =
+        runTest {
+            observedRemoval { s, anime ->
+                assertEquals(Outcome.Failure(DataError.NotFound), s.list.send(ListWrite.MarkWatched(anime, 13)))
+            }
+        }
+
+    private suspend fun TestScope.observedRemoval(observe: suspend (Subject, Anime) -> Unit) {
+        val s = subject()
+        val anime = FixtureAnime.exactToWatch
+        val before = fixtureValues(anime)
+        val failures = failures(s)
+        s.server.refusingWrites.value = true
+        s.list.write(ListWrite.Remove(anime))
+        settle()
+        s.server.refusingWrites.value = false
+        val retry = failures.single().retry
+        s.server.editOnWebsite(anime, null)
+        observe(s, anime)
+        s.server.editOnWebsite(anime, before)
+        assertEquals(Outcome.Success(Unit), s.list.sync())
+        assertEquals(before, s.shown(anime.id)?.values)
+        assertNull(s.list.write(retry))
+        settle()
+        assertEquals(1, s.server.requests.size)
+        assertEquals(before, s.server.entry(anime.id)?.values)
+    }
+
+    @Test
+    fun `W2 a removal queued after an unanswered step remains retryable when the sync confirms that step`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            val failures = failures(s)
+            s.mal.unreadAnswers = 1
+            s.list.write(ListWrite.MarkNextWatched(anime))
+            s.list.write(ListWrite.Remove(anime))
+            settle()
+            assertEquals(13, s.shownWatched(anime))
+            val retry = failures.single().retry
+            assertTrue(retry.failure.write is ListWrite.Remove)
+            checkNotNull(s.list.write(retry))
+            settle()
+            assertNull(s.server.entry(anime.id))
+            assertNull(s.shown(anime.id))
+        }
+
+    @Test
+    fun `W2 a notification lookup protects progress from a removal that failed while it was reading`() =
+        runTest { removalDuringLookup(watched = 13) }
+
+    @Test
+    fun `W2 a notification lookup protects progress even when the store cannot read the removal baseline`() =
+        runTest { removalDuringLookup(watched = 13, unreadable = true) }
+
+    @Test
+    fun `W2 a notification lookup leaves a concurrent removal retryable when the entry is unchanged`() =
+        runTest { removalDuringLookup(watched = 12) }
+
+    private suspend fun TestScope.removalDuringLookup(
+        watched: Int,
+        unreadable: Boolean = false,
+    ) {
+        val s = subject()
+        val anime = FixtureAnime.exactToWatch
+        val mark = async { s.list.send(ListWrite.MarkWatched(anime, watched)) }
+        runCurrent()
+        assertEquals(1, s.mal.entryReads)
+        val retry = localRemovalFailure(s, anime)
+        s.editOnWebsite(anime, watched)
+        s.local.throwing = unreadable
+        assertEquals(if (unreadable) Outcome.Failure(DataError.StorageError) else Outcome.Success(Unit), mark.await())
+        s.local.throwing = false
+        assertEquals(if (unreadable) 12 else watched, s.shownWatched(anime))
+        assertEquals(watched == 12, s.list.write(retry) != null)
+        settle()
+        assertEquals(if (watched == 12) null else watched, s.serverWatched(anime))
+        assertEquals(if (watched == 12) 1 else 0, s.server.requests.size)
+    }
+
+    @Test
+    fun `W2 a queued removal Retry cannot delete progress confirmed by the preceding notification`() =
+        runTest { removalBehindNotification() }
+
+    @Test
+    fun `W2 a queued removal Retry cannot delete progress the store failed to keep`() =
+        runTest { removalBehindNotification(failedWrites = 1) }
+
+    @Test
+    fun `W2 failing to restore a cancelled removal cannot offer another Retry`() = runTest { removalBehindNotification(failedWrites = 3) }
+
+    @Test
+    fun `W2 a queued removal Retry still applies after a refused notification`() = runTest { removalBehindNotification(refused = true) }
+
+    @Test
+    fun `W1 an explicit removal still applies after a notification changes the count`() =
+        runTest { removalBehindNotification(explicit = true) }
+
+    private suspend fun TestScope.removalBehindNotification(
+        failedWrites: Int = 0,
+        refused: Boolean = false,
+        explicit: Boolean = false,
+    ) {
+        val s = subject()
+        val anime = FixtureAnime.exactToWatch
+        val failures = failures(s)
+        val remove = ListWrite.Remove(anime)
+        s.server.refusingWrites.value = true
+        checkNotNull(s.list.write(remove))
+        settle()
+        s.server.refusingWrites.value = refused
+        val mark = async { s.list.send(ListWrite.MarkWatched(anime, 13)) }
+        s.server.writing.first { it == 1 }
+        val change = checkNotNull(s.list.write(if (explicit) remove else failures.single().retry))
+        assertEquals(12, change.before?.values?.watchedEpisodes)
+        assertNull(s.shown(anime.id))
+        assertFalse(mark.isCompleted)
+        s.server.failingLoads.value = failedWrites > 0
+        s.mal.afterPut = {
+            s.server.refusingWrites.value = false
+            s.local.writesToFail = failedWrites
+        }
+        val expected =
+            when {
+                refused -> Outcome.Failure(DataError.Refused)
+                failedWrites > 0 -> Outcome.Failure(DataError.StorageError)
+                else -> Outcome.Success(Unit)
+            }
+        assertEquals(expected, mark.await())
+        settle()
+        val removed = refused || explicit
+        assertEquals(if (removed) null else 13, s.serverWatched(anime))
+        assertEquals(if (removed) 3 else 2, s.server.requests.size)
+        assertEquals(1, failures.size)
+        if (failedWrites > 0) {
+            s.server.failingLoads.value = false
+            assertEquals(Outcome.Success(Unit), s.list.sync())
+        }
+        assertEquals(s.serverWatched(anime), s.shownWatched(anime))
+        val stored = s.local.read(anime.id)?.entry
+        assertFalse(stored?.unconfirmed == true)
+    }
+
+    @Test
+    fun `W2 a queued removal Retry stays cancelled when a later send restores the count`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            val retry = localRemovalFailure(s, anime)
+            val mark = async { s.list.send(ListWrite.MarkWatched(anime, 13)) }
+            val restore = async { s.list.send(ListWrite.SetWatched(anime, 12)) }
+            runCurrent()
+            assertEquals(1, s.mal.entryReads)
+            s.editOnWebsite(anime, 13)
+            val change = checkNotNull(s.list.write(retry))
+            assertNull(s.shown(anime.id))
+            assertEquals(Outcome.Success(Unit), mark.await())
+            assertEquals(Outcome.Success(Unit), restore.await())
+            settle()
+            assertEquals(listOf(12), s.server.requests.map { it.values?.watchedEpisodes })
+            assertEquals(12, s.shownWatched(anime))
+            assertFalse(change.matchesAfter(null))
+        }
+
+    @Test
+    fun `W2 a recovery download protects progress from a removal Retry already waiting to send`() = runTest { retryAfterLostMark() }
+
+    @Test
+    fun `W2 a recovery download retires a queued removal even when the previous count returns`() =
+        runTest { retryAfterLostMark(restore = true) }
+
+    @Test
+    fun `W2 a queued removal must not guess the outcome of an unanswered notification`() =
+        runTest { retryAfterLostMark(unavailable = true) }
+
+    @Test
+    fun `W2 a failed entry check cannot undo a recovery download that invalidated a queued removal`() =
+        runTest { retryAfterLostMark(failedCheck = true) }
+
+    private suspend fun TestScope.retryAfterLostMark(
+        failedCheck: Boolean = false,
+        restore: Boolean = false,
+        unavailable: Boolean = false,
+    ) {
+        val s = subject()
+        val anime = FixtureAnime.exactToWatch
+        val other = FixtureAnime.oneShortOfTotal
+        val retry = localRemovalFailure(s, anime)
+        s.mal.unreadAnswers = 1
+        s.server.writeLatency = { if (it.id == other.id) 10.seconds else 1.seconds }
+        val mark = async { s.list.send(ListWrite.MarkWatched(anime, 13)) }
+        s.server.writing.first { it == 1 }
+        checkNotNull(s.list.write(ListWrite.MarkNextWatched(other)))
+        checkNotNull(s.list.write(retry))
+        assertNull(s.shown(anime.id))
+        s.server.failingLoads.value = unavailable
+        assertEquals(Outcome.Failure(DataError.ServerError), mark.await())
+        advanceTimeBy(3.seconds)
+        assertEquals(13, s.serverWatched(anime))
+        if (!unavailable) assertEquals(1, s.server.listDownloads)
+        if (failedCheck) {
+            val stored = s.local.read(anime.id)?.entry
+            assertEquals(13, stored?.confirmed?.values?.watchedEpisodes)
+            assertEquals(13, s.shownWatched(anime))
+            s.mal.failingEntries = mapOf(anime.id to DataError.NoConnection)
+        }
+        if (restore) s.editOnWebsite(anime, 12)
+        settle()
+        assertTrue(s.server.requests.none { it.values == null })
+        assertEquals(if (restore) 12 else 13, s.serverWatched(anime))
+        if (!unavailable) assertEquals(s.serverWatched(anime), s.shownWatched(anime))
+        if (failedCheck) {
+            assertEquals(2, s.mal.entryReads)
+            assertEquals(fixtures.now, s.local.state().syncedAt)
+            assertFalse(checkNotNull(s.local.read(anime.id)?.entry).unconfirmed)
+        }
+    }
+
+    @Test
+    fun `W3 a queued Undo of a typed completion keeps the episode the notification already marked`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.oneShortOfTotal
+            val mark = async { s.list.send(ListWrite.MarkWatched(anime, 12)) }
+            s.server.writing.first { it == 1 }
+            val completed = fixtureValues(anime).copy(watchedEpisodes = 12, status = ListStatus.Completed, finishDate = today)
+            val fields = setOf(ListField.Status, ListField.WatchedEpisodes, ListField.FinishDate)
+            val change = checkNotNull(s.list.write(ListWrite.Save(anime, completed, fields)))
+            checkNotNull(s.list.write(checkNotNull(change.undo)))
+            assertEquals(11, s.shownWatched(anime))
+            assertEquals(Outcome.Success(Unit), mark.await())
+            settle()
+            assertEquals(listOf(12), s.server.requests.map { it.values?.watchedEpisodes })
+            assertEquals(completed, s.server.entry(anime.id)?.values)
+            assertEquals(completed, s.shown(anime.id)?.values)
+        }
+
+    @Test
+    fun `W1 a failed download cannot change a waiting step or its Undo`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            val other = FixtureAnime.oneShortOfTotal
+            s.editOnWebsite(anime, 11)
+            s.server.writeLatency = { if (it.id == other.id) 10.seconds else 1.seconds }
+            checkNotNull(s.list.write(ListWrite.MarkNextWatched(other)))
+            s.server.writing.first { it == 1 }
+            val change = checkNotNull(s.list.write(ListWrite.MarkNextWatched(anime)))
+            val gate = CompletableDeferred<Unit>()
+            s.local.writeGate = gate
+            s.local.writesToFail = 1
+            val sync = async { s.list.sync() }
+            advanceTimeBy(3.seconds)
+            assertFalse(sync.isCompleted)
+            val staged = change.applications.first()
+            gate.complete(Unit)
+            assertEquals(Outcome.Failure(DataError.StorageError), sync.await())
+            assertEquals(13, staged.after?.watchedEpisodes)
+            assertEquals(13, s.shownWatched(anime))
+            val projected = change.applications.first()
+            settle()
+            val requests = s.server.requests.filter { it.id == anime.id }
+            assertEquals(listOf(13), requests.map { it.values?.watchedEpisodes })
+            assertEquals(13, s.serverWatched(anime))
+            assertEquals(13, projected.after?.watchedEpisodes)
+            checkNotNull(s.list.write(checkNotNull(change.undo)))
+            settle()
+            assertEquals(12, s.serverWatched(anime))
+            assertEquals(12, s.shownWatched(anime))
+        }
+
+    @Test
+    fun `W3 a typed count after a lost mark undoes to the verified count`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            s.mal.unreadAnswers = 1
+            val mark = async { s.list.send(ListWrite.MarkWatched(anime, 13)) }
+            s.server.writing.first { it == 1 }
+            val typed = checkNotNull(s.list.write(ListWrite.SetWatched(anime, 15)))
+            checkNotNull(s.list.write(checkNotNull(typed.undo)))
+            assertEquals(Outcome.Failure(DataError.ServerError), mark.await())
+            settle()
+            assertEquals(listOf(13, 15, 13), s.server.requests.map { it.values?.watchedEpisodes })
+            assertEquals(13, s.serverWatched(anime))
+            assertEquals(13, s.shownWatched(anime))
+        }
+
+    @Test
+    fun `W1 a step dispatched immediately after a lost mark verifies what MAL accepted`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            s.mal.unreadAnswers = 1
+            val mark = async { s.list.send(ListWrite.MarkWatched(anime, 13)) }
+            s.server.writing.first { it == 1 }
+            val step = checkNotNull(s.list.write(ListWrite.MarkNextWatched(anime)))
+            assertEquals(Outcome.Failure(DataError.ServerError), mark.await())
+            settle()
+            assertEquals(listOf(13, 14), s.server.requests.map { it.values?.watchedEpisodes })
+            assertEquals(14, s.serverWatched(anime))
+            checkNotNull(s.list.write(checkNotNull(step.undo)))
+            settle()
+            assertEquals(13, s.serverWatched(anime))
+            assertEquals(13, s.shownWatched(anime))
+        }
+
+    @Test
+    fun `W2 no step is sent against uncertain progress if neither check nor recovery succeeds`() =
+        runTest {
+            val s = subject()
+            val failures = failures(s)
+            val anime = FixtureAnime.exactToWatch
+            s.mal.unreadAnswers = 1
+            val mark = async { s.list.send(ListWrite.MarkWatched(anime, 13)) }
+            s.server.writing.first { it == 1 }
+            val step = checkNotNull(s.list.write(ListWrite.MarkNextWatched(anime)))
+            s.server.failingLoads.value = true
+            assertEquals(Outcome.Failure(DataError.ServerError), mark.await())
+            settle()
+            assertEquals(listOf(13), s.server.requests.map { it.values?.watchedEpisodes })
+            assertEquals(12, s.shownWatched(anime))
+            assertNull(s.list.write(checkNotNull(step.undo)))
+            assertEquals(DataError.ServerError, failures.single().error)
+            assertNull(s.syncedAt())
+            s.server.failingLoads.value = false
+            s.editOnWebsite(anime, 15)
+            checkNotNull(s.list.write(failures.single().retry))
+            settle()
+            assertEquals(15, s.serverWatched(anime))
+            assertEquals(15, s.shownWatched(anime))
+            assertEquals(1, s.server.requests.size)
+        }
+
+    @Test
+    fun `W9 a step at the largest count rebases and undoes only what MAL kept even after Retry`() =
+        runTest {
+            for (refused in listOf(false, true)) {
+                val s = subject()
+                val failures = failures(s)
+                val anime = FixtureAnime.unknownTotal
+                val max = Int.MAX_VALUE
+                s.editOnWebsite(anime, max - 2)
+                assertEquals(Outcome.Success(Unit), s.list.sync())
+                val mark = async { s.list.send(ListWrite.MarkWatched(anime, max - 1)) }
+                s.server.writing.first { it == 1 }
+                val step = checkNotNull(s.list.write(ListWrite.StepWatched(anime, 2)))
+                assertEquals(Outcome.Success(Unit), mark.await())
+                s.server.refusingWrites.value = refused
+                settle()
+                val applied =
+                    if (refused) {
+                        assertEquals(max - 1, s.shownWatched(anime))
+                        assertNull(s.list.write(checkNotNull(step.undo)))
+                        s.server.refusingWrites.value = false
+                        checkNotNull(s.list.write(failures.single().retry)).also { settle() }
+                    } else {
+                        step
+                    }
+                assertEquals(max, s.serverWatched(anime))
+                assertEquals(max, s.shownWatched(anime))
+                checkNotNull(s.list.write(checkNotNull(applied.undo)))
+                settle()
+                assertEquals(max - 1, s.serverWatched(anime))
+                assertEquals(max - 1, s.shownWatched(anime))
+                val expected = if (refused) listOf(max - 1, max, max, max - 1) else listOf(max - 1, max, max - 1)
+                assertEquals(expected, s.server.requests.map { it.values?.watchedEpisodes })
+            }
+        }
+
+    @Test
+    fun `W1 a waiting step follows the recovered notification and Undo keeps its episode`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            val other = FixtureAnime.oneShortOfTotal
+            s.mal.unreadAnswers = 1
+            s.server.writeLatency = { if (it.id == other.id) 10.seconds else 1.seconds }
+            val mark = async { s.list.send(ListWrite.MarkWatched(anime, 13)) }
+            s.server.writing.first { it == 1 }
+            checkNotNull(s.list.write(ListWrite.MarkNextWatched(other)))
+            val change = checkNotNull(s.list.write(ListWrite.MarkNextWatched(anime)))
+            assertEquals(Outcome.Failure(DataError.ServerError), mark.await())
+            advanceTimeBy(3.seconds)
+            assertEquals(1, s.server.listDownloads)
+            assertEquals(13, s.serverWatched(anime))
+            val projected = s.shownWatched(anime)
+            settle()
+            assertEquals(14, s.serverWatched(anime))
+            assertEquals(14, projected)
+            checkNotNull(s.list.write(checkNotNull(change.undo)))
+            settle()
+            assertEquals(13, s.shownWatched(anime))
+            assertEquals(13, s.serverWatched(anime))
+        }
+
+    @Test
+    fun `W4 a download cannot apply a dispatched step again before its answer arrives`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            s.server.writeLatency = { 10.seconds }
+            checkNotNull(s.list.write(ListWrite.MarkNextWatched(anime)))
+            s.server.writing.first { it == 1 }
+            checkNotNull(s.list.write(ListWrite.MarkNextWatched(anime)))
+            s.editOnWebsite(anime, 13)
+            assertEquals(Outcome.Success(Unit), s.list.sync())
+            assertEquals(14, s.shownWatched(anime))
+            val stored = s.local.read(anime.id)?.entry
+            assertEquals(12, stored?.confirmed?.values?.watchedEpisodes)
+            settle()
+            assertEquals(listOf(13, 14), s.server.requests.map { it.values?.watchedEpisodes })
+            assertEquals(14, s.shownWatched(anime))
+        }
+
+    @Test
+    fun `W1 a draft saved while a removal Retry is waiting cannot reset unnamed progress or dates`() =
+        runTest { draftAfterRemoval(steps = false) }
+
+    @Test
+    fun `W1 steps after a partial Save follow the notification that invalidated a waiting removal`() =
+        runTest { draftAfterRemoval(steps = true) }
+
+    private suspend fun TestScope.draftAfterRemoval(steps: Boolean) {
+        val s = subject()
+        val anime = FixtureAnime.exactToWatch
+        val retry = localRemovalFailure(s, anime)
+        val mark = async { s.list.send(ListWrite.MarkWatched(anime, 13)) }
+        s.server.writing.first { it == 1 }
+        checkNotNull(s.list.write(retry))
+        val draft = ListValues(ListStatus.Watching, 0, 9, null, null)
+        checkNotNull(s.list.write(ListWrite.Save(anime, draft, setOf(ListField.Status, ListField.Score))))
+        if (steps) {
+            checkNotNull(s.list.write(ListWrite.MarkNextWatched(anime)))
+            checkNotNull(s.list.write(ListWrite.StepWatched(anime, 1)))
+            assertEquals(2, s.shownWatched(anime))
+        }
+        assertEquals(Outcome.Success(Unit), mark.await())
+        val marked = fixtureValues(anime).copy(watchedEpisodes = 13)
+        val saved = marked.copy(score = 9)
+        val expected = if (steps) saved.copy(watchedEpisodes = 15) else saved
+        assertEquals(expected, s.shown(anime.id)?.values)
+        settle()
+        val writes = mutableListOf(marked.carrying(ListField.WatchedEpisodes), saved.carrying(ListField.Score))
+        if (steps) {
+            writes += saved.copy(watchedEpisodes = 14).carrying(ListField.WatchedEpisodes)
+            writes += expected.carrying(ListField.WatchedEpisodes)
+        }
+        assertEquals(writes, s.server.requests.map { it.values })
+        assertEquals(expected, s.server.entry(anime.id)?.values)
+        assertEquals(expected, s.shown(anime.id)?.values)
+    }
+
+    private fun Subject.capCounts(anime: Anime) {
+        mal.storedAnswer = { entry ->
+            editOnWebsite(anime, entry.values.watchedEpisodes.coerceAtMost(checkNotNull(anime.malEpisodes)))
+            checkNotNull(server.entry(anime.id))
+        }
+    }
+
+    @Test
+    fun `W3 Undo during verification of a lost mark restores the count before a capped completion`() = runTest { undoAroundLostMark(25) }
+
+    @Test
+    fun `W3 Undo restores the previous mark at and above the total before its reply is lost`() =
+        runTest {
+            undoAroundLostMark(24, beforeReply = true)
+            undoAroundLostMark(25, beforeReply = true)
+        }
+
+    @Test
+    fun `W3 Undo during verification of a lost mark at the exact total restores the verified count`() = runTest { undoAroundLostMark(24) }
+
+    @Test
+    fun `W3 Undo during verification of a lost mark leaves an independent count equal to the cap`() =
+        runTest { undoAroundLostMark(25, independentCount = true) }
+
+    private suspend fun TestScope.undoAroundLostMark(
+        watched: Int,
+        beforeReply: Boolean = false,
+        independentCount: Boolean = false,
+    ) {
+        val s = subject()
+        val anime = FixtureAnime.exactToWatch
+        s.capCounts(anime)
+        s.editOnWebsite(anime, 22)
+        assertEquals(Outcome.Success(Unit), s.list.sync())
+        s.mal.unreadAnswers = 1
+        val mark = async { s.list.send(ListWrite.MarkWatched(anime, 23)) }
+        s.server.writing.first { it == 1 }
+        if (!beforeReply) assertEquals(Outcome.Failure(DataError.ServerError), mark.await())
+        val completed = fixtureValues(anime).copy(watchedEpisodes = watched, status = ListStatus.Completed, finishDate = today)
+        val fields = setOf(ListField.Status, ListField.WatchedEpisodes, ListField.FinishDate)
+        val change = checkNotNull(s.list.write(ListWrite.Save(anime, completed, fields)))
+        runCurrent()
+        if (beforeReply) {
+            assertFalse(mark.isCompleted)
+        } else {
+            assertEquals(2, s.mal.entryReads)
+            assertEquals(2, s.mal.fetchesUnder.size)
+            val stored = s.local.read(anime.id)?.entry
+            assertEquals(22, stored?.confirmed?.values?.watchedEpisodes)
+            assertEquals(23, s.serverWatched(anime))
+        }
+        if (independentCount) checkNotNull(s.list.write(ListWrite.SetWatched(anime, 24)))
+        checkNotNull(s.list.write(checkNotNull(change.undo)))
+        assertEquals(Outcome.Failure(DataError.ServerError), mark.await())
+        settle()
+        val expected = fixtureValues(anime).copy(watchedEpisodes = if (independentCount) 24 else 23)
+        assertEquals(listOf(23, watched, if (independentCount) null else 23), s.server.requests.map { it.values?.watchedEpisodes })
+        assertEquals(expected, s.server.entry(anime.id)?.values)
+        assertEquals(expected, s.shown(anime.id)?.values)
+    }
+
+    @Test
+    fun `W3 Undo of a capped completion leaves progress from a later write whose reply was lost`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            s.capCounts(anime)
+            val change = checkNotNull(s.list.write(ListWrite.SetWatched(anime, 25)))
+            settle()
+            assertEquals(24, s.shownWatched(anime))
+            s.mal.unreadAnswers = 1
+            assertEquals(Outcome.Failure(DataError.ServerError), s.list.send(ListWrite.SetWatched(anime, 21)))
+            val undo = checkNotNull(s.list.write(checkNotNull(change.undo)))
+            assertEquals(24, undo.after?.values?.watchedEpisodes)
+            settle()
+            val expected = fixtureValues(anime).copy(watchedEpisodes = 21)
+            assertEquals(listOf(25, 21, null), s.server.requests.map { it.values?.watchedEpisodes })
+            assertEquals(expected, s.server.entry(anime.id)?.values)
+            assertEquals(expected, s.shown(anime.id)?.values)
+        }
+
+    @Test
+    fun `W3 a score queued behind a capped completion keeps its Undo and is not reverted by it`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.oneShortOfTotal
+            s.capCounts(anime)
+            val change = checkNotNull(s.list.write(ListWrite.SetWatched(anime, 20)))
+            val scored = checkNotNull(change.after).values.copy(score = 9)
+            checkNotNull(s.list.write(ListWrite.Save(anime, scored, setOf(ListField.Score))))
+            settle()
+            assertEquals(scored.copy(watchedEpisodes = 12), s.shown(anime.id)?.values)
+            checkNotNull(s.list.write(checkNotNull(change.undo)))
+            settle()
+            val expected = fixtureValues(anime).copy(score = 9)
+            assertEquals(expected, s.server.entry(anime.id)?.values)
+            assertEquals(expected, s.shown(anime.id)?.values)
+        }
+
+    @Test
+    fun `W1 a waiting decrement steps down from the count MAL capped`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.oneShortOfTotal
+            s.capCounts(anime)
+            checkNotNull(s.list.write(ListWrite.SetWatched(anime, 20)))
+            checkNotNull(s.list.write(ListWrite.StepWatched(anime, -1)))
+            settle()
+            assertEquals(listOf(20, 11), s.server.requests.map { it.values?.watchedEpisodes })
+            val expected = fixtureValues(anime).copy(status = ListStatus.Completed, finishDate = today)
+            assertEquals(expected, s.server.entry(anime.id)?.values)
+            assertEquals(expected, s.shown(anime.id)?.values)
+        }
+
+    @Test
+    fun `W7 and W3 a step that completes only after a notification can undo its own status and date`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            s.editOnWebsite(anime, 22)
+            val mark = async { s.list.send(ListWrite.MarkWatched(anime, 23)) }
+            s.server.writing.first { it == 1 }
+            val change = checkNotNull(s.list.write(ListWrite.MarkNextWatched(anime)))
+            assertEquals(Outcome.Success(Unit), mark.await())
+            settle()
+            val before = fixtureValues(anime).copy(watchedEpisodes = 23)
+            val completed = before.copy(watchedEpisodes = 24, status = ListStatus.Completed, finishDate = today)
+            assertEquals(completed, s.shown(anime.id)?.values)
+            assertTrue(change.matchesAfter(completed))
+            checkNotNull(s.list.write(checkNotNull(change.undo)))
+            settle()
+            assertEquals(before, s.server.entry(anime.id)?.values)
+            assertEquals(before, s.shown(anime.id)?.values)
+            assertEquals(listOf(23, 24, 23), s.server.requests.map { it.values?.watchedEpisodes })
+        }
+
+    @Test
+    fun `W3 a queued Undo of a step MAL did not apply keeps the notification's episode`() = runTest { undoUnappliedStep(queued = true) }
+
+    @Test
+    fun `W3 a confirmed no-op step cannot undo the notification's episode later`() = runTest { undoUnappliedStep(queued = false) }
+
+    private suspend fun TestScope.undoUnappliedStep(queued: Boolean) {
+        val s = subject()
+        val anime = FixtureAnime.oneShortOfTotal
+        s.capCounts(anime)
+        val mark = async { s.list.send(ListWrite.MarkWatched(anime, 12)) }
+        s.server.writing.first { it == 1 }
+        val change = checkNotNull(s.list.write(ListWrite.MarkNextWatched(anime)))
+        val undo = checkNotNull(change.undo)
+        assertTrue(change.completed)
+        if (queued) checkNotNull(s.list.write(undo))
+        assertEquals(Outcome.Success(Unit), mark.await())
+        val expected = fixtureValues(anime).copy(watchedEpisodes = 12, status = ListStatus.Completed, finishDate = today)
+        assertEquals(expected.copy(watchedEpisodes = if (queued) 12 else 13), s.shown(anime.id)?.values)
+        settle()
+        if (!queued) assertNull(s.list.write(undo))
+        assertEquals(Outcome.Success(Unit), s.list.send(undo))
+        settle()
+        assertEquals(listOf(12, 13), s.server.requests.map { it.values?.watchedEpisodes })
+        assertEquals(false, undo.actionPending?.value)
+        assertEquals(expected, s.server.entry(anime.id)?.values)
+        assertEquals(expected, s.shown(anime.id)?.values)
+    }
+
+    @Test
+    fun `W3 a capped step undoes only the count and completion MAL applied`() =
+        runTest {
+            for (watched in listOf(11, 12)) {
+                val s = subject()
+                val anime = FixtureAnime.oneShortOfTotal
+                s.capCounts(anime)
+                val before = fixtureValues(anime).copy(watchedEpisodes = watched)
+                s.server.editOnWebsite(anime, before)
+                assertEquals(Outcome.Success(Unit), s.list.sync())
+                val step = checkNotNull(s.list.write(ListWrite.StepWatched(anime, 2)))
+                settle()
+                val completed = before.copy(status = ListStatus.Completed, watchedEpisodes = 12, finishDate = today)
+                assertEquals(completed, s.shown(anime.id)?.values)
+                assertTrue(step.matchesAfter(completed))
+                checkNotNull(s.list.write(checkNotNull(step.undo)))
+                settle()
+                assertEquals(before, s.server.entry(anime.id)?.values)
+                assertEquals(before, s.shown(anime.id)?.values)
+                val counts = s.server.requests.map { it.values?.watchedEpisodes }
+                assertEquals(listOf(watched + 2, watched.takeIf { it < 12 }), counts)
+            }
+        }
+
+    @Test
+    fun `W2 a failed step retries the rebased count and fields shown before failure`() =
+        runTest {
+            val s = subject()
+            val failures = failures(s)
+            val anime = FixtureAnime.exactToWatch
+            s.editOnWebsite(anime, 21)
+            val mark = async { s.list.send(ListWrite.MarkWatched(anime, 22)) }
+            s.server.writing.first { it == 1 }
+            val change = checkNotNull(s.list.write(ListWrite.MarkNextWatched(anime)))
+            checkNotNull(s.list.write(ListWrite.StepWatched(anime, 1)))
+            assertEquals(Outcome.Success(Unit), mark.await())
+            s.server.refusingWrites.value = true
+            val expected = fixtureValues(anime).copy(watchedEpisodes = 24, status = ListStatus.Completed, finishDate = today)
+            assertEquals(expected, s.shown(anime.id)?.values)
+            settle()
+            assertEquals(22, s.shownWatched(anime))
+            assertNull(s.list.write(checkNotNull(change.undo)))
+            s.server.refusingWrites.value = false
+            checkNotNull(s.list.write(failures.single().retry))
+            settle()
+            assertEquals(listOf(22, 23, 24), s.server.requests.map { it.values?.watchedEpisodes })
+            assertEquals(expected, s.server.entry(anime.id)?.values)
+            assertEquals(expected, s.shown(anime.id)?.values)
+        }
+
+    @Test
+    fun `W1 skipping a removal Retry preserves the score queued after an Add and the notification's progress`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            val retry = localRemovalFailure(s, anime)
+            val mark = async { s.list.send(ListWrite.MarkWatched(anime, 13)) }
+            s.server.writing.first { it == 1 }
+            checkNotNull(s.list.write(retry))
+            val planned = ListValues(ListStatus.Planned, 0, null, null, null)
+            checkNotNull(s.list.write(ListWrite.Save(anime, planned, addOnly = true)))
+            checkNotNull(s.list.write(ListWrite.Save(anime, planned.copy(score = 9), setOf(ListField.Score))))
+            assertEquals(9, s.shown(anime.id)?.values?.score)
+            assertEquals(Outcome.Success(Unit), mark.await())
+            settle()
+            val expected = fixtureValues(anime).copy(watchedEpisodes = 13, score = 9)
+            assertEquals(expected, s.server.entry(anime.id)?.values)
+            assertEquals(expected, s.shown(anime.id)?.values)
+            assertEquals(listOf(setOf(ListField.WatchedEpisodes), setOf(ListField.Score)), s.server.requests.map { it.values?.fields })
+        }
+
+    @Test
+    fun `W2 a removal refused by storage expires when a notification sees changed progress`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            val retry = localRemovalFailure(s, anime)
+            s.editOnWebsite(anime, 13)
+            assertEquals(Outcome.Success(Unit), s.list.send(ListWrite.MarkWatched(anime, 13)))
+            assertEquals(13, s.shownWatched(anime))
+            assertNull(s.list.write(retry))
+            settle()
+            assertEquals(13, s.serverWatched(anime))
+            assertTrue(s.server.requests.isEmpty())
+        }
+
+    @Test
+    fun `W2 a removal refused by storage cannot directly delete newer progress`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            val retry = localRemovalFailure(s, anime)
+            s.editOnWebsite(anime, 13)
+            assertEquals(Outcome.Success(Unit), s.list.send(retry))
+            assertEquals(13, s.serverWatched(anime))
+            assertTrue(s.server.requests.isEmpty())
+        }
+
+    @Test
+    fun `W2 a removal refused by storage before the entry was read checks its old membership`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            val failures = failures(s)
+            s.local.throwing = true
+            assertNull(s.list.write(ListWrite.Remove(anime)))
+            runCurrent()
+            s.local.throwing = false
+            s.editOnWebsite(anime, 13)
+            assertEquals(Outcome.Success(Unit), s.list.send(failures.single().retry))
+            assertEquals(13, s.serverWatched(anime))
+            assertTrue(s.server.requests.isEmpty())
+        }
+
+    @Test
+    fun `W2 a removal with a failed baseline read cannot delete the newly observed progress`() =
+        runTest {
+            for (direct in listOf(false, true)) {
+                val s = subject()
+                val anime = FixtureAnime.exactToWatch
+                val retry = observeWithUnreadableStore(s, anime, 13)
+                if (direct) assertEquals(Outcome.Success(Unit), s.list.send(retry)) else assertNull(s.list.write(retry))
+                settle()
+                assertEquals(13, s.serverWatched(anime))
+                assertTrue(s.server.requests.isEmpty())
+            }
+        }
+
+    @Test
+    fun `W2 a removal with a failed baseline read cannot revive when the website restores the count`() =
+        runTest {
+            for (direct in listOf(true, false)) {
+                val s = subject()
+                val anime = FixtureAnime.exactToWatch
+                val retry = observeWithUnreadableStore(s, anime, 13)
+                s.editOnWebsite(anime, 12)
+                if (direct) assertEquals(Outcome.Success(Unit), s.list.send(retry)) else assertNull(s.list.write(retry))
+                settle()
+                assertEquals(12, s.serverWatched(anime))
+                assertTrue(s.server.requests.isEmpty())
+            }
+        }
+
+    @Test
+    fun `W2 a removal with a failed baseline read stays available when both counts match`() =
+        runTest {
+            for (direct in listOf(false, true)) {
+                val s = subject()
+                val anime = FixtureAnime.exactToWatch
+                val retry = observeWithUnreadableStore(s, anime, 12)
+                if (direct) assertEquals(Outcome.Success(Unit), s.list.send(retry)) else checkNotNull(s.list.write(retry))
+                settle()
+                assertNull(s.server.entry(anime.id))
+                assertEquals(1, s.server.requests.size)
+            }
+        }
+
+    private suspend fun TestScope.observeWithUnreadableStore(
+        s: Subject,
+        anime: Anime,
+        count: Int,
+    ): ListWrite.Retry {
+        val retry = localRemovalFailure(s, anime)
+        s.editOnWebsite(anime, count)
+        s.local.throwing = true
+        assertEquals(Outcome.Failure(DataError.StorageError), s.list.send(ListWrite.MarkWatched(anime, count)))
+        s.local.throwing = false
+        return retry
+    }
+
+    @Test
+    fun `W2 a removal refused by storage remains available for an unchanged entry`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            val retry = localRemovalFailure(s, anime)
+            assertEquals(Outcome.Success(Unit), s.list.send(ListWrite.MarkWatched(anime, 12)))
+            checkNotNull(s.list.write(retry))
+            settle()
+            assertNull(s.server.entry(anime.id))
+            assertEquals(1, s.server.requests.size)
+        }
+
+    private suspend fun TestScope.localRemovalFailure(
+        s: Subject,
+        anime: Anime,
+    ): ListWrite.Retry {
+        val failures = failures(s)
+        s.local.failingWrites = true
+        assertNull(s.list.write(ListWrite.Remove(anime)))
+        runCurrent()
+        s.local.failingWrites = false
+        assertEquals(DataError.StorageError, failures.single().error)
+        assertEquals(12, s.shownWatched(anime))
+        return failures.single().retry
+    }
+
+    @Test
+    fun `W2 a recovered removal Retry expires when the website restores the previous count`() =
+        runTest { recoveredRemovalChanged(stepAccepted = true) }
+
+    @Test
+    fun `W2 a recovered removal Retry expires when the website later makes the refused step`() =
+        runTest { recoveredRemovalChanged(stepAccepted = false) }
+
+    @Test
+    fun `W2 a recovered removal Retry cannot delete the other count seen by a direct send`() =
+        runTest { recoveredRemovalChanged(stepAccepted = true, direct = true) }
+
+    private suspend fun TestScope.recoveredRemovalChanged(
+        stepAccepted: Boolean,
+        direct: Boolean = false,
+    ) {
+        val s = subject()
+        val anime = FixtureAnime.exactToWatch
+        val failures = failures(s)
+        s.mal.unreadAnswers = 1
+        s.server.refusingWrites.value = !stepAccepted
+        s.list.write(ListWrite.MarkNextWatched(anime))
+        s.list.write(ListWrite.Remove(anime))
+        settle()
+        s.server.refusingWrites.value = false
+        assertEquals(if (stepAccepted) 13 else 12, s.shownWatched(anime))
+        val retry = failures.single().retry
+        assertTrue(retry.failure.left(s.shown(anime.id)?.values) is ListWrite.Remove)
+        val changed = if (stepAccepted) 12 else 13
+        s.editOnWebsite(anime, changed)
+        if (direct) {
+            assertEquals(Outcome.Success(Unit), s.list.send(retry))
+        } else {
+            assertEquals(Outcome.Success(Unit), s.list.sync())
+            assertNull(s.list.write(retry))
+        }
+        settle()
+        assertEquals(changed, s.serverWatched(anime))
+        assertEquals(1, s.server.requests.size)
+    }
+
+    @Test
+    fun `W2 retrying a failed removal can fail again and survives unrelated writes and rewatch changes`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            val failures = failures(s)
+            s.server.refusingWrites.value = true
+            s.list.write(ListWrite.Remove(anime))
+            settle()
+            val first = failures.single().retry
+            s.local.failingWrites = true
+            assertNull(s.list.write(first))
+            runCurrent()
+            s.local.failingWrites = false
+            assertEquals(DataError.StorageError, failures[1].error)
+            checkNotNull(s.list.write(failures[1].retry))
+            settle()
+            s.server.refusingWrites.value = false
+            assertEquals(DataError.Refused, failures[2].error)
+            assertNull(s.list.write(first))
+            assertNull(s.list.write(failures[1].retry))
+            val rewatched = fixtureValues(anime).copy(timesRewatched = 3)
+            s.server.editOnWebsite(anime, rewatched)
+            assertEquals(Outcome.Success(Unit), s.list.sync())
+            val before = checkNotNull(s.shown(anime.id)).values
+            s.list.write(ListWrite.MarkNextWatched(FixtureAnime.oneShortOfTotal))
+            assertNull(s.list.write(ListWrite.Save(anime, before)))
+            val retried = checkNotNull(s.list.write(failures[2].retry))
+            assertEquals(before, retried.before?.values)
+            settle()
+            assertNull(s.server.entry(anime.id))
+            assertNull(s.shown(anime.id))
+        }
+
+    @Test
+    fun `W2 a removal behind an unanswered Add can retry once the download restores membership`() =
+        runTest {
+            val s = subject()
+            val retry = unansweredAddThenRemove(s)
+            val anime = retry.anime
+            assertEquals(ListStatus.Planned, s.shown(anime.id)?.status)
+            checkNotNull(s.list.write(retry))
+            settle()
+            assertNull(s.server.entry(anime.id))
+            assertEquals(2, s.server.requests.size)
+        }
+
+    @Test
+    fun `W2 a removal retried before recovery checks the uncertain Add and protects changed progress`() =
+        runTest {
+            for (changed in listOf(false, true)) {
+                val s = subject()
+                s.server.failingLoads.value = true
+                val retry = unansweredAddThenRemove(s)
+                val anime = retry.anime
+                assertNull(s.shown(anime.id))
+                assertEquals(0, s.serverWatched(anime))
+                s.server.failingLoads.value = false
+                if (changed) s.editOnWebsite(anime, 1)
+                val removed = s.list.write(retry)
+                settle()
+                assertEquals(!changed, removed != null)
+                assertEquals(if (changed) 1 else null, s.serverWatched(anime))
+                assertEquals(if (changed) 1 else 2, s.server.requests.size)
+            }
+        }
+
+    @Test
+    fun `W2 a removal Retry and the editor can both confirm the same unanswered Add`() = runTest { retryAlongsideEditor(changed = false) }
+
+    @Test
+    fun `W2 a removal Retry cannot use the editor's earlier confirmation once the unanswered Add has changed`() =
+        runTest { retryAlongsideEditor(changed = true) }
+
+    private suspend fun TestScope.retryAlongsideEditor(changed: Boolean) {
+        val s = subject()
+        s.server.failingLoads.value = true
+        val retry = unansweredAddThenRemove(s)
+        val anime = retry.anime
+        s.server.failingLoads.value = false
+        val editor = async { s.list.entryForEdit(anime.id, a.signIn) }
+        runCurrent()
+        s.server.latency = 2.seconds
+        val removal = async { s.list.write(retry) }
+        runCurrent()
+        assertEquals(2, s.mal.entryReads)
+        val planned = checkNotNull((editor.await() as Outcome.Success).value)
+        assertEquals(ListStatus.Planned, planned.status)
+        assertFalse(removal.isCompleted)
+        assertEquals(planned.values, s.shown(anime.id)?.values)
+        if (changed) {
+            s.editOnWebsite(anime, 1)
+            assertNull(removal.await())
+        } else {
+            assertEquals(planned.values, removal.await()?.before?.values)
+            assertNull(s.shown(anime.id))
+        }
+        settle()
+        assertEquals(if (changed) 1 else null, s.serverWatched(anime))
+        assertEquals(if (changed) 1 else 2, s.server.requests.size)
+    }
+
+    @Test
+    fun `W2 verified absence ends a removal behind an unanswered Add before an identical entry returns`() =
+        runTest {
+            val s = subject()
+            val retry = unansweredAddThenRemove(s, accepted = false)
+            assertNull(s.shown(retry.anime.id))
+            assertEquals(1, s.mal.entryReads)
+            val planned = ListValues(ListStatus.Planned, 0, null, null, null)
+            s.server.editOnWebsite(retry.anime, planned)
+            assertEquals(Outcome.Success(Unit), s.list.sync())
+            assertNull(s.list.write(retry))
+            settle()
+            assertEquals(planned, s.server.entry(retry.anime.id)?.values)
+        }
+
+    private suspend fun TestScope.unansweredAddThenRemove(
+        s: Subject,
+        accepted: Boolean = true,
+    ): ListWrite.Retry {
+        val anime = FixtureAnime.notOnListAiring
+        val failures = failures(s)
+        s.server.retitle(anime)
+        s.server.refusingWrites.value = !accepted
+        s.mal.unreadAnswers = 1
+        checkNotNull(s.list.write(ListWrite.Save(anime, ListValues(ListStatus.Planned, 0, null, null, null), addOnly = true)))
+        checkNotNull(s.list.write(ListWrite.Remove(anime)))
+        settle()
+        s.server.refusingWrites.value = false
+        assertTrue(failures.single().write is ListWrite.Remove)
+        assertEquals(1, s.server.requests.size)
+        return failures.single().retry
+    }
+
+    @Test
+    fun `removing an absent title after an uncertain Add leaves no pending removal`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.notOnListAiring
+            val planned = ListValues(ListStatus.Planned, 0, null, null, null)
+            s.server.retitle(anime)
+            s.server.offline.value = true
+            s.list.write(ListWrite.Save(anime, planned, madeIn = a.signIn, addOnly = true))
+            settle()
+            assertNull(s.shown(anime.id))
+            val requests = s.server.requests.size
+            s.server.offline.value = false
+            assertNull(s.list.write(ListWrite.Remove(anime, a.signIn)))
+            settle()
+            assertEquals(requests, s.server.requests.size)
+            assertNull(s.local.read(anime.id)?.entry)
+            s.server.editOnWebsite(anime, planned)
+            assertEquals(Outcome.Success(Unit), s.list.sync())
+            assertEquals(planned, s.shown(anime.id)?.values)
+        }
+
+    private suspend fun TestScope.addWithoutRollback(s: Subject): WriteFailure {
+        val failures = failures(s)
+        val anime = FixtureAnime.notOnListAiring
+        val planned = ListValues(ListStatus.Planned, 0, null, null, null)
+        s.server.retitle(anime)
+        s.server.refusingWrites.value = true
+        s.list.write(ListWrite.Save(anime, planned, madeIn = a.signIn, addOnly = true))
+        s.local.writesToFail = 2
+        s.server.failingLoads.value = true
+        settle()
+        assertEquals(1, s.mal.fetchesUnder.size)
+        assertEquals(DataError.StorageError, failures.single().error)
+        assertNull(s.syncedAt())
+        assertNull(s.server.entry(anime.id))
+        assertEquals(planned, s.shown(anime.id)?.values)
+        assertTrue(checkNotNull(s.local.read(anime.id)?.entry).unconfirmed)
+        s.server.refusingWrites.value = false
+        s.server.failingLoads.value = false
+        return failures.single()
+    }
+
+    @Test
+    fun `W2 Retry checks and sends an Add left showing after both rollback and recovery failed`() =
+        runTest {
+            val s = subject()
+            val failure = addWithoutRollback(s)
+            val add = failure.write as ListWrite.Save
+            val retried = s.list.write(failure.retry)
+            settle()
+            assertEquals(1, s.mal.entryReads)
+            assertEquals(add.values, retried?.after?.values)
+            assertEquals(2, s.server.requests.size)
+            assertEquals(add.values, s.server.entry(add.anime.id)?.values)
+            assertFalse(checkNotNull(s.local.read(add.anime.id)?.entry).unconfirmed)
+        }
+
+    @Test
+    fun `W2 Retry of an Add left showing confirms existing membership even for identical values`() =
+        runTest {
+            for (status in listOf(ListStatus.Planned, ListStatus.Watching)) {
+                val s = subject()
+                val failure = addWithoutRollback(s)
+                val add = failure.write as ListWrite.Save
+                val existing = if (status == ListStatus.Planned) add.values else fixtureValues(FixtureAnime.exactToWatch)
+                s.server.editOnWebsite(add.anime, existing)
+                assertNull(s.list.write(failure.retry))
+                settle()
+                assertEquals(1, s.mal.entryReads)
+                assertEquals(1, s.server.requests.size)
+                assertEquals(existing, s.shown(add.anime.id)?.values)
+                assertFalse(checkNotNull(s.local.read(add.anime.id)?.entry).unconfirmed)
+                assertNull(s.list.write(failure.retry))
+                assertEquals(1, s.mal.entryReads)
+            }
+        }
+
+    @Test
+    fun `an explicit edit during an orphaned Add Retry takes precedence while pending and once confirmed`() =
+        runTest {
+            val s = subject()
+            val retry = addWithoutRollback(s).retry
+            val delayed = async { s.list.write(retry) }
+            runCurrent()
+            assertEquals(1, s.mal.entryReads)
+            val edited = fixtureValues(FixtureAnime.exactToWatch)
+            s.list.write(ListWrite.Save(retry.anime, edited))
+            assertNull(s.list.write(retry))
+            assertNull(delayed.await())
+            settle()
+            assertNull(s.list.write(retry))
+            assertEquals(1, s.mal.entryReads)
+            assertEquals(2, s.server.requests.size)
+            assertEquals(edited, s.server.entry(retry.anime.id)?.values)
+            assertEquals(edited, s.shown(retry.anime.id)?.values)
+        }
+
+    @Test
+    fun `W2 a score waiting behind a lost Add can be retried over newer progress`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.notOnListAiring
+            val planned = ListValues(ListStatus.Planned, 0, null, null, null)
+            val failures = failures(s)
+            s.mal.unreadAnswers = 1
+            s.list.write(ListWrite.Save(anime, planned, madeIn = a.signIn, addOnly = true))
+            s.list.write(ListWrite.Save(anime, planned.copy(score = 9), setOf(ListField.Score)))
+            settle()
+            assertEquals(planned, s.shown(anime.id)?.values)
+            val website = planned.copy(status = ListStatus.Watching, watchedEpisodes = 3, startDate = today)
+            s.server.editOnWebsite(anime, website)
+            assertEquals(Outcome.Success(Unit), s.list.sync())
+            s.list.write(failures.single().retry)
+            settle()
+            assertEquals(website.copy(score = 9), s.server.entry(anime.id)?.values)
+            assertEquals(website.copy(score = 9), s.shown(anime.id)?.values)
         }
 
     @Test
@@ -3854,6 +5588,41 @@ abstract class ListEngineContract {
             runCurrent()
             assertEquals(failed(DataError.ListEnded, change.undo!!), failures.last())
             assertEquals(1, s.server.requests.size)
+        }
+
+    @Test
+    fun `ordinary edits and both calls of a direct send require the initiating sign-in`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            s.list.write(ListWrite.MarkNextWatched(anime))
+            assertEquals(Outcome.Success(Unit), s.list.send(ListWrite.MarkWatched(anime, 14)))
+            assertEquals(listOf(a.signIn, a.signIn, a.signIn), s.mal.expectedOwners)
+            assertEquals(14, s.serverWatched(anime))
+        }
+
+    @Test
+    fun `a replacement before local admission cannot take over an ordinary save`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            val save = ListWrite.Save(anime, fixtureValues(anime).copy(score = 3))
+            val failures = failures(s)
+            s.readsUntilNext = 2
+            assertNull(s.list.write(save))
+            settle()
+            assertEquals(listOf(failed(DataError.ListEnded, save)), failures)
+            assertNull(s.shown(anime.id))
+            assertTrue(s.mal.expectedOwners.isEmpty())
+        }
+
+    @Test
+    fun `a replacement before direct admission cannot take over a mark`() =
+        runTest {
+            val s = subject()
+            s.readsUntilNext = 2
+            assertEquals(Outcome.Failure(DataError.ListEnded), s.list.send(ListWrite.MarkWatched(FixtureAnime.exactToWatch, 13)))
+            assertTrue(s.mal.expectedOwners.isEmpty())
         }
 
     @Test

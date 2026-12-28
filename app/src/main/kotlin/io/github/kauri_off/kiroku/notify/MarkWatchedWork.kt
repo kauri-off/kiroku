@@ -32,12 +32,9 @@ import java.io.File
 import java.time.Duration
 import java.time.Instant
 
-// A tap on "Mark watched", as its tries carry it: what it marks, when it was tapped and in which sign-in's list, and how
-// many tries came before.
 data class Tap(
     val mark: MarkWatched,
     val tappedAt: Instant,
-    val madeIn: SignInId,
     val tried: Int = 0,
 )
 
@@ -89,14 +86,16 @@ object MarkWatchedWork {
         work.pruneWork().await()
     }
 
-    fun triesName(mark: MarkWatched): String = notShown("mark-watched:${mark.source}:${mark.title.value}")
+    private fun MarkWatched.key(): String = notShown("$source:${owner.value}:${title.value}")
+
+    fun triesName(mark: MarkWatched): String = notShown("mark-watched:${mark.key()}")
 
     fun sourceTag(source: String): String = notShown("mark-watched:$source")
 
     // The tries of one tap, which its end of the waiting looks for.
-    fun tapTag(tap: Tap): String = notShown("mark-watched:${tap.mark.source}:${tap.mark.title.value}:${tap.tappedAt.toEpochMilli()}")
+    fun tapTag(tap: Tap): String = notShown("${triesName(tap.mark)}:${tap.tappedAt.toEpochMilli()}")
 
-    fun endTag(tap: Tap): String = notShown("mark-watched-end:${tap.mark.source}:${tap.mark.title.value}:${tap.tappedAt.toEpochMilli()}")
+    fun endTag(tap: Tap): String = notShown("mark-watched-end:${tap.mark.key()}:${tap.tappedAt.toEpochMilli()}")
 
     private inline fun <reified W : ListenableWorker> request(tap: Tap) =
         OneTimeWorkRequest.Builder(W::class.java).setInputData(tap.data()).addTag(sourceTag(tap.mark.source))
@@ -110,7 +109,7 @@ object MarkWatchedWork {
             .putInt(EPISODE, mark.episode)
             .putLong(TAPPED_AT, tappedAt.toEpochMilli())
             .putInt(TRIED, tried)
-            .putString(MADE_IN, madeIn.value)
+            .putString(POSTED_IN, mark.owner.value)
             .putInt(SAID_EPISODE, said.episode)
             .apply { said.toWatch?.let { putInt(SAID_TO_WATCH, it) } }
             .putInt(SAID_MARKS, said.marks)
@@ -121,7 +120,8 @@ object MarkWatchedWork {
 
     // Null for work this build cannot read.
     fun Data.tap(): Tap? {
-        val source = getString(SOURCE) ?: return null
+        val owner = getString(POSTED_IN)?.takeIf { it.isNotBlank() } ?: return null
+        val source = getString(SOURCE)?.takeIf { it.isNotBlank() } ?: return null
         val title = getLong(TITLE, 0).takeIf { it > 0 } ?: return null
         val episode = getInt(EPISODE, 0).takeIf { it > 0 } ?: return null
         val tappedAt = getLong(TAPPED_AT, -1).takeIf { it >= 0 } ?: return null
@@ -133,9 +133,8 @@ object MarkWatchedWork {
                 Instant.ofEpochMilli(getLong(SAID_AIRED_AT, -1).takeIf { it >= 0 } ?: return null),
                 Instant.ofEpochMilli(getLong(SAID_NOTIFY_AT, -1).takeIf { it >= 0 } ?: return null),
             )
-        val mark = MarkWatched(source, AnimeId(title), episode, said)
-        val madeIn = getString(MADE_IN)?.let(::SignInId) ?: return null
-        return Tap(mark, Instant.ofEpochMilli(tappedAt), madeIn, getInt(TRIED, 0))
+        val mark = MarkWatched(source, AnimeId(title), episode, said, SignInId(owner))
+        return Tap(mark, Instant.ofEpochMilli(tappedAt), getInt(TRIED, 0))
     }
 
     private val WORK_DATABASE = notShown("androidx.work.workdb")
@@ -144,7 +143,7 @@ object MarkWatchedWork {
     private val EPISODE = notShown("episode")
     private val TAPPED_AT = notShown("tappedAt")
     private val TRIED = notShown("tried")
-    private val MADE_IN = notShown("madeIn")
+    private val POSTED_IN = notShown("postedIn")
     private val SAID_EPISODE = notShown("said.episode")
     private val SAID_TO_WATCH = notShown("said.toWatch")
     private val SAID_MARKS = notShown("said.marks")
@@ -160,8 +159,12 @@ class MarkWatchedWorker(
     override suspend fun doWork(): Result {
         val tap = with(MarkWatchedWork) { inputData.tap() } ?: return Result.success()
         val app = applicationContext.withoutScreen ?: return Result.success()
-        val tried = MarkWatchedTries(app, DeviceClock, reportUnexpected).attempt(tap.mark, tap.tappedAt, tap.tried, tap.madeIn)
-        if (tried is Tried.Again) MarkWatchedWork.next(applicationContext, tap.copy(tried = tap.tried + 1), tried.after).await()
+        val tried = MarkWatchedTries(app, DeviceClock, reportUnexpected).attempt(tap.mark, tap.tappedAt, tap.tried)
+        if (tried is Tried.Again) {
+            app.enqueueTap(tap.mark.owner) {
+                MarkWatchedWork.next(applicationContext, tap.copy(tried = tap.tried + 1), tried.after).await()
+            }
+        }
         return Result.success()
     }
 
@@ -187,7 +190,7 @@ class WaitingEndWorker(
         val waiting = tries.filterNot { it.state.isFinished }
         if (waiting.isEmpty() || waiting.any { it.state == WorkInfo.State.RUNNING }) return Result.success()
         val app = applicationContext.withoutScreen ?: return Result.success()
-        MarkWatchedTries(app, DeviceClock, reportUnexpected).gaveUp(tap.mark, tap.madeIn)
+        MarkWatchedTries(app, DeviceClock, reportUnexpected).gaveUp(tap.mark)
         return Result.success()
     }
 }

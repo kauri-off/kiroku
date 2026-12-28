@@ -100,6 +100,7 @@ class SandboxMal(
             .protocol(Protocol.HTTP_1_1)
             .code(answer.status)
             .message("")
+            .header("Content-Type", JSON.toString())
             .apply { answer.headers.forEach { (name, value) -> header(name, value) } }
             .body(answer.body.toResponseBody(JSON))
             .build()

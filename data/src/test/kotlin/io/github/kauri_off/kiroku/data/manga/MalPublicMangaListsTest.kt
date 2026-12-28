@@ -10,6 +10,7 @@ import io.github.kauri_off.kiroku.data.network.CLIENT_ID_HEADER
 import io.github.kauri_off.kiroku.data.network.NetworkFixture
 import io.github.kauri_off.kiroku.data.network.NetworkFixture.Companion.answer
 import io.github.kauri_off.kiroku.data.network.received
+import io.github.kauri_off.kiroku.data.network.uniqueJsonObject
 import io.github.kauri_off.kiroku.data.recorder.OwnerRecordings
 import io.github.kauri_off.kiroku.data.recorder.RecordedAnswers
 import io.github.kauri_off.kiroku.data.recorder.insideACheckout
@@ -392,13 +393,13 @@ class MalPublicMangaListsTest {
             }
         }
 
-    private fun recordedPage(number: Int): JsonObject = checkNotNull(RecordedAnswers.named("list_public_$number").body.uniqueMangaObject())
+    private fun recordedPage(number: Int): JsonObject = checkNotNull(RecordedAnswers.named("list_public_$number").body.uniqueJsonObject())
 
     private class Captured(
         val status: Int,
         val body: String,
     ) {
-        val json get() = checkNotNull(body.uniqueMangaObject())
+        val json get() = checkNotNull(body.uniqueJsonObject())
 
         fun offset(rel: String): Int? =
             json

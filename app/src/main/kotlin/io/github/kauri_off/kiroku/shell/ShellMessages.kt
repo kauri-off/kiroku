@@ -22,8 +22,13 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.last
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.launch
 import kotlin.math.pow
 import kotlin.time.Duration.Companion.minutes
@@ -85,6 +90,7 @@ data class ShellMessage(
         data class Change(
             val id: AnimeId,
             val owner: SignInId? = null,
+            val madeIn: SignInId? = owner,
         ) : Action
     }
 
@@ -97,11 +103,15 @@ data class ShellMessage(
             action is Action.MangaRecovery
 
     // The title an Undo or a Retry writes.
-    val title: AnimeId?
+    val title: AnimeId? get() = write?.anime?.id
+
+    internal val obsolete: Boolean get() = write?.actionPending?.value == false
+
+    internal val write: ListWrite?
         get() =
             when (action) {
-                is Action.Undo -> action.write.anime.id
-                is Action.Retry -> action.write.anime.id
+                is Action.Undo -> action.write
+                is Action.Retry -> action.write
                 else -> null
             }
 }
@@ -153,12 +163,23 @@ class ShellMessages(
 
     private val waiting = mutableListOf<Waiting>()
 
+    private class Steps(
+        val owner: SignInId?,
+        val serial: Long,
+    ) {
+        var pending = 0
+        var latest = 0L
+        var completion: ListChange? = null
+    }
+
     private var serial = 0L
+    private val steps = mutableMapOf<AnimeId, Steps>()
 
     // Ends the shown failure once its Retry would change nothing: MAL made it, or each value it sets changed since.
     private var made: Job? = null
 
     fun post(message: ShellMessage) {
+        if (message.obsolete) return
         val showing = shown.value
         val retry = message.action as? ShellMessage.Action.RetryViewedTitle
         if (retry != null &&
@@ -166,11 +187,15 @@ class ShellMessages(
         ) {
             return
         }
-        val posted = Posted(message, ++serial)
+        offer(Posted(message, ++serial))
+    }
+
+    private fun offer(posted: Posted) {
+        val showing = shown.value
         when {
             showing == null || !showing.message.mustStay -> show(posted)
-            message.mustStay -> {
-                val watch = watch(posted)
+            posted.message.mustStay -> {
+                val watch = watch(posted, queued = true)
                 waiting += Waiting(posted, watch)
                 watch?.start()
             }
@@ -189,37 +214,112 @@ class ShellMessages(
         scope.launch { list.write(write)?.let(message)?.let(::post) }
     }
 
+    fun plusOne(write: ListWrite.MarkNextWatched) {
+        val id = write.anime.id
+        val number = ++serial
+        val burst =
+            steps[id]?.takeIf { it.owner == write.madeIn } ?: run {
+                forget(id)
+                Steps(write.madeIn, number).also { steps[id] = it }
+            }
+        burst.pending++
+        burst.latest = number
+        scope.launch {
+            try {
+                val change = list.write(write) ?: return@launch
+                var first = true
+                change.applications.collect { application ->
+                    if (steps[id] !== burst) return@collect
+                    if (application.completed) burst.completion = change
+                    val completing = burst.completion?.takeIf { it.completed && it.undo?.actionPending?.value == true }
+                    if (completing == null && burst.latest != number) return@collect
+                    val count = application.after?.watchedEpisodes ?: return@collect
+                    val text = if (completing != null) ShellMessage.Text.MovedToCompleted else ShellMessage.Text.EpisodeWatched(count)
+                    val message = ShellMessage(text, (completing ?: change).undo?.let(ShellMessage.Action::Undo))
+                    if (!message.obsolete) updateStep(Posted(message, burst.serial), first)
+                    first = false
+                }
+            } finally {
+                if (--burst.pending == 0 && steps.remove(id, burst)) {
+                    val queued = waiting.indexOfFirst { it.posted.serial == burst.serial }
+                    if (queued >= 0) replaceWaiting(queued, waiting[queued].posted)
+                }
+            }
+        }
+    }
+
+    private fun updateStep(
+        posted: Posted,
+        first: Boolean,
+    ) {
+        val queued = waiting.indexOfFirst { it.posted.serial == posted.serial }
+        when {
+            shown.value?.serial == posted.serial -> if (shown.value != posted) show(posted)
+            queued >= 0 -> {
+                if (!posted.message.mustStay) {
+                    waiting.removeAt(queued).watch?.cancel()
+                } else if (waiting[queued].posted != posted) {
+                    replaceWaiting(queued, posted)
+                }
+            }
+            first || posted.message.mustStay -> offer(posted)
+        }
+    }
+
+    private fun replaceWaiting(
+        index: Int,
+        posted: Posted,
+    ) {
+        waiting[index].watch?.cancel()
+        val watch = watch(posted, queued = true)
+        waiting[index] = Waiting(posted, watch)
+        watch?.start()
+    }
+
     // A waiting Undo of a title the shell writes would act on values it did not see; a Retry judges what is left itself.
     private fun forget(id: AnimeId) {
+        steps.remove(id)
         val stale = waiting.filter { it.posted.message.title == id && it.posted.message.action !is ShellMessage.Action.Retry }
         stale.forEach { it.watch?.cancel() }
         waiting -= stale.toSet()
     }
 
     // A waiting Undo is dropped once its title's values differ from those it would write over, a Retry as a shown one is.
-    private fun watch(posted: Posted): Job? {
+    private fun watch(
+        posted: Posted,
+        queued: Boolean,
+    ): Job? {
         val action = posted.message.action
-        if (action is ShellMessage.Action.RetryViewedTitle) return watchViewedRetry(posted, action)
-        val id = posted.message.title ?: return null
-        val failure = (action as? ShellMessage.Action.Retry)?.write?.failure
-        if (failure != null && !failure.judged) return null
-        val undone = ((action as? ShellMessage.Action.Undo)?.write as? ListWrite.Undo)?.change
-        return scope.launch {
-            var start: Start? = null
-            var failures = 0
-            while (true) {
-                try {
-                    list.observeEntry(id).map { it?.values }.first { values ->
-                        val from = start ?: Start(values).also { start = it }
-                        failure?.ends(from, values) ?: !(undone?.matchesAfter(values) ?: values.sameAsWritten(from.values))
-                    }
-                    break
-                } catch (_: DataException) {
-                    delay(minOf(REREAD * 2.0.pow(failures++), REREAD_LONGEST))
+        if (action is ShellMessage.Action.RetryViewedTitle) return watchWhile(posted, action.applicable)
+        val write = posted.message.write ?: return null
+        val id = write.anime.id
+        val pending = write.actionPending
+        val failure = (write as? ListWrite.Retry)?.failure
+        if (!(failure?.judged ?: queued) || steps[id]?.serial == posted.serial) return pending?.let { watchWhile(posted, it) }
+        val undone = (write as? ListWrite.Undo)?.change
+        var start: Start? = null
+        val applicable =
+            values(id, failure)
+                .onStart { undone?.applications?.last() }
+                .retryWhen { cause, attempt ->
+                    if (!queued || cause !is DataException) return@retryWhen false
+                    delay(minOf(REREAD * 2.0.pow(attempt.toDouble()), REREAD_LONGEST))
+                    true
+                }.catch { if (it !is DataException) throw it }
+                .map { now ->
+                    val from = start ?: Start(now).also { start = it }
+                    if (failure != null) !failure.ends(from, now) else undone?.matchesAfter(now) ?: now.sameAsWritten(from.values)
                 }
-            }
-            waiting.removeAll { it.posted == posted }
-        }
+        return watchWhile(posted, if (pending == null) applicable else merge(applicable, pending))
+    }
+
+    private fun values(
+        id: AnimeId,
+        failure: WriteFailure?,
+    ): Flow<ListValues?> {
+        val write = failure?.write
+        if (write is ListWrite.Remove || write?.addOnly == true) return list.observeMembership(id)
+        return list.observeEntry(id).map { it?.values }
     }
 
     // A failed save or removal can be judged against the title; a step or a typed count applies to whatever it holds.
@@ -229,17 +329,22 @@ class ShellMessages(
     private fun WriteFailure.ends(
         start: Start,
         now: ListValues?,
-    ): Boolean = left(now) == null || !now.sameAsWritten(start.values) && settledBy(now)
+    ): Boolean {
+        if (write is ListWrite.Remove) return settledBy(now)
+        return left(now) == null || !now.sameAsWritten(start.values) && settledBy(now)
+    }
 
     // The snackbar ended by itself, by a swipe or by its action; not when a newer message or a recreation cut it short.
     fun ended(
         posted: Posted,
         actionPerformed: Boolean,
     ) {
+        val title = posted.message.title
+        if (shown.value == posted && title != null && steps[title]?.serial == posted.serial) steps.remove(title)
         if (actionPerformed) {
             when (val action = posted.message.action) {
-                is ShellMessage.Action.Undo -> write(action.write)
-                is ShellMessage.Action.Retry -> write(action.write)
+                is ShellMessage.Action.Undo -> dispatch(posted, action.write)
+                is ShellMessage.Action.Retry -> dispatch(posted, action.write)
                 is ShellMessage.Action.Change -> requested.value = action
                 is ShellMessage.Action.RetryViewedTitle ->
                     if (shown.value == posted) {
@@ -252,6 +357,13 @@ class ShellMessages(
             }
         }
         if (shown.value == posted) showNext()
+    }
+
+    private fun dispatch(
+        posted: Posted,
+        write: ListWrite,
+    ) {
+        if (shown.value == posted && !posted.message.obsolete) write(write)
     }
 
     internal fun remove(action: ShellMessage.Action.MangaRecovery) {
@@ -281,43 +393,26 @@ class ShellMessages(
     }
 
     private fun showNext() {
-        val next = waiting.removeFirstOrNull()
-        next?.watch?.cancel()
-        show(next?.posted)
+        while (true) {
+            val next = waiting.removeFirstOrNull() ?: return show(null)
+            next.watch?.cancel()
+            if (!next.posted.message.obsolete) return show(next.posted)
+        }
     }
 
     private fun show(posted: Posted?) {
         made?.cancel()
         shown.value = posted
-        made = posted?.let(::endWhenMade)
+        made = posted?.let { watch(it, queued = false) }
         made?.start()
     }
 
-    private fun endWhenMade(posted: Posted): Job? {
-        val action = posted.message.action
-        if (action is ShellMessage.Action.RetryViewedTitle) return watchViewedRetry(posted, action)
-        val retry = (action as? ShellMessage.Action.Retry)?.write ?: return null
-        val failure = retry.failure
-        if (!failure.judged) return null
-        return scope.launch {
-            var start: Start? = null
-            try {
-                list.observeEntry(retry.anime.id).map { it?.values }.first { now ->
-                    failure.ends(start ?: Start(now).also { start = it }, now)
-                }
-            } catch (_: DataException) {
-                return@launch
-            }
-            if (shown.value == posted) showNext()
-        }
-    }
-
-    private fun watchViewedRetry(
+    private fun watchWhile(
         posted: Posted,
-        retry: ShellMessage.Action.RetryViewedTitle,
+        applicable: Flow<Boolean>,
     ): Job =
         scope.launch(start = CoroutineStart.LAZY) {
-            retry.applicable.first { !it }
+            applicable.firstOrNull { !it } ?: return@launch
             if (shown.value == posted) showNext() else waiting.removeAll { it.posted == posted }
         }
 
@@ -327,6 +422,7 @@ class ShellMessages(
 
     // No message shown, waiting or asking for an edit sheet, as at a start.
     fun clear() {
+        steps.clear()
         waiting.forEach { it.watch?.cancel() }
         waiting.clear()
         requested.value = null

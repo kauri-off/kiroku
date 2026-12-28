@@ -27,6 +27,7 @@ import io.github.kauri_off.kiroku.core.repository.SessionRepository
 import io.github.kauri_off.kiroku.list.ListViewModel
 import io.github.kauri_off.kiroku.shell.ShellMessage
 import io.github.kauri_off.kiroku.shell.ShellMessages
+import io.github.kauri_off.kiroku.shell.ShellViewModel
 import io.github.kauri_off.kiroku.wiring.MainDispatcherRule
 import io.github.kauri_off.kiroku.wiring.MovingClock
 import io.github.kauri_off.kiroku.wiring.TestGraph
@@ -392,6 +393,140 @@ class TitleViewModelTest {
         }
 
     @Test
+    fun `a recent title with no entry in its summary cannot replace the entry in the owned list`() =
+        runTest(dispatcher) {
+            val scope = foregroundScope()
+            val graph = TestGraph.over(scope)
+            val anime = FixtureAnime.exactToWatch
+            val entry = checkNotNull(Fixtures.reference.entryFor(anime.id))
+            val opened = TitleSummary(anime, null, null, Fixtures.reference.session)
+            val messages = ShellMessages(scope, graph.list)
+            val title = title(graph, anime.id, SavedStateHandle(), messages, opened)
+            val first = title.state.value as TitleState.Shown
+            title.onEvent(TitleEvent.AddToList, first)
+            showing(title.state)
+            advanceUntilIdle()
+            title.onEvent(TitleEvent.AddToList, first)
+            advanceUntilIdle()
+            assertEquals(entry.values, (title.state.value as TitleState.Shown).page.entry)
+            assertNull(first.listOwner)
+            assertEquals(0, graph.demo.server.requests.size)
+            assertNull(messages.current.value)
+            scope.cancel()
+        }
+
+    @Test
+    fun `a row from the old list paired with a new session cannot authorize an episode edit`() =
+        runTest(dispatcher) {
+            val scope = foregroundScope()
+            val graph = TestGraph.over(scope)
+            val row = summary(graph)
+            graph.session.signOut()
+            assertEquals(Outcome.Success(Unit), graph.demo.reset())
+            val replacement = graph.session.observeSession().first() as Session.SignedIn
+            val mixed = TitleSummary(row.anime, row.entry, row.airing, replacement)
+            val title = title(graph, row.anime.id, SavedStateHandle(), ShellMessages(scope, graph.list), mixed)
+            val first = title.state.value as TitleState.Shown
+            title.onEvent(TitleEvent.StepWatched(1), first)
+            showing(title.state)
+            advanceUntilIdle()
+            title.onEvent(TitleEvent.SetWatched(17), first)
+            advanceUntilIdle()
+            assertEquals(0, graph.demo.server.requests.size)
+            assertNull(first.listOwner)
+            assertEquals(replacement.signIn, (title.state.value as TitleState.Shown).listOwner)
+            scope.cancel()
+        }
+
+    @Test
+    fun `a direct link can retry Add after a failed first download without replacing Watching`() =
+        runTest(dispatcher) {
+            val scope = foregroundScope()
+            val graph = TestGraph.over(scope)
+            val anime = FixtureAnime.exactToWatch
+            val demo = graph.demo
+            val server = demo.server
+            demo.store.clear(Fixtures.reference.session.signIn)
+            server.failingLoads.value = true
+            assertEquals(Outcome.Failure(DataError.ServerError), graph.list.sync())
+            server.failingLoads.value = false
+            val shell = ShellViewModel(graph.list)
+            val page = title(graph, anime.id, SavedStateHandle(), shell.messages)
+            val s = Subject(graph, shell.messages, page, this)
+            advanceUntilIdle()
+            assertNull(s.shown.page.entry)
+            server.offline.value = true
+            page.onEvent(TitleEvent.AddToList)
+            advanceUntilIdle()
+            assertEquals(ShellMessage.Text.CouldNotSave, s.message?.text)
+            assertTrue(s.message?.action is ShellMessage.Action.Retry)
+            server.offline.value = false
+            s.tapAction()
+            advanceUntilIdle()
+            assertEquals(server.entry(anime.id)?.values, s.shown.page.entry)
+            assertEquals(12, s.watched())
+            assertTrue(server.requests.isEmpty())
+            assertEquals(0, server.listDownloads)
+            assertNull(s.message)
+            shell.viewModelScope.cancel()
+            scope.cancel()
+        }
+
+    @Test
+    fun `an entry added after the tap but before admission survives Add unchanged`() =
+        test(id = FixtureAnime.notOnListAiring.id, slowWrites = true) { s ->
+            val anime = s.shown.page.anime
+            val demo = s.graph.demo
+            val values = checkNotNull(Fixtures.reference.entryFor(FixtureAnime.exactToWatch.id)).values
+            s.title.onEvent(TitleEvent.AddToList)
+            runCurrent()
+            demo.list.write(ListWrite.Save(anime, values))
+            advanceUntilIdle()
+            assertEquals(values, s.values())
+            assertEquals(values, demo.server.entry(anime.id)?.values)
+            assertEquals(1, demo.server.requests.size)
+            assertNull(s.message)
+        }
+
+    @Test
+    fun `an Add from a retained title cannot add to a replacement list but a fresh Add can`() =
+        test(id = FixtureAnime.notOnListAiring.id) { s ->
+            s.screen.cancel()
+            advanceTimeBy(STOPPED_AFTER_MILLIS)
+            s.graph.session.signOut()
+            assertEquals(Outcome.Success(Unit), s.graph.demo.reset())
+            assertEquals(Fixtures.reference.session, s.shown.session)
+
+            s.title.onEvent(TitleEvent.AddToList)
+            advanceUntilIdle()
+            assertEquals(0, s.graph.demo.server.requests.size)
+            assertNull(s.values())
+
+            val sessions = s.graph.session.observeSession()
+            val replacement = sessions.first() as Session.SignedIn
+            s.screen = showing(s.title.state)
+            s.title.state.first { it is TitleState.Shown && it.listOwner == replacement.signIn }
+            s.title.onEvent(TitleEvent.AddToList)
+            advanceUntilIdle()
+            assertEquals(ListStatus.Planned, s.values()?.status)
+        }
+
+    @Test
+    fun `episode edits from the former sign-in cannot change a replacement list`() =
+        test { s ->
+            s.screen.cancel()
+            advanceTimeBy(STOPPED_AFTER_MILLIS)
+            s.graph.session.signOut()
+            assertEquals(Outcome.Success(Unit), s.graph.demo.reset())
+            assertEquals(12, s.watched())
+            s.title.onEvent(TitleEvent.SetWatched(15))
+            s.title.onEvent(TitleEvent.StepWatched(1))
+            advanceUntilIdle()
+            assertEquals(0, s.graph.demo.server.requests.size)
+            assertEquals(12, s.values()?.watchedEpisodes)
+        }
+
+    @Test
     fun `AddToList adds the title as Planned and says so`() =
         test(id = FixtureAnime.notOnListAiring.id) { s ->
             assertNull(s.shown.page.entry)
@@ -403,12 +538,10 @@ class TitleViewModelTest {
                 s.shown.page.entry
                     ?.status,
             )
-            assertEquals(
-                ShellMessage(ShellMessage.Text.AddedToPlanned, ShellMessage.Action.Change(FixtureAnime.notOnListAiring.id)),
-                s.message,
-            )
+            val change = ShellMessage.Action.Change(FixtureAnime.notOnListAiring.id, madeIn = Fixtures.reference.session.signIn)
+            assertEquals(ShellMessage(ShellMessage.Text.AddedToPlanned, change), s.message)
             s.tapAction()
-            assertEquals(ShellMessage.Action.Change(FixtureAnime.notOnListAiring.id), s.messages.editRequest.value)
+            assertEquals(change, s.messages.editRequest.value)
             assertEquals(ListStatus.Planned, s.values()?.status)
         }
 

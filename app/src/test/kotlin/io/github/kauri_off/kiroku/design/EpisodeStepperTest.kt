@@ -233,10 +233,10 @@ class EpisodeStepperTest {
     }
 
     @Test
-    fun aPasteOfTooManyDigitsIsNotTakenNorCut() {
+    fun anOverflowingPasteIsNotTakenNorCut() {
         stepper(12, 24)
         field.performTextReplacement("123")
-        field.performTextReplacement("123456")
+        field.performTextReplacement("2147483648")
         field.assert(SemanticsMatcher.expectValue(SemanticsProperties.InputText, AnnotatedString("123")))
         field.performImeAction()
         assertEquals(listOf(123), changes)
@@ -253,7 +253,14 @@ class EpisodeStepperTest {
         assertEquals("12", episodeText(" 12 "))
         assertEquals(null, episodeText("1a-2"))
         assertEquals("99999", episodeText("99999"))
-        assertEquals(null, episodeText("123456"))
+        assertEquals("100000", episodeText("100000"))
+        assertEquals("0000100000", episodeText("0000100000"))
+        assertEquals(null, episodeText("0".repeat(10_000)))
+        assertEquals("2147483647", episodeText("2147483647"))
+        assertEquals(null, episodeText("2147483648"))
+        assertEquals(null, episodeText("12345678901"))
+        assertEquals(null, episodeText("+1"))
+        assertEquals(null, episodeText("１２"))
     }
 
     // Taps made before the count given catches up each count: with nothing typed, a button reports a step.

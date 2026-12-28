@@ -61,9 +61,8 @@ class ForceStopTapTest {
             // A try that waits for its time, as one after MAL refused.
             val tap =
                 Tap(
-                    MarkWatched(DataSource.Demo.key, AnimeId(TITLE), 2, Shown(2, 1, 2, Instant.now(), Instant.now())),
+                    MarkWatched(DataSource.Demo.key, AnimeId(TITLE), 2, Shown(2, 1, 2, Instant.now(), Instant.now()), SignInId("a")),
                     Instant.now(),
-                    SignInId("a"),
                 )
             runBlocking { MarkWatchedWork.next(application, tap, Duration.ofHours(1)).await() }
             val tries =
@@ -99,9 +98,8 @@ class ForceStopTapTest {
             TestScheduledWork.onTheSystem(application)
             val tap =
                 Tap(
-                    MarkWatched(DataSource.Demo.key, AnimeId(TITLE), 2, Shown(2, 1, 2, Instant.now(), Instant.now())),
+                    MarkWatched(DataSource.Demo.key, AnimeId(TITLE), 2, Shown(2, 1, 2, Instant.now(), Instant.now()), SignInId("a")),
                     Instant.now(),
-                    SignInId("a"),
                 )
             runBlocking { MarkWatchedWork.next(application, tap, Duration.ofHours(1)).await() }
             TestScheduledWork.died()

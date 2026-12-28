@@ -21,10 +21,17 @@ import io.github.kauri_off.kiroku.core.error.DataException
 import io.github.kauri_off.kiroku.core.error.Outcome
 import io.github.kauri_off.kiroku.core.fixtures.FixtureAnime
 import io.github.kauri_off.kiroku.core.fixtures.Fixtures
+import io.github.kauri_off.kiroku.core.list.RemoteList
+import io.github.kauri_off.kiroku.core.list.SentValues
+import io.github.kauri_off.kiroku.core.model.Anime
 import io.github.kauri_off.kiroku.core.model.AnimeId
+import io.github.kauri_off.kiroku.core.model.ListEntry
 import io.github.kauri_off.kiroku.core.model.ListField
+import io.github.kauri_off.kiroku.core.model.ListStatus
+import io.github.kauri_off.kiroku.core.model.ListValues
 import io.github.kauri_off.kiroku.core.model.PartialDate
 import io.github.kauri_off.kiroku.core.model.Session
+import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.repository.ListChange
 import io.github.kauri_off.kiroku.core.repository.ListRepository
 import io.github.kauri_off.kiroku.core.repository.ListWrite
@@ -728,6 +735,46 @@ class ShellMessagesTest {
         assertEquals(requests, graph.demo.server.requests.size)
     }
 
+    @Test
+    fun `a rejected completion gives way to Retry and a late Undo cannot step back again`() {
+        val actions = ShellViewModel(graph.list).messages
+        val title = FixtureAnime.oneShortOfTotal
+        val server = graph.demo.server
+        server.refusingWrites.value = true
+        server.writeLatency = { 1.seconds }
+        actions.write(ListWrite.MarkNextWatched(title), ::undoOf)
+        runMainLooper()
+        val undo = checkNotNull(actions.current.value)
+        assertTrue(undo.message.action is ShellMessage.Action.Undo)
+        idleFor(2.seconds)
+        server.refusingWrites.value = false
+        val retry = checkNotNull(actions.current.value)
+        assertTrue(retry.message.action is ShellMessage.Action.Retry)
+        actions.ended(undo, actionPerformed = true)
+        assertEquals(retry, actions.current.value)
+        idleFor(2.seconds)
+        assertEquals(11, server.entry(title.id)?.values?.watchedEpisodes)
+        assertEquals(1, server.requests.size)
+    }
+
+    @Test
+    fun `a queued completion whose write was cancelled is dropped even if the rollback cannot be read`() {
+        val title = FixtureAnime.oneShortOfTotal
+        val server = graph.demo.server
+        messages.post(moved)
+        server.refusingWrites.value = true
+        server.writeLatency = { 1.seconds }
+        runBlocking {
+            val values = server.entry(title.id)!!.values
+            graph.list.write(ListWrite.Save(title, values.copy(score = 8)))
+            messages.post(undoOf(checkNotNull(graph.list.write(ListWrite.MarkNextWatched(title)))))
+        }
+        runMainLooper()
+        graph.demo.store.unreadable.value = true
+        idleFor(2.seconds)
+        assertEquals(listOf(moved), shownInTurn())
+    }
+
     // W3: an Undo takes back its own step from the count as it is, so the episode a send marked since stays.
     @Test
     fun `an Undo of a +1 tapped after a send takes back its own step alone`() {
@@ -799,6 +846,228 @@ class ShellMessagesTest {
         compose.waitForIdle()
         assertNull(graph.demo.server.entry(anime.id))
         assertNull(runBlocking { graph.list.observeEntry(anime.id).first() })
+    }
+
+    @Test
+    fun `a removal behind a lost Add response stays visible through rollback and can retry once restored`() {
+        removeAfterLostAdd(queued = false)
+    }
+
+    @Test
+    fun `a queued removal behind a lost Add response survives rollback and can retry once restored`() {
+        removeAfterLostAdd(queued = true)
+    }
+
+    private fun removeAfterLostAdd(queued: Boolean) {
+        val actions = ShellViewModel(graph.list).messages
+        if (queued) actions.post(moved)
+        val title = FixtureAnime.notOnListAiring
+        val server = graph.demo.server
+        val planned = ListValues(ListStatus.Planned, 0, null, null, null)
+        runBlocking {
+            checkNotNull(graph.list.write(ListWrite.Save(title, planned, addOnly = true)))
+            checkNotNull(graph.list.write(ListWrite.Remove(title)))
+        }
+        server.reachedThrough =
+            object : RemoteList by server {
+                override suspend fun put(
+                    anime: Anime,
+                    values: SentValues?,
+                    expectedOwner: SignInId?,
+                ): Outcome<ListEntry?> {
+                    server.reachedThrough = null
+                    server.applied(anime.id, values)
+                    return Outcome.Failure(DataError.NoConnection)
+                }
+            }
+        server.failingLoads.value = true
+        runMainLooper()
+        assertNull(runBlocking { graph.list.observeEntry(title.id).first() })
+        assertEquals(planned, server.entry(title.id)?.values)
+        val posted = checkNotNull(actions.current.value)
+        if (queued) assertEquals(moved, posted.message) else assertTrue(posted.message.action is ShellMessage.Action.Retry)
+        server.failingLoads.value = false
+        val sync = scope.async { graph.list.sync() }
+        runMainLooper()
+        assertTrue(sync.isCompleted)
+        assertEquals(Outcome.Success(Unit), runBlocking { sync.await() })
+        assertEquals(posted, actions.current.value)
+        if (queued) actions.ended(posted, actionPerformed = false)
+        val retry = checkNotNull(actions.current.value)
+        assertTrue(retry.message.action is ShellMessage.Action.Retry)
+        actions.ended(retry, actionPerformed = true)
+        runMainLooper()
+        assertNull(server.entry(title.id))
+        assertEquals(2, server.requests.size)
+    }
+
+    @Test
+    fun `a removal Retry first observed after removal is already settled`() {
+        val title = FixtureAnime.notOnListAiring
+        val failure = WriteFailure(DataError.StorageError, ListWrite.Remove(title), Fixtures.reference.session.signIn)
+        compose.runOnUiThread {
+            messages.post(ShellMessage(ShellMessage.Text.CouldNotSave, ShellMessage.Action.Retry(failure.retry)))
+        }
+        runMainLooper()
+        assertNull(messages.current.value)
+    }
+
+    @Test
+    fun `a queued removal Retry cannot delete an identical re-add after a failed rollback`() {
+        removalThenReAdd(queued = true)
+    }
+
+    @Test
+    fun `a visible removal Retry cannot delete an identical re-add after a failed rollback`() {
+        removalThenReAdd(queued = false)
+    }
+
+    private fun removalThenReAdd(queued: Boolean) {
+        val shell = ShellViewModel(graph.list)
+        val actions = shell.messages
+        val server = graph.demo.server
+        val title = FixtureAnime.notOnListAiring
+        val planned = ListValues(ListStatus.Planned, 0, null, null, null)
+        val add = ListWrite.Save(title, planned, addOnly = true)
+        val remove = ListWrite.Remove(title)
+        runBlocking { graph.list.write(add) }
+        runMainLooper()
+        if (queued) compose.runOnUiThread { actions.post(moved) }
+        server.refusingWrites.value = true
+        runBlocking { checkNotNull(graph.list.write(remove)) }
+        graph.demo.store.unreadable.value = true
+        server.failingLoads.value = true
+        runMainLooper()
+        idleFor(3.seconds)
+        graph.demo.store.unreadable.value = false
+        server.failingLoads.value = false
+        server.refusingWrites.value = false
+        val posted = checkNotNull(actions.current.value)
+        if (queued) assertEquals(moved, posted.message) else assertTrue(posted.message.action is ShellMessage.Action.Retry)
+        assertNull(runBlocking { graph.list.observeEntry(title.id).first() })
+        val opened = runBlocking { graph.list.entryForEdit(title.id, Fixtures.reference.session.signIn) } as Outcome.Success
+        assertEquals(planned, opened.value?.values)
+        val removed = scope.async { graph.list.write(remove) }
+        runMainLooper()
+        assertTrue(removed.isCompleted)
+        runBlocking { checkNotNull(removed.await()) }
+        assertNull(server.entry(title.id))
+        if (!queued) assertNull(actions.current.value)
+        runBlocking { checkNotNull(graph.list.write(add)) }
+        runMainLooper()
+        val requests = server.requests.size
+        if (queued) compose.runOnUiThread { actions.ended(posted, actionPerformed = false) }
+        runMainLooper()
+        assertNull(actions.current.value)
+        if (!queued) compose.runOnUiThread { actions.ended(posted, actionPerformed = true) }
+        runMainLooper()
+        assertEquals(requests, server.requests.size)
+        assertEquals(planned, server.entry(title.id)?.values)
+    }
+
+    @Test
+    fun `a failed Add lookup after a hidden removal keeps its visible Retry`() {
+        retryAfterHiddenRemoval(queued = false)
+    }
+
+    @Test
+    fun `a failed Add lookup after a hidden removal keeps its waiting Retry`() {
+        retryAfterHiddenRemoval(queued = true)
+    }
+
+    @Test
+    fun `a failed Add lookup loses Retry once the existing membership is confirmed`() {
+        retryAfterHiddenRemoval(queued = false, restored = true)
+    }
+
+    private fun retryAfterHiddenRemoval(
+        queued: Boolean,
+        restored: Boolean = false,
+    ) {
+        val actions = shellShown().messages
+        val server = graph.demo.server
+        val before = checkNotNull(server.entry(anime.id)).values
+        runBlocking { checkNotNull(graph.list.write(ListWrite.Remove(anime))) }
+        graph.demo.store.failingWrites.value = true
+        server.failingLoads.value = true
+        runMainLooper()
+        graph.demo.store.failingWrites.value = false
+        assertNull(server.entry(anime.id))
+        assertNull(watched())
+        compose.runOnUiThread {
+            actions.ended(checkNotNull(actions.current.value), actionPerformed = false)
+            if (queued) actions.post(otherFailed)
+            actions.write(ListWrite.Save(anime, ListValues(ListStatus.Planned, 0, null, null, null), addOnly = true))
+        }
+        runMainLooper()
+        if (queued) {
+            assertEquals(otherFailed, actions.current.value?.message)
+            compose.runOnUiThread { actions.ended(checkNotNull(actions.current.value), actionPerformed = false) }
+        }
+        server.failingLoads.value = false
+        if (restored) {
+            compose.onNodeWithText("Retry").assertExists()
+            server.editOnWebsite(anime, before)
+            val sync = scope.async { graph.list.sync() }
+            runMainLooper()
+            assertTrue(sync.isCompleted)
+            assertNull(actions.current.value)
+            assertEquals(before, server.entry(anime.id)?.values)
+            assertEquals(1, server.requests.size)
+            return
+        }
+        compose.onNodeWithText("Retry").performClick()
+        runMainLooper()
+        assertEquals(ListStatus.Planned, server.entry(anime.id)?.status)
+        assertEquals(2, server.requests.size)
+        assertNull(actions.current.value)
+    }
+
+    private fun failedAdd(): ListWrite.Save {
+        val server = graph.demo.server
+        val planned = ListValues(ListStatus.Planned, 0, null, null, null)
+        val add = ListWrite.Save(FixtureAnime.notOnListAiring, planned, addOnly = true)
+        server.refusingWrites.value = true
+        runBlocking { graph.list.write(add) }
+        graph.demo.store.failingWrites.value = true
+        server.failingLoads.value = true
+        runMainLooper()
+        graph.demo.store.failingWrites.value = false
+        server.failingLoads.value = false
+        server.refusingWrites.value = false
+        assertNull(server.entry(add.anime.id))
+        assertEquals(planned, runBlocking { graph.list.observeEntry(add.anime.id).first() }?.values)
+        return add
+    }
+
+    @Test
+    fun `a failed Add left showing keeps its Retry behind another message and tapping it adds the title`() {
+        val shell = ShellViewModel(graph.list)
+        compose.runOnUiThread { shell.messages.post(moved) }
+        val add = failedAdd()
+        compose.runOnUiThread { shell.messages.ended(shell.messages.current.value!!, actionPerformed = false) }
+        runMainLooper()
+        val retry = shell.messages.current.value
+        assertTrue(retry?.message?.action is ShellMessage.Action.Retry)
+        compose.runOnUiThread { shell.messages.ended(checkNotNull(retry), actionPerformed = true) }
+        runMainLooper()
+        val added = graph.demo.server.entry(add.anime.id)
+        assertEquals(add.values, added?.values)
+        assertNull(shell.messages.current.value)
+    }
+
+    @Test
+    fun `a failed Add left showing loses its Retry once the same Planned values are confirmed`() {
+        val shell = ShellViewModel(graph.list)
+        val add = failedAdd()
+        val retry = shell.messages.current.value
+        assertTrue(retry?.message?.action is ShellMessage.Action.Retry)
+        graph.demo.server.editOnWebsite(add.anime, add.values)
+        val sync = scope.async { graph.list.sync() }
+        runMainLooper()
+        assertTrue(sync.isCompleted)
+        assertEquals(Outcome.Success(Unit), runBlocking { sync.await() })
+        assertNull(shell.messages.current.value)
     }
 
     // A message never offers a Retry that would do nothing, also when that was so before it showed.

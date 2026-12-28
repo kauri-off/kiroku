@@ -1,5 +1,7 @@
 package io.github.kauri_off.kiroku.data.recorder
 
+import io.github.kauri_off.kiroku.data.anime.edited
+import io.github.kauri_off.kiroku.data.anime.recordedJson
 import io.github.kauri_off.kiroku.data.network.AUTHORIZATION
 import io.github.kauri_off.kiroku.data.network.CLIENT_ID_HEADER
 import io.github.kauri_off.kiroku.data.network.MalFields
@@ -36,6 +38,7 @@ import kotlinx.serialization.json.long
 import mockwebserver3.MockResponse
 import mockwebserver3.SocketEffect
 import okhttp3.HttpUrl
+import okhttp3.Interceptor
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -297,6 +300,84 @@ class SignedInRecorderTest {
     }
 
     @Test
+    fun `a replacement sign-in cannot confirm an anime checked by the previous sign-in`() {
+        val session = signedIn()
+        val recorder = recorder(session)
+        val checked = recorder.checked() as Recording.Checked
+        runBlocking {
+            session.signIn(TokenGrant(ACCESS, REFRESH))
+            recorder.record(checked.title).join()
+        }
+
+        assertTrue(mal.writes.isEmpty())
+        assertEquals(Halt.AnotherAccount, (recorder.state.value as Recording.Stopped).halt)
+        assertFalse(journal.exists())
+    }
+
+    @Test
+    fun `a replacement sign-in before the first anime write leaves no removal pending`() {
+        val session = signedIn()
+        val recorder =
+            recorder(session) {
+                if (journal.exists() && mal.writes.isEmpty()) session.signIn(TokenGrant(ACCESS, REFRESH))
+            }
+
+        val result = recorder.recorded()
+
+        assertTrue(mal.writes.isEmpty())
+        assertEquals(Halt.AnotherAccount, (result as Recording.Stopped).halt)
+        assertEquals(ListAfter.Untouched, result.list)
+        assertFalse(journal.exists())
+    }
+
+    @Test
+    fun `a replacement sign-in at anime PATCH dispatch blocks the write`() {
+        val session = signedIn()
+        network.standIn =
+            Interceptor { chain ->
+                if (chain.request().method == "PATCH" && mal.writes.isEmpty()) runBlocking { session.signIn(TokenGrant(ACCESS, REFRESH)) }
+                chain.proceed(chain.request())
+            }
+
+        val result = recorder(session).recorded()
+
+        assertTrue(mal.writes.isEmpty())
+        assertEquals(Halt.AnotherAccount, (result as Recording.Stopped).halt)
+        assertFalse(journal.exists())
+    }
+
+    @Test
+    fun `a replacement sign-in at anime cleanup dispatch requires a fresh account check`() {
+        val session = signedIn()
+        var replace = true
+        network.standIn =
+            Interceptor { chain ->
+                if (chain.request().method == "DELETE" && replace) {
+                    replace = false
+                    runBlocking { session.signIn(TokenGrant(ACCESS, REFRESH)) }
+                }
+                chain.proceed(chain.request())
+            }
+        instead("score=7") { answer(429, "{}") }
+        val recorder = recorder(session)
+        assertEquals(ListAfter.Left, (recorder.recorded() as Recording.Stopped).list)
+        mal.instead = { null }
+        val before = mal.writes
+
+        runBlocking { recorder.remove().join() }
+
+        assertEquals(before, mal.writes)
+        assertEquals(Recording.Leftover(title, ListAfter.Left, Halt.AnotherAccount), recorder.state.value)
+        assertTrue(journal.exists())
+        mal.asked.clear()
+        runBlocking { recorder.remove().join() }
+        assertEquals("GET /v2/users/@me?fields=id", mal.asked.first())
+        assertEquals(listOf("DELETE $change"), mal.writes)
+        assertEquals(Recording.Leftover(title, ListAfter.Removed, null), recorder.state.value)
+        assertFalse(journal.exists())
+    }
+
+    @Test
     fun `the title is on the disk before the first write, and without it nothing is written`() {
         val journals = mutableListOf<String?>()
         mal.arrived =
@@ -449,6 +530,57 @@ class SignedInRecorderTest {
         assertTrue(mal.asked.last().endsWith("score=7"))
     }
 
+    private fun invalidUsers(): List<MockResponse> {
+        val user = """{"id":$USER_ID}"""
+        return listOf(
+            answer(200, """{"id":null}"""),
+            answer(200, """{"id":0}"""),
+            answer(200, """{"id":-1}"""),
+            answer(200, """{"id":true}"""),
+            answer(200, """{"id":1.5}"""),
+            answer(200, """{"id":1e2}"""),
+            answer(200, """{"id":9223372036854775808}"""),
+            answer(200, """{"id":"$USER_ID"}"""),
+            answer(200, """{"id":1,"\u0069d":$USER_ID}"""),
+            answer(200, """{"id":$USER_ID,"error":"invalid_token"}"""),
+            answer(200, user, "text/html"),
+            answer(200, user).newBuilder().addHeader("Content-Type", "application/json").build(),
+        )
+    }
+
+    @Test
+    fun `an ambiguous profile cannot start a mutation`() {
+        val recorder = recorder(signedIn())
+        for (invalid in invalidUsers()) {
+            instead("users/@me?") { invalid }
+            val end = recorder.recorded()
+            assertTrue(mal.writes.isEmpty())
+            assertFalse(journal.exists())
+            assertEquals("profile", (end as Recording.Stopped).at)
+            assertEquals(ListAfter.Untouched, end.list)
+        }
+    }
+
+    @Test
+    fun `recovery preserves the journal until a single valid account id matches`() {
+        instead("score=7") { answer(429, "{}") }
+        val session = signedIn()
+        recorder(session).recorded()
+        val pending = journal.readText()
+        mal.asked.clear()
+        for (invalid in invalidUsers()) {
+            instead("users/@me?") { invalid }
+            val end = recorder(session).state.value
+            assertTrue(mal.writes.isEmpty())
+            assertEquals(pending, journal.readText())
+            assertEquals(ListAfter.Left, (end as Recording.Leftover).list)
+        }
+        mal.instead = { null }
+        assertEquals(Recording.Leftover(title, ListAfter.Removed, null), recorder(session).state.value)
+        assertFalse(journal.exists())
+        assertEquals(listOf("DELETE $change"), mal.writes)
+    }
+
     @Test
     fun `the list of another user than the one the recording was made as is not touched`() {
         instead("score=7") { answer(429, "{}") }
@@ -539,6 +671,226 @@ class SignedInRecorderTest {
         assertEquals(Recording.Recorded(title, SignedInAnswers.size, files.recorded, ListAfter.Same), end)
         val whole = mal.asked.filter { "animelist?nsfw=true" in it }.map { it.substringAfter("&offset=") }
         assertEquals(listOf("0", "15", "30", "0", "15", "30"), whole)
+    }
+
+    private fun countPages(vararg pages: MockResponse) {
+        val remaining = ArrayDeque(pages.toList())
+        mal.instead = { request ->
+            val url = request.url
+            val count = url.encodedPath == "/v2/users/@me/animelist" && url.queryParameter("fields") == null
+            if (count) remaining.removeFirstOrNull() else null
+        }
+    }
+
+    private fun SignedInRecorder.rejectCount(vararg pages: MockResponse) {
+        mal.asked.clear()
+        countPages(*pages)
+        val end = recorded()
+        assertTrue(mal.writes.isEmpty())
+        assertFalse(journal.exists())
+        assertEquals(pages.size, mal.asked.count { "animelist?nsfw=true" in it })
+        assertEquals("count", (end as Recording.Stopped).at)
+        assertEquals(Halt.Unexpected(200), end.halt)
+        assertEquals(ListAfter.Untouched, end.list)
+    }
+
+    @Test
+    fun `anime count cannot skip a middle page and mutate an existing title`() {
+        val id = 62584L
+        mal.titles += id to PlantedMal.Title("On the middle page", 12)
+        val recorder = recorder(signedIn())
+        val checked = recorder.checked(id) as Recording.Checked
+        mal.addedElsewhere(id)
+        mal.tellsTheEntry = false
+        countPages(answer(200, RecordedAnswers.named("list_public_1").body), answer(200, RecordedAnswers.named("list_public_3").body))
+
+        runBlocking { recorder.record(checked.title).join() }
+
+        assertTrue(id in mal.onTheList())
+        assertTrue(mal.writes.isEmpty())
+        assertFalse(journal.exists())
+        val end = recorder.state.value as Recording.Stopped
+        assertEquals("count", end.at)
+        assertEquals(ListAfter.Untouched, end.list)
+    }
+
+    @Test
+    fun `a title added after counting and visible only in the captured list is never touched`() {
+        mal.tellsTheEntry = false
+        mal.arrived = { if ("sort=anime_title" in it && "offset=0" in it) mal.addedElsewhere(TITLE) }
+
+        val end = recorder(signedIn()).recorded()
+
+        assertTrue(mal.writes.isEmpty())
+        assertEquals(PlantedMal.PERSONAL_ENTRY, mal.onTheList()[TITLE])
+        assertFalse(journal.parentFile!!.exists())
+        assertEquals(Halt.OnTheList, (end as Recording.Stopped).halt)
+        assertEquals(ListAfter.Untouched, end.list)
+    }
+
+    @Test
+    fun `a different membership on the last captured page cannot authorize a write`() {
+        mal.arrived = {
+            if ("sort=anime_title" in it && "offset=28" in it) {
+                mal.listHides = setOf(140L)
+                mal.addedElsewhere(141L)
+            }
+        }
+
+        val end = recorder(signedIn()).recorded()
+
+        assertTrue(mal.writes.isEmpty())
+        assertFalse(journal.exists())
+        assertEquals(ListAfter.Untouched, (end as Recording.Stopped).list)
+    }
+
+    @Test
+    fun `an ambiguous captured page cannot authorize a write`() {
+        val recorder = recorder(signedIn())
+        mal.listHides = listBefore.keys - 101L
+        val page = """{"data":[{"node":{"id":101}}],"paging":{}}"""
+        val replies =
+            listOf(
+                answer(200, page, "text/html"),
+                answer(200, page.replaceFirst("{", """{"data":[],""")),
+                answer(200, page.replace("101", """$TITLE,"id":101""")),
+                answer(200, page.replace("101", "\"101\"")),
+                answer(200, page.replace("101", "101e0")),
+                answer(200, page.replace("101", "null")),
+                answer(200, page.replaceFirst("{", """{"error":"bad_request",""")),
+                answer(200, pagingBody(count = 0)),
+                answer(200, withPaging(page, null)),
+                answer(200, page.replace("{}", """{"next":"https://example.invalid/?offset=1"}""")),
+            )
+        for (invalid in replies) {
+            instead("sort=anime_title&limit=1&offset=0") { invalid }
+            val end = recorder.recorded()
+            assertTrue(mal.writes.isEmpty())
+            assertFalse(journal.exists())
+            assertEquals(ListAfter.Untouched, (end as Recording.Stopped).list)
+        }
+    }
+
+    @Test
+    fun `a duplicate across captured pages cannot replace a counted title`() {
+        mal.listHides = listBefore.keys - setOf(101L, 102L)
+        instead("sort=anime_title&limit=1&offset=1") {
+            answer(200, """{"data":[{"node":{"id":101}}],"paging":{}}""")
+        }
+        val end = recorder(signedIn()).recorded()
+        assertTrue(mal.writes.isEmpty())
+        assertFalse(journal.exists())
+        assertEquals("own_list_2", (end as Recording.Stopped).at)
+        assertEquals(ListAfter.Untouched, end.list)
+    }
+
+    @Test
+    fun `a single entry permits both trailing empty captures`() {
+        mal.listHides = listBefore.keys - 101L
+        val end = recorder(signedIn()).recorded()
+        assertEquals(Recording.Recorded(title, SignedInAnswers.size, files.recorded, ListAfter.Same), end)
+        assertEquals(allWrites, mal.writes)
+    }
+
+    @Test
+    fun `the final title check requires unambiguous absence for the checked id`() {
+        val recorder = recorder(signedIn())
+        val checked = recorder.checked() as Recording.Checked
+        val body = mal.bodies.single()
+        val replies =
+            listOf(
+                answer(200, body, "text/plain"),
+                answer(200, body.replaceFirst("{", """{"id":6,""")),
+                answer(200, body.replaceFirst("{", """{"my_list_status":{"score":9},"my_list_status":null,""")),
+                answer(200, body.replaceFirst("{", """{"error":"bad_request",""")),
+                answer(200, body.replace("\"id\":$TITLE", "\"id\":${TITLE}e0")),
+                answer(200, body.replace("\"num_episodes\":12", "\"num_episodes\":4294967308")),
+            )
+        for (invalid in replies) {
+            instead("GET /v2/anime/$TITLE?") { invalid }
+            runBlocking { recorder.record(checked.title).join() }
+            assertTrue(mal.writes.isEmpty())
+            assertFalse(journal.exists())
+            assertEquals(ListAfter.Untouched, (recorder.state.value as Recording.Stopped).list)
+            mal.instead = { null }
+            assertEquals(checked, recorder.checked())
+        }
+    }
+
+    @Test
+    fun `anime count accepts an empty first and only page`() {
+        mal.listHides = listBefore.keys
+        val end = recorder(signedIn()).recorded()
+        assertEquals(Recording.Recorded(title, SignedInAnswers.size, files.recorded, ListAfter.Same), end)
+        assertEquals(allWrites, mal.writes)
+    }
+
+    @Test
+    fun `anime count rejects skips repeated offsets and ambiguous links before following them`() {
+        val recorder = recorder(signedIn())
+        for (offset in listOf("20", "10&offset=20", "0", "9", "2147483648")) {
+            recorder.rejectCount(answer(200, pagingBody("https://example.invalid/?offset=$offset")))
+        }
+        recorder.rejectCount(answer(200, pagingBody("https://example.invalid/?offset=1", count = 0)))
+    }
+
+    @Test
+    fun `anime count rejects an empty continuation or a row repeated across pages`() {
+        val recorder = recorder(signedIn())
+        val first = answer(200, RecordedAnswers.named("list_public_1").body)
+        recorder.rejectCount(first, answer(200, pagingBody(count = 0)))
+        recorder.rejectCount(first, answer(200, pagingBody(count = 1)))
+    }
+
+    @Test
+    fun `anime count needs an unambiguous successful list envelope`() {
+        val recorder = recorder(signedIn())
+        val empty = pagingBody(count = 0)
+        val error = recordedJson("title_unknown").getValue("error")
+        val invalid =
+            listOf(
+                withPaging(empty, null),
+                withPaging(empty, JsonNull),
+                withPaging(empty, JsonArray(emptyList())),
+                recordedJson("list_public_1").edited(listOf("data")).toString(),
+                empty.replaceFirst("{", """{"error":$error,"""),
+                empty.replaceFirst("{", """{"data":[],"""),
+                empty.replaceFirst("{", """{"paging":{},"""),
+                "",
+            )
+        for (body in invalid) recorder.rejectCount(answer(200, body))
+        recorder.rejectCount(answer(200, empty, "text/html"))
+    }
+
+    @Test
+    fun `anime count requires unique positive integer title ids`() {
+        val recorder = recorder(signedIn())
+        val page = Json.parseToJsonElement(pagingBody(count = 2)).jsonObject
+        val second = page.getValue("data").jsonArray[1].jsonObject
+        val secondId = second.getValue("node").jsonObject.getValue("id")
+        for (invalid in listOf("0", "-1", "1e2", "1.5", "18446744073709551616", "null", "$secondId", "\"1\"")) {
+            val body = page.edited(listOf("data", "0", "node", "id"), Json.parseToJsonElement(invalid))
+            recorder.rejectCount(answer(200, body.toString()))
+        }
+    }
+
+    @Test
+    fun `anime count rejects a terminal page larger than requested`() {
+        val page = Json.parseToJsonElement(pagingBody(count = 1)).jsonObject
+        val row = page.getValue("data").jsonArray[0].jsonObject
+        val oversized = JsonArray(List(1001) { row.edited(listOf("node", "id"), JsonPrimitive(it + 100)) })
+        recorder(signedIn()).rejectCount(answer(200, page.edited(listOf("data"), oversized).toString()))
+    }
+
+    @Test
+    fun `anime count stops at the page bound without authorizing a mutation`() {
+        mal.largestPage = 1
+        for (id in 201L..211L) mal.addedElsewhere(id)
+        val end = recorder(signedIn()).recorded() as Recording.Stopped
+        assertEquals("count", end.at)
+        assertEquals(50, mal.asked.count { "animelist?nsfw=true" in it })
+        assertTrue(mal.writes.isEmpty())
+        assertFalse(journal.exists())
     }
 
     @Test
@@ -638,6 +990,10 @@ class SignedInRecorderTest {
         assertEquals(Recording.Leftover(title, ListAfter.Left, Halt.Unexpected(200)), recorder(session).state.value)
         instead(readBack) { answer(200, """{"id":6,"num_episodes":12}""") }
         assertEquals(Recording.Leftover(title, ListAfter.Left, Halt.Unexpected(200)), recorder(session).state.value)
+        instead(readBack) { answer(200, """{"id":6,"id":$TITLE}""") }
+        assertEquals(Recording.Leftover(title, ListAfter.Left, Halt.Unexpected(200)), recorder(session).state.value)
+        instead(readBack) { answer(404, PlantedMal.NOT_FOUND, "text/html") }
+        assertEquals(Recording.Leftover(title, ListAfter.Left, Halt.Unexpected(404)), recorder(session).state.value)
         instead(readBack) { answer(404, "<html>Not found</html>", "text/html") }
         assertEquals(Recording.Leftover(title, ListAfter.Left, Halt.Unexpected(404)), recorder(session).state.value)
 

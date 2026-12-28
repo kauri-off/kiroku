@@ -14,6 +14,7 @@ import io.github.kauri_off.kiroku.core.model.ListValues
 import io.github.kauri_off.kiroku.core.model.MediaType
 import io.github.kauri_off.kiroku.core.model.RelatedAnime
 import io.github.kauri_off.kiroku.core.model.Session
+import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.model.TitleLanguage
 import io.github.kauri_off.kiroku.core.model.relatedStrip
 import io.github.kauri_off.kiroku.core.model.sequelChain
@@ -47,6 +48,7 @@ sealed interface TitleState {
         // The walk along the chain of sequels has run for a second and goes on.
         val chainLoading: Boolean = false,
         val coverOpen: Boolean = false,
+        val listOwner: SignInId? = null,
     ) : TitleState
 }
 

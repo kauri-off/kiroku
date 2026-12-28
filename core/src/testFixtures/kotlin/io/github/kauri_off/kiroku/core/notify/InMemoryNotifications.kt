@@ -73,6 +73,7 @@ class InMemoryShownNotifications : ShownNotifications {
     data class Post(
         val anime: Anime,
         val notification: Shown,
+        val owner: SignInId,
         val alert: Boolean,
     ) {
         val announcement: Announcement get() = Announcement(anime, notification.episode, notification.toWatch, notification.marks)
@@ -90,14 +91,16 @@ class InMemoryShownNotifications : ShownNotifications {
     @Volatile
     var blocked = false
 
-    override suspend fun shown(): Map<AnimeId, Shown> = showing.value.mapValues { it.value.notification }
+    override suspend fun posted(): Map<AnimeId, PostedNotification> =
+        showing.value.mapValues { (_, post) -> PostedNotification(post.notification, post.owner, hasAction = true) }
 
     override suspend fun post(
         anime: Anime,
         notification: Shown,
+        owner: SignInId,
         alert: Boolean,
     ): Boolean {
-        val post = Post(anime, notification, alert)
+        val post = Post(anime, notification, owner, alert)
         posts += post
         if (blocked) return false
         showing.update { it + (anime.id to post) }

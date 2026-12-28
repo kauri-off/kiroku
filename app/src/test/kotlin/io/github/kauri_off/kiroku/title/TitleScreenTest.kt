@@ -9,6 +9,7 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollToNodeAction
@@ -213,6 +214,23 @@ class TitleScreenTest {
         show(TitleFixtures.of(unknownTotal, entry.copy(anime = unknownTotal, values = entry.values.copy(score = null)), airing = null))
         compose.onNodeWithText("Watched 12").assertIsDisplayed()
         compose.onNodeWithText("Your score", substring = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun signedOutAddRequestsSignIn() {
+        show(TitleFixtures.of(FixtureAnime.notOnListAiring, session = Session.SignedOut))
+        sends(TitleEvent.SignIn) { compose.onNodeWithText("Add to list").performClick() }
+    }
+
+    @Test
+    fun listControlsWaitForOwnedMembershipAndExpiredAddLeavesSignInToTheBanner() {
+        show(TitleFixtures.of(FixtureAnime.notOnListAiring).copy(listOwner = null))
+        compose.onNodeWithText("Add to list").assertIsNotEnabled()
+        show(TitleFixtures.of(FixtureAnime.exactToWatch).copy(listOwner = null))
+        compose.onNodeWithText("Watching").assertIsNotEnabled()
+        show(TitleFixtures.of(FixtureAnime.notOnListAiring, session = Fixtures.reference.expired))
+        compose.onNodeWithText("Add to list").assertIsNotEnabled()
+        sends(TitleEvent.SignIn) { compose.onNodeWithText("Sign in").performClick() }
     }
 
     @Test

@@ -40,6 +40,7 @@ import io.github.kauri_off.kiroku.core.repository.MangaCatalogue
 import io.github.kauri_off.kiroku.core.repository.MangaListReader
 import io.github.kauri_off.kiroku.core.repository.MangaRepository
 import io.github.kauri_off.kiroku.core.repository.NoRecentTitles
+import io.github.kauri_off.kiroku.core.repository.OwnedEntries
 import io.github.kauri_off.kiroku.core.repository.Page
 import io.github.kauri_off.kiroku.core.repository.Ranked
 import io.github.kauri_off.kiroku.core.repository.RecentTitleScope
@@ -84,6 +85,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -280,7 +282,11 @@ class ListPosterStartupTest {
                 override val anime = TestGraph.over(scope).apply { readsHeld = true }.anime
                 override val list =
                     object : ListRepository by base.list {
-                        override fun observeEntries() = flowOf(Fixtures.reference.entries.filter { it.anime.id == rankedAnime.id })
+                        private val rows = Fixtures.reference.entries.filter { it.anime.id == rankedAnime.id }
+
+                        override fun observeEntries() = flowOf(rows)
+
+                        override fun observeOwnedEntries() = sessions.map { OwnedEntries(it.owner, rows) }
                     }
             }
         val entry = Fixtures.reference.entries.single { it.anime.id == title.id }
@@ -546,6 +552,10 @@ class ListPosterStartupTest {
                     object : SessionRepository by graph.session {
                         override fun observeSession() = flow { emit(next.await()) }
                     }
+                override val list =
+                    object : ListRepository by graph.list {
+                        override fun observeOwnedEntries() = observeEntries().map { OwnedEntries(next.await().owner, it) }
+                    }
             }
         requests.clear()
         recreate(restored)
@@ -643,6 +653,8 @@ class ListPosterStartupTest {
             override val list =
                 object : ListRepository by demo.list {
                     override fun observeEntries() = flowOf(Fixtures.reference.entries.filter { it.anime.id == title.id })
+
+                    override fun observeOwnedEntries() = observeEntries().map { OwnedEntries(Fixtures.reference.session.signIn, it) }
 
                     override fun observeSyncedAt() = flowOf(demo.clock.instant())
                 }

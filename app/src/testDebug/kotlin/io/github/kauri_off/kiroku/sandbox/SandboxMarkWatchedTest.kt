@@ -1,13 +1,19 @@
 package io.github.kauri_off.kiroku.sandbox
 
+import android.app.Application
 import android.app.Notification
 import android.app.NotificationManager
 import android.os.Looper
+import androidx.work.ListenableWorker
+import androidx.work.OneTimeWorkRequest
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.await
+import androidx.work.testing.TestListenableWorkerBuilder
 import io.github.kauri_off.kiroku.core.error.DataError
+import io.github.kauri_off.kiroku.core.error.DataException
 import io.github.kauri_off.kiroku.core.error.Outcome
+import io.github.kauri_off.kiroku.core.model.Anime
 import io.github.kauri_off.kiroku.core.model.AnimeId
 import io.github.kauri_off.kiroku.core.model.ListEntry
 import io.github.kauri_off.kiroku.core.model.ListStatus
@@ -23,20 +29,30 @@ import io.github.kauri_off.kiroku.data.network.Device
 import io.github.kauri_off.kiroku.data.sandbox.SandboxAiring
 import io.github.kauri_off.kiroku.data.sandbox.SandboxMal
 import io.github.kauri_off.kiroku.notify.EpisodeNotifications
+import io.github.kauri_off.kiroku.notify.HeldRuns
+import io.github.kauri_off.kiroku.notify.HeldRunsOwner
 import io.github.kauri_off.kiroku.notify.MarkWatched
+import io.github.kauri_off.kiroku.notify.MarkWatchedReceiver
 import io.github.kauri_off.kiroku.notify.MarkWatchedTries
 import io.github.kauri_off.kiroku.notify.MarkWatchedWork
+import io.github.kauri_off.kiroku.notify.MarkWatchedWorker
+import io.github.kauri_off.kiroku.notify.NotSavedNotice
 import io.github.kauri_off.kiroku.notify.PeriodicWork
 import io.github.kauri_off.kiroku.notify.PeriodicWorker
 import io.github.kauri_off.kiroku.notify.Tap
 import io.github.kauri_off.kiroku.notify.TestScheduledWork
 import io.github.kauri_off.kiroku.notify.Tried
+import io.github.kauri_off.kiroku.notify.markWatched
 import io.github.kauri_off.kiroku.scenario.Scenario
 import io.github.kauri_off.kiroku.scenario.WriteFault
 import io.github.kauri_off.kiroku.wiring.AppEnds
 import io.github.kauri_off.kiroku.wiring.KeysInMemory
+import io.github.kauri_off.kiroku.wiring.ListWork
 import io.github.kauri_off.kiroku.wiring.LiveParts
+import io.github.kauri_off.kiroku.wiring.WithoutScreen
+import io.github.kauri_off.kiroku.wiring.WithoutScreenOwner
 import io.github.kauri_off.kiroku.wiring.applicationScope
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -51,6 +67,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -59,12 +76,15 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
 import java.io.File
 import java.net.URI
 import java.time.Clock
 import java.time.Duration
 import java.time.Instant
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 // "Mark watched" from a notification on the sandbox (N9): each try of a tap as its scheduled work makes it, in one process
@@ -156,14 +176,15 @@ class SandboxMarkWatchedTest {
         tappedAt: Instant = now(),
         tried: Int = 0,
         madeIn: SignInId? = null,
-    ): Tried = waited { tries().attempt(markOf(title, episode), tappedAt, tried, madeIn ?: signIn()) }
+    ): Tried = waited { tries().attempt(markOf(title, episode, madeIn ?: signIn()), tappedAt, tried) }
 
     // The action of [title]'s notification as it is shown, or as one for [episode] would be.
     private fun markOf(
         title: AnimeId,
         episode: Int,
+        owner: SignInId,
         source: String = SOURCE,
-    ) = MarkWatched(source, title, episode, shown()[title] ?: Shown(episode, null, episode, now(), now()))
+    ) = MarkWatched(source, title, episode, shown()[title] ?: Shown(episode, null, episode, now(), now()), owner)
 
     private fun SandboxGraph.watching(): ListEntry =
         waited { list.observeEntries().first() }.first { it.status == ListStatus.Watching && it.anime.id != soon }
@@ -326,18 +347,86 @@ class SandboxMarkWatchedTest {
         assertEquals(next, graph.watchedAtMal(title.anime.id))
     }
 
+    private fun worker(request: OneTimeWorkRequest): MarkWatchedWorker =
+        TestListenableWorkerBuilder
+            .from(context, MarkWatchedWorker::class.java)
+            .setInputData(request.workSpec.input)
+            .build()
+
     @Test
-    fun `tokens that are due are renewed before the write`() {
-        val graph = ready()
-        val title = graph.watching()
-        time.ahead = DUE
+    @Config(application = SandboxWorkerApplication::class)
+    fun `scheduled work survives a process restart and renewal of the same sign-in before the write`() {
+        val first = announced()
+        val action = posted(soon)!!.actions.single().actionIntent
+        val owner = first.signIn()
+        time.ahead += DUE
+        val mark = checkNotNull(shadowOf(action).savedIntent.markWatched())
+        assertEquals(owner, mark.owner)
+        assertEquals(soon, mark.title)
+        assertTrue(waited { first.tries().accepts(mark) })
+        val request = MarkWatchedWork.tryOf(Tap(mark, Instant.now()), Duration.ZERO)
+        val graph = started()
+        (context as SandboxWorkerApplication).withoutScreen = graph.withoutScreen
         val before = graph.asked()
 
-        assertEquals(Tried.Saved, graph.tried(title.anime.id, title.values.watchedEpisodes + 1))
+        assertEquals(ListenableWorker.Result.success(), waited { worker(request).doWork() })
 
         val sent = graph.requests(before)
         assertEquals(TOKEN, sent.first())
-        assertEquals(listOf(PATCH + ENTRY.format(title.anime.id.value)), sent.filter { it.startsWith(PATCH) })
+        assertEquals(listOf(PATCH + ENTRY.format(soon.value)), sent.filter { it.startsWith(PATCH) })
+        assertEquals(owner, graph.signIn())
+    }
+
+    @Test
+    fun `a restart before sign-out is written cannot revive the session or its posted action`() {
+        val first = announced()
+        val mark = checkNotNull(shadowOf(posted(soon)!!.actions.single().actionIntent).savedIntent.markWatched())
+        assertEquals(first.signIn(), mark.owner)
+        val active = started()
+        assertTrue(waited { active.tries().accepts(mark) })
+        val tokens = File(context.noBackupFilesDir, "$SOURCE.tokens")
+        val scratch = File(tokens.path + ".tmp")
+        check(scratch.mkdir())
+        File(scratch, "held").writeText("fixture")
+        waited { active.session.signOut() }
+        assertEquals(Session.SignedOut, waited { active.withoutScreen.session() })
+        ended()
+        assertTrue(tokens.length() > 37)
+
+        val restarted = started()
+        val sync = waited { restarted.withoutScreen.syncList() }
+        val tried = waited { restarted.tries().attempt(mark, now(), 0) }
+        assertEquals(emptyList<String>(), restarted.requests(0))
+        assertEquals(ListWork.SignedOut, sync)
+        assertEquals(Tried.Dropped, tried)
+        assertFalse(waited { restarted.tries().accepts(mark) })
+        assertEquals(Session.SignedOut, waited { restarted.session.observeSession().first() })
+        assertEquals(emptyList<Any>(), ours())
+        assertEquals(listOf("SessionFailure", "SessionFailure"), unexpected.map { it.javaClass.simpleName })
+        unexpected.clear()
+
+        check(scratch.deleteRecursively())
+        waited { restarted.writeOwed() }
+        assertEquals(37L, tokens.length())
+        restarted.signedIn()
+        assertFalse(waited { restarted.tries().accepts(mark) })
+        assertEquals(Outcome.Success(Unit), waited { restarted.list.sync() })
+    }
+
+    @Test
+    fun `an expired sign-in retains the action but sends no write and shows the failure`() {
+        val graph = announced()
+        val mark = checkNotNull(shadowOf(posted(soon)!!.actions.single().actionIntent).savedIntent.markWatched())
+        graph.scenarios.set(Scenario(sessionExpired = true))
+        waited { graph.list.sync() }
+        assertEquals(Session.Expired(mark.owner), waited { graph.session.observeSession().first() })
+        val before = graph.asked()
+
+        assertTrue(waited { graph.tries().accepts(mark) })
+        assertEquals(Tried.NotSaved, waited { graph.tries().attempt(mark, now(), 0) })
+
+        assertEquals(emptyList<String>(), graph.requests(before))
+        assertEquals(COULD_NOT_SAVE.format(mark.episode), posted(soon)?.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString())
     }
 
     // The process dies after the tap was taken and before MAL answers: the work's next run, in a new process, sends it once.
@@ -351,7 +440,7 @@ class SandboxMarkWatchedTest {
             val before = graph.asked()
             graph.sandbox.mal.delayMillis = ANSWER_TAKES
             val awaited = if (answered) PATCH else GET
-            val trying = graph.tryingAside(markOf(title.anime.id, watched + 1))
+            val trying = graph.tryingAside(markOf(title.anime.id, watched + 1, graph.signIn()))
             waited { while (graph.requests(before).none { it.startsWith(awaited) }) delay(POLL) }
             // The process dies: its try first, then the rest of it.
             waited { trying.cancelAndJoin() }
@@ -371,8 +460,7 @@ class SandboxMarkWatchedTest {
     // A try in a thread of its own, as scheduled work makes it, which the test can end as the process's death would.
     private fun SandboxGraph.tryingAside(mark: MarkWatched): Job {
         val trying = Job()
-        val madeIn = signIn()
-        thread { runBlocking(trying) { tries().attempt(mark, now(), 0, madeIn) } }
+        thread { runBlocking(trying) { tries().attempt(mark, now(), 0) } }
         return trying
     }
 
@@ -406,7 +494,7 @@ class SandboxMarkWatchedTest {
         val before = graph.asked()
 
         val tried =
-            waited { graph.tries().attempt(markOf(title.anime.id, title.values.watchedEpisodes + 1, "account"), now(), 0, graph.signIn()) }
+            waited { graph.tries().attempt(markOf(title.anime.id, title.values.watchedEpisodes + 1, graph.signIn(), "account"), now(), 0) }
 
         assertEquals(Tried.Dropped, tried)
         assertEquals(emptyList<String>(), graph.requests(before))
@@ -420,6 +508,101 @@ class SandboxMarkWatchedTest {
             it.tag?.contains(":$SOURCE") == true
         }
 
+    @Test
+    @Config(application = SandboxWorkerApplication::class)
+    fun `a receiver admitted before sign-out cannot put work back after cancellation and before publication`() {
+        val graph = announced()
+        val app = context as SandboxWorkerApplication
+        val admitted = CompletableDeferred<Session>()
+        val resume = CompletableDeferred<Unit>()
+        app.withoutScreen =
+            object : WithoutScreen by graph.withoutScreen {
+                override suspend fun session(): Session =
+                    graph.withoutScreen.session().also {
+                        admitted.complete(it)
+                        resume.await()
+                    }
+            }
+        val cancelling = AtomicBoolean()
+        TestScheduledWork.install(app) { task ->
+            val cancel = cancelling.getAndSet(false)
+            task.run()
+            if (cancel) resume.complete(Unit)
+        }
+        val owner = graph.signIn()
+        val action = posted(soon)!!.actions.single().actionIntent
+        action.send()
+        shadowOf(Looper.getMainLooper()).idle()
+        val receiver =
+            shadowOf(app)
+                .registeredReceivers
+                .map { it.broadcastReceiver }
+                .filterIsInstance<MarkWatchedReceiver>()
+                .single()
+        val finished = shadowOf(shadowOf(receiver).originalPendingResult).future
+        assertEquals(Session.SignedIn(owner), waited { admitted.await() })
+
+        cancelling.set(true)
+        waited { graph.session.signOut() }
+        assertTrue(resume.isCompleted)
+        finished.get(WAIT, TimeUnit.MILLISECONDS)
+
+        assertEquals(Session.SignedOut, waited { graph.withoutScreen.session() })
+        assertEquals(emptyList<Any>(), WorkManager.getInstance(app).getWorkInfosByTag(MarkWatchedWork.sourceTag(SOURCE)).get())
+        assertEquals(emptyList<Any>(), ours())
+    }
+
+    @Test
+    fun `a failure ready to post cannot bring back the episode and summary withdrawn at sign-out`() {
+        val graph = announced()
+        val action = posted(soon)!!.actions.single().actionIntent
+        val mark = checkNotNull(shadowOf(action).savedIntent.markWatched())
+        val notice = checkNotNull(graph.withoutScreen.notSaved)
+        val delayed =
+            object : NotSavedNotice by notice {
+                override suspend fun couldNotSave(
+                    mark: MarkWatched,
+                    anime: Anime?,
+                ): Boolean {
+                    assertEquals(soon, anime?.id)
+                    graph.session.signOut()
+                    assertEquals(emptyList<Any>(), ours())
+                    return notice.couldNotSave(mark, anime)
+                }
+            }
+        val work =
+            object : WithoutScreen by graph.withoutScreen {
+                override val notSaved = delayed
+            }
+
+        waited { MarkWatchedTries(work, graph.clock, unexpected::add).gaveUp(mark) }
+
+        assertEquals(Session.SignedOut, waited { graph.withoutScreen.session() })
+        assertEquals(emptyList<Any>(), ours())
+    }
+
+    @Test
+    @Config(application = SandboxWorkerApplication::class)
+    fun `a failed read cannot queue a retry after sign-out`() {
+        TestScheduledWork.install(context)
+        val graph = announced()
+        val mark = checkNotNull(shadowOf(posted(soon)!!.actions.single().actionIntent).savedIntent.markWatched())
+        (context as SandboxWorkerApplication).withoutScreen =
+            object : WithoutScreen by graph.withoutScreen {
+                override suspend fun titleOnList(id: AnimeId): Nothing {
+                    graph.session.signOut()
+                    throw DataException(DataError.StorageError)
+                }
+            }
+
+        val request = MarkWatchedWork.tryOf(Tap(mark, Instant.now()), Duration.ZERO)
+        assertEquals(ListenableWorker.Result.success(), waited { worker(request).doWork() })
+
+        assertEquals(Session.SignedOut, waited { graph.withoutScreen.session() })
+        assertEquals(emptyList<Any>(), WorkManager.getInstance(context).getWorkInfosByTag(MarkWatchedWork.sourceTag(SOURCE)).get())
+        assertEquals(emptyList<Any>(), ours())
+    }
+
     // S9: a sign-out takes the user's taps with it.
     @Test
     fun `a tap waiting at a sign-out ends with it, sends and shows nothing, and leaves no work`() {
@@ -428,7 +611,7 @@ class SandboxMarkWatchedTest {
         val next = graph.entry(soon).values.watchedEpisodes + 1
         val madeIn = graph.signIn()
         graph.scenarios.set(Scenario(offline = true))
-        val tap = Tap(markOf(soon, next), now(), madeIn)
+        val tap = Tap(markOf(soon, next, madeIn), now())
         waited { MarkWatchedWork.tapped(context, tap).forEach { it.await() } }
         assertTrue(graph.tried(soon, next, madeIn = madeIn) is Tried.Again)
         assertEquals(
@@ -455,7 +638,7 @@ class SandboxMarkWatchedTest {
         }
         // A try that a failed cancel would have left finds nobody signed in.
         assertEquals(Tried.Dropped, graph.tried(soon, next, madeIn = madeIn))
-        waited { graph.tries().gaveUp(tap.mark, madeIn) }
+        waited { graph.tries().gaveUp(tap.mark) }
         assertEquals(emptyList<String>(), graph.writes(before))
         assertEquals(emptyList<Any>(), ours())
     }
@@ -480,13 +663,13 @@ class SandboxMarkWatchedTest {
             val graph = announced()
             val title = graph.entry(soon)
             val announced = shown().getValue(soon)
-            val mark = markOf(soon, title.values.watchedEpisodes + 2)
+            val mark = markOf(soon, title.values.watchedEpisodes + 2, graph.signIn())
             context
                 .getSystemService(
                     NotificationManager::class.java,
                 ).cancel(EpisodeNotifications.tag(SOURCE, soon), EpisodeNotifications.EPISODE_ID)
 
-            assertEquals(Tried.NotSaved, waited { graph.tries().attempt(mark, now(), 0, graph.signIn()) })
+            assertEquals(Tried.NotSaved, waited { graph.tries().attempt(mark, now(), 0) })
             assertEquals(COULD_NOT_SAVE.format(mark.episode), posted(soon)?.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString())
             assertEquals(announced, shown().getValue(soon))
 
@@ -526,4 +709,12 @@ class SandboxMarkWatchedTest {
         // The age at which tokens are renewed, and a little more.
         val DUE: Duration = Duration.ofDays(7).plusHours(1)
     }
+}
+
+class SandboxWorkerApplication :
+    Application(),
+    WithoutScreenOwner,
+    HeldRunsOwner {
+    override lateinit var withoutScreen: WithoutScreen
+    override val heldRuns = HeldRuns(CoroutineScope(Dispatchers.Unconfined)) { null }
 }

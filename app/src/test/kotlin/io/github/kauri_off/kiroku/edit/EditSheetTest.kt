@@ -1,5 +1,7 @@
 package io.github.kauri_off.kiroku.edit
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -27,9 +29,12 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextInputSelection
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.unit.dp
 import androidx.test.espresso.Espresso
 import io.github.kauri_off.kiroku.core.fixtures.Fixtures
@@ -40,6 +45,7 @@ import io.github.kauri_off.kiroku.design.component.balancedRows
 import io.github.kauri_off.kiroku.design.composeRule
 import io.github.kauri_off.kiroku.design.registered
 import io.github.kauri_off.kiroku.design.theme.KirokuTheme
+import io.github.kauri_off.kiroku.design.theme.Spacing
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -154,6 +160,73 @@ class EditSheetTest {
         compose.waitForIdle()
         assertEquals(EditSheetEvent.SaveClicked, events[1])
         assertEquals(saved.copy(watchedEpisodes = 17), state.draft)
+    }
+
+    @Test
+    fun aStepCanReachSixDigitsAndThenStepBack() {
+        sheet()
+        field.performTextReplacement("99999")
+        val plus = compose.onNodeWithContentDescription("Plus one episode")
+        plus.assertIsEnabled().performClick()
+        val completed = saved.copy(status = ListStatus.Completed, watchedEpisodes = 100_000, finishDate = PartialDate.Day(today))
+        assertTheSheetShows(completed)
+        assertEquals(completed, state.draft)
+        compose.onNodeWithContentDescription("Minus one episode").performClick()
+        assertTheSheetShows(completed.copy(watchedEpisodes = 99_999))
+    }
+
+    @Test
+    fun aPasteOutsideTheCountRangeLeavesTheLastValidDraftForSave() {
+        sheet()
+        val clipboard = compose.activity.getSystemService(ClipboardManager::class.java)
+
+        fun paste(text: String) {
+            clipboard.setPrimaryClip(ClipData.newPlainText(null, text))
+            val count = state.draft.watchedEpisodes.toString()
+            field.performTextInputSelection(TextRange(0, count.length))
+            field.performSemanticsAction(SemanticsActions.PasteText)
+            compose.waitForIdle()
+        }
+
+        field.performClick()
+        paste("100000")
+        field.assertTextContains("100000", substring = true)
+        paste(Int.MAX_VALUE.toString())
+        val completed = saved.copy(status = ListStatus.Completed, watchedEpisodes = Int.MAX_VALUE, finishDate = PartialDate.Day(today))
+        assertTheSheetShows(completed)
+        compose.onNodeWithContentDescription("Plus one episode").assertIsNotEnabled()
+        compose.onNodeWithContentDescription("Minus one episode").assertIsEnabled()
+        for (invalid in listOf("2147483648", "12345678901", "-1", "12a")) {
+            paste(invalid)
+            assertEquals(Int.MAX_VALUE.toString(), state.typed)
+            assertTheSheetShows(completed)
+        }
+        save.performClick()
+        compose.waitForIdle()
+        assertTrue(state.closing)
+        assertEquals(completed, state.draft)
+    }
+
+    @Test
+    @Config(qualifiers = "en-w320dp-h640dp", fontScale = 2f)
+    fun theLargestCountFitsAtLargeText() {
+        sheet()
+        field.performTextReplacement(Int.MAX_VALUE.toString())
+        for (total in listOf(24, null, Int.MAX_VALUE)) {
+            compose.runOnIdle { state = state.copy(total = total, malEpisodes = total) }
+            val node = field.fetchSemanticsNode()
+            val layouts = mutableListOf<TextLayoutResult>()
+            node.config[SemanticsActions.GetTextLayoutResult].action!!.invoke(layouts)
+            val layout = layouts.single()
+            assertEquals(if (total == Int.MAX_VALUE) 2 else 1, layout.lineCount)
+            val available = node.size.width - with(compose.density) { Spacing.l.toPx() * 2 }
+            for (line in 0 until layout.lineCount) {
+                val width = layout.getLineRight(line) - layout.getLineLeft(line)
+                assertTrue("Text width $width, available $available", width <= available)
+            }
+        }
+        field.performImeAction()
+        assertEquals(Int.MAX_VALUE, state.draft.watchedEpisodes)
     }
 
     @Test

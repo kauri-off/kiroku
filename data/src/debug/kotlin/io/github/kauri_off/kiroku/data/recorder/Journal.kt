@@ -1,6 +1,6 @@
 package io.github.kauri_off.kiroku.data.recorder
 
-import io.github.kauri_off.kiroku.data.manga.uniqueMangaObject
+import io.github.kauri_off.kiroku.data.network.uniqueJsonObject
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -51,7 +51,7 @@ internal class Journal(
             } catch (_: SecurityException) {
                 throw Unreadable()
             }
-        val values = text.uniqueMangaObject() ?: throw Unreadable()
+        val values = text.uniqueJsonObject() ?: throw Unreadable()
         val id = (values[ID] as? JsonPrimitive)?.longOrNull?.takeIf { it > 0 } ?: throw Unreadable()
         val episodes = (values[EPISODES] as? JsonPrimitive)?.intOrNull?.takeIf { it >= 0 } ?: throw Unreadable()
         val name = values.mangaText(NAME) ?: throw Unreadable()

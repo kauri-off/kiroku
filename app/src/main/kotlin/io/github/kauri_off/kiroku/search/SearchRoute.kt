@@ -66,14 +66,14 @@ fun SearchRoute(
     CountAsShown(search.shown)
     val query = search.query
     var recent by rememberSaveable(saver = recentSaver) { mutableStateOf(standIn?.recent.orEmpty().take(MAX_RECENT_SEARCHES)) }
-    val session by remember(graph) { graph.session.observeSession() }.collectAsScreenState(initial = null)
+    val session = remember(graph) { graph.session.observeSession() }.collectAsScreenState(initial = null).value
     val listed by listedEntries(graph)
     val editor = editSheetViewModel(graph, messages)
     val text = search.text
     val resultState = if (LocalOnTop.current) search.state else search.cachedState
     val results by resultState.collectAsScreenState()
     val adult by remember(graph) { graph.showAdultInSearch }.collectAsScreenState(initial = null)
-    val historyScope = recentScope(graph)?.takeIf { session != null && it.owner == session?.owner }
+    val historyScope = recentScope(graph)?.takeIf { session != null && it.owner == session.owner }
     val visits = if (text.isEmpty()) recentTitles(graph, historyScope, adult) else emptyList()
     val scope = rememberCoroutineScope()
     val writes = messages.viewedTitles
@@ -141,7 +141,10 @@ fun SearchRoute(
                     val anime = shown?.titles?.firstOrNull { it.id == event.id }
                     onOpenTitle(event.id, anime?.let { TitleSummary(it, listed?.get(it.id), airing = null, session = session) })
                 }
-                is SearchEvent.Edit -> editor.open(event.id, shown?.titles?.firstOrNull { it.id == event.id })
+                is SearchEvent.Edit -> {
+                    val madeIn = session?.owner ?: return@SearchScreen
+                    editor.open(event.id, shown?.titles?.firstOrNull { it.id == event.id }, madeIn)
+                }
                 SearchEvent.LoadMore -> search.loadMore()
                 SearchEvent.Retry -> search.retry()
                 SearchEvent.SignIn -> onSignIn()
@@ -174,7 +177,7 @@ fun BrowseRoute(
     val suggestions = key.list == BrowseList.Suggestions
     val owner = key.owner?.let(::SignInId).takeIf { suggestions }
     val sessionFlow = remember(graph) { graph.session.observeSession() }
-    val session by sessionFlow.collectAsScreenState(initial = null)
+    val session = sessionFlow.collectAsScreenState(initial = null).value
     val belongsToSession = !suggestions || (owner != null && session == Session.SignedIn(owner))
     val browse =
         viewModel {
@@ -227,7 +230,7 @@ fun BrowseRoute(
                 is BrowseEvent.Edit -> {
                     if (editor == null) return@BrowseScreen
                     val anime = results.titles.firstOrNull { it.item.id == event.id }?.item ?: return@BrowseScreen
-                    editor.open(event.id, anime)
+                    editor.open(event.id, anime, session?.owner ?: return@BrowseScreen)
                 }
                 is BrowseEvent.SelectPeriod -> {
                     selectedPeriod = event.period
