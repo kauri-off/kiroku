@@ -1,5 +1,6 @@
 package io.github.kauri_off.kiroku.design
 
+import android.graphics.Bitmap
 import android.graphics.Color
 import androidx.activity.ComponentActivity
 import androidx.compose.material3.MaterialTheme
@@ -22,6 +23,8 @@ import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.AndroidComposeTestRule
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import coil3.asImage
+import coil3.decode.DataSource
 import coil3.memory.MemoryCache
 import coil3.request.SuccessResult
 import io.github.kauri_off.kiroku.core.fixtures.Fixtures
@@ -30,6 +33,7 @@ import io.github.kauri_off.kiroku.design.component.PosterSize
 import io.github.kauri_off.kiroku.design.theme.KirokuTheme
 import io.github.kauri_off.kiroku.list.FixtureListScreen
 import io.github.kauri_off.kiroku.list.ListFixtureStates
+import io.github.kauri_off.kiroku.standin.StandInPosters
 import io.github.kauri_off.kiroku.wiring.Pictures
 import io.github.kauri_off.kiroku.wiring.Pictures.Companion.BLUE
 import io.github.kauri_off.kiroku.wiring.Pictures.Companion.GREEN
@@ -160,6 +164,117 @@ class PosterFadeTest {
         assertIdle()
     }
 
+    @Test
+    fun aRowKeepsFadingWhileTheNextPictureLoadsAndFails() {
+        val next = pictures.failing("/next.png", held = true)
+        rowWithReplacement()
+        compose.mainClock.advanceTimeBy(2 * FRAME)
+        val before = centre()
+        assertTrue(Color.blue(before) in 1..254)
+        changeRow(next)
+        val waiting = centre()
+        assertTrue(Integer.toHexString(waiting), Color.blue(waiting) in (Color.blue(before) + 1)..254)
+        pictures.release()
+        arrive(next)
+        assertEquals(waiting, centre())
+        compose.mainClock.advanceTimeBy(MotionBounds.CHANGE)
+        assertEquals(BLUE, centre())
+        assertIdle()
+    }
+
+    @Test
+    fun aRowFadesFromTheVisibleBlendWhenAnotherPictureArrives() {
+        val next = pictures.picture("/next.png", GREEN, held = true)
+        rowWithReplacement()
+        compose.mainClock.advanceTimeBy(2 * FRAME)
+        changeRow(next)
+        val waiting = centre()
+        pictures.release()
+        arrive(next)
+        assertEquals(waiting, centre())
+        compose.mainClock.advanceTimeBy(2 * FRAME)
+        val blend = centre()
+        assertTrue(Integer.toHexString(blend), Color.red(blend) > 0 && Color.blue(blend) > 0 && Color.green(blend) > 0)
+        compose.mainClock.advanceTimeBy(MotionBounds.CHANGE)
+        assertEquals(GREEN, centre())
+        assertIdle()
+    }
+
+    @Test
+    @Config(qualifiers = "en-w411dp-h891dp-xhdpi")
+    fun aCachedPatternKeepsItsExactCropWhenTheReplacementStarts() {
+        val cached = pictures.server.url("/cached.png").toString()
+        val pattern = Bitmap.createBitmap(StandInPosters.draw(42L), 0, 0, 225, 317)
+        pictures.loader.memoryCache!![MemoryCache.Key(cached)] = MemoryCache.Value(pattern.asImage())
+        val next = pictures.picture("/next.png", BLUE)
+        rowUrl = cached
+        compose.mainClock.autoAdvance = false
+        compose.setContent { Themed { Poster(rowUrl, PosterSize.Row, Modifier.testTag(POSTER), rowKey = 1L) } }
+        compose.mainClock.advanceTimeByFrame()
+        arrive(cached)
+        assertEquals(DataSource.MEMORY_CACHE, (pictures.result(cached) as SuccessResult).dataSource)
+        val before = compose.onNodeWithTag(POSTER).captureToImage().asAndroidBitmap()
+        assertEquals(144 to 208, before.width to before.height)
+
+        changeRow(next)
+        arrive(next)
+        assertTrue(before.sameAs(compose.onNodeWithTag(POSTER).captureToImage().asAndroidBitmap()))
+        compose.mainClock.advanceTimeBy(MotionBounds.CHANGE)
+        assertEquals(BLUE, centre())
+        assertIdle()
+    }
+
+    @Test
+    fun aPortraitKeepsItsTopBandAsASquareFadesIn() {
+        rowWithReplacement()
+        assertEquals(GREEN, top())
+        compose.mainClock.advanceTimeBy(2 * FRAME)
+        val blend = top()
+        assertTrue(Integer.toHexString(blend), Color.red(blend) == 0 && Color.green(blend) in 1..254 && Color.blue(blend) in 1..254)
+        compose.mainClock.advanceTimeBy(MotionBounds.CHANGE)
+        assertEquals(BLUE, top())
+        assertIdle()
+    }
+
+    @Test
+    fun reversingToTheCachedPortraitStopsEveryOverlappingFade() {
+        val next = pictures.picture("/next.png", GREEN)
+        rowWithReplacement()
+        compose.mainClock.advanceTimeBy(2 * FRAME)
+        changeRow(next)
+        arrive(next)
+        compose.mainClock.advanceTimeBy(2 * FRAME)
+        assertTrue(Color.green(centre()) in 1..254)
+        changeRow(portrait)
+        assertEquals(RED, centre())
+        assertEquals(GREEN, top())
+        assertIdle()
+    }
+
+    private val portrait by lazy { pictures.picture("/portrait.png", RED, band = GREEN) }
+    private var rowUrl by mutableStateOf("")
+
+    private fun rowWithReplacement() {
+        rowUrl = portrait
+        val square = pictures.picture("/square.png", BLUE, width = 300, height = 300)
+        compose.mainClock.autoAdvance = false
+        compose.setContent { Themed { Poster(rowUrl, PosterSize.Row, Modifier.testTag(POSTER), rowKey = 1L) } }
+        compose.mainClock.advanceTimeByFrame()
+        arrive(portrait)
+        compose.mainClock.advanceTimeBy(MotionBounds.CHANGE)
+        assertEquals(RED, centre())
+        assertEquals(GREEN, top())
+
+        changeRow(square)
+        arrive(square)
+        assertEquals(RED, centre())
+    }
+
+    private fun changeRow(next: String) {
+        compose.runOnUiThread { applied { rowUrl = next } }
+        compose.mainClock.advanceTimeByFrame()
+    }
+
     @OptIn(InternalComposeTracingApi::class)
     @Test
     fun `pictures arriving on the List compose no row and no page`() {
@@ -261,6 +376,30 @@ class PosterFadeOffTest {
     val pictures = Pictures()
 
     @Test
+    fun aReplacementAppearsWholeOverTheRowPosterAsSoonAsItArrives() {
+        var url by mutableStateOf(pictures.picture("/first.png", RED))
+        val next = pictures.picture("/next.png", BLUE, held = true)
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            KirokuTheme(dark = false, dynamicColor = false) {
+                Poster(url, PosterSize.Row, Modifier.testTag(PosterFadeTest.POSTER), rowKey = 1L)
+            }
+        }
+        compose.mainClock.advanceTimeByFrame()
+        pictures.await(compose, url)
+        compose.runOnUiThread {
+            url = next
+            Snapshot.sendApplyNotifications()
+        }
+        compose.mainClock.advanceTimeByFrame()
+        assertEquals(RED, centre())
+        pictures.release()
+        pictures.await(compose, next)
+        assertEquals(BLUE, centre())
+        assertTrue(Recomposer.runningRecomposers.value.none { it.hasPendingWork })
+    }
+
+    @Test
     fun `the picture is complete at once and nothing animates`() {
         val url = pictures.picture("/medium/1.png", RED)
         compose.mainClock.autoAdvance = false
@@ -269,8 +408,12 @@ class PosterFadeOffTest {
         }
         compose.mainClock.advanceTimeByFrame()
         pictures.await(compose, url)
-        val image = compose.onNodeWithTag(PosterFadeTest.POSTER).captureToImage().asAndroidBitmap()
-        assertEquals(RED, image.getPixel(image.width / 2, image.height / 2))
+        assertEquals(RED, centre())
         assertTrue(Recomposer.runningRecomposers.value.none { it.hasPendingWork })
+    }
+
+    private fun centre(): Int {
+        val image = compose.onNodeWithTag(PosterFadeTest.POSTER).captureToImage().asAndroidBitmap()
+        return image.getPixel(image.width / 2, image.height / 2)
     }
 }

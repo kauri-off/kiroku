@@ -93,6 +93,7 @@ internal sealed interface MangaListContent {
         val canEdit: Boolean = false,
         val streaming: Boolean = false,
         val confirmedStatuses: Set<MangaReadingStatus> = emptySet(),
+        val posterAttempt: Int = 0,
     ) : MangaListContent {
         val pages: Map<MangaReadingStatus, List<MangaListEntry>> = entries.groupBy(MangaListEntry::status)
         val statuses: List<MangaReadingStatus> =
@@ -148,14 +149,40 @@ internal sealed interface MangaListEvent {
 
 private val knownMangaStatuses = MangaEditStatus.entries.map(MangaEditStatus::readingStatus)
 
+private class MangaPager {
+    var statuses = emptyList<MangaReadingStatus>()
+    var motion: ListTabMotion? = null
+
+    fun reusable(next: List<MangaReadingStatus>): PagerState? {
+        val active = motion ?: return null
+        val pager = active.pager
+        val last = maxOf(active.selected, pager.currentPage, pager.settledPage, pager.targetPage)
+        return pager.takeIf { statuses.take(last + 1) == next.take(last + 1) }
+    }
+}
+
 @Composable
 internal fun rememberMangaListMotion(
     content: MangaListContent.Ready,
     tab: MangaReadingStatus,
 ): ListTabMotion {
     val statuses = content.statuses
-    val pager = remember(statuses) { PagerState(currentPage = content.pageIndex(tab)) { statuses.size } }
-    return rememberListTabMotion(pager)
+    val previous = remember { MangaPager() }
+    val index =
+        remember(statuses, tab) {
+            val tapped = previous.motion?.tapTarget?.let { previous.statuses.getOrNull(it) }
+            content.pageIndex(tapped?.takeIf { it in statuses } ?: tab)
+        }
+    val count = rememberUpdatedState(statuses.size)
+    val pager = remember(statuses) { previous.reusable(statuses) ?: PagerState(currentPage = index) { count.value } }
+    val motion = key(pager) { rememberListTabMotion(pager) }
+    LaunchedEffect(motion, index) { motion.show(index) }
+    SideEffect {
+        if (previous.motion === motion && statuses.size > previous.statuses.size) motion.composeAll()
+        previous.statuses = statuses
+        previous.motion = motion
+    }
+    return motion
 }
 
 @Composable
@@ -309,29 +336,27 @@ private fun MangaPages(
     padding: PaddingValues,
     publicList: Boolean,
 ) {
-    val index = content.pageIndex(state.tab)
     val selection = rememberUpdatedState(state.tab)
+    val statuses = rememberUpdatedState(content.statuses)
     val events = rememberUpdatedState(onEvent)
     LaunchedEffect(motion) {
         motion.followRest { page ->
-            val status = content.statuses[page]
+            val status = statuses.value.getOrNull(page) ?: return@followRest
             if (status != selection.value) events.value(MangaListEvent.SelectTab(status))
         }
     }
-    LaunchedEffect(motion, index) { motion.show(index) }
-    key(motion) {
-        ListStatusPager(motion, key = { content.statuses[it].code }) { page ->
-            val status = content.statuses[page]
-            MangaListPage(
-                content,
-                status,
-                scrolls.getValue(status),
-                onEvent,
-                padding,
-                publicList,
-                byChaptersRead = !publicList && state.sortFor(status).sort == ListSort.ChaptersRead,
-            )
-        }
+    // Compose can query the previous key map with the new page count.
+    ListStatusPager(motion, key = { content.statuses.getOrNull(it)?.code ?: it }) { page ->
+        val status = content.statuses.getOrNull(page) ?: return@ListStatusPager
+        MangaListPage(
+            content,
+            status,
+            scrolls.getValue(status),
+            onEvent,
+            padding,
+            publicList,
+            byChaptersRead = !publicList && state.sortFor(status).sort == ListSort.ChaptersRead,
+        )
     }
 }
 
@@ -387,6 +412,7 @@ private fun MangaRows(
                         showStatus,
                         publicList,
                         byChaptersRead,
+                        posterAttempt = content.posterAttempt.takeUnless { publicList },
                         open = { onEvent(MangaListEvent.Open(entry)) },
                         edit = if (content.canEdit && !publicList) ({ onEvent(MangaListEvent.Edit(entry)) }) else null,
                     )
@@ -405,6 +431,7 @@ private fun MangaListRow(
     showStatus: Boolean,
     publicList: Boolean,
     byChaptersRead: Boolean,
+    posterAttempt: Int?,
     open: () -> Unit,
     edit: (() -> Unit)?,
 ) {
@@ -413,7 +440,9 @@ private fun MangaListRow(
         onClick = open,
         onLongClick = edit,
         onLongClickLabel = edit?.let { stringResource(R.string.list_edit) },
-        leadingContent = { Poster(entry.posterUrl, PosterSize.Row) },
+        leadingContent = {
+            Poster(entry.posterUrl, PosterSize.Row, retryKey = posterAttempt, rowKey = entry.id.value.takeUnless { publicList })
+        },
         trailingContent = { Icon(painterResource(R.drawable.ic_chevron_right), contentDescription = null) },
         overlineContent = if (showStatus) ({ Text(entry.status.displayName()) }) else null,
         supportingContent =

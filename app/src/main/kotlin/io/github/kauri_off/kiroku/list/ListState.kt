@@ -38,6 +38,7 @@ data class ListState(
     val listSize: Int? = null,
     val matches: List<ListRow>? = null,
     val filterSession: Int = 0,
+    val posterAttempt: Int = 0,
 ) {
     init {
         require(reading == null || owner is ListOwner.Other)

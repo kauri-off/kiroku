@@ -18,11 +18,13 @@ import io.github.kauri_off.kiroku.edit.MangaEditStatus
 import io.github.kauri_off.kiroku.list.ListPane
 import io.github.kauri_off.kiroku.list.ListScreen
 import io.github.kauri_off.kiroku.list.ListState
+import io.github.kauri_off.kiroku.screenshots.RemoteImages
 import io.github.kauri_off.kiroku.screenshots.ScreenshotRegistry
 import io.github.kauri_off.kiroku.screenshots.Transition
 import io.github.kauri_off.kiroku.screenshots.WindowSize
 import io.github.kauri_off.kiroku.screenshots.case
 import io.github.kauri_off.kiroku.screenshots.contentCase
+import io.github.kauri_off.kiroku.screenshots.rowPosterTransition
 import io.github.kauri_off.kiroku.screenshots.shown
 import io.github.kauri_off.kiroku.shell.Destination
 import io.github.kauri_off.kiroku.shell.ShellScreen
@@ -34,8 +36,15 @@ class MangaListScreenshots : ScreenshotRegistry() {
     override val empty = shown { Screen(mangaListFixture(emptyList())) }
     override val error = shown { Screen(MangaListContent.Failed(DataError.NoConnection)) }
 
+    @Composable
+    private fun ReplacingPoster(url: String?) {
+        val first = mangaEntry.copy(posterUrl = url ?: mangaEntry.posterUrl)
+        Screen(mangaListFixture(listOf(first) + listEntries.drop(1)))
+    }
+
     override val cases =
         listOf(
+            case("poster-replaced") { ReplacingPoster(RemoteImages.SQUARE) },
             case("reading") { Screen(mangaListFixture()) },
             case("refreshing") { Screen(mangaListFixture().copy(refreshing = true)) },
             case("planned") { Screen(mangaListFixture(), tab = MangaEditStatus.Planned.readingStatus) },
@@ -69,6 +78,7 @@ class MangaListScreenshots : ScreenshotRegistry() {
 
     override val transitions =
         listOf(
+            rowPosterTransition("reading") { ReplacingPoster(it) },
             Transition("reading", start = "refreshing", millis = MotionBounds.SCREEN, name = "refresh-finished") { finished ->
                 Screen(mangaListFixture().copy(refreshing = !finished))
             },

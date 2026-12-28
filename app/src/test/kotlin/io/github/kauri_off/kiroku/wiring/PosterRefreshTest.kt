@@ -1,6 +1,7 @@
 package io.github.kauri_off.kiroku.wiring
 
 import android.graphics.Bitmap
+import android.graphics.Color
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -232,6 +233,41 @@ class PosterRefreshTest {
         load(large)
         assertEquals(RED, coverCentre())
         assertEquals(1, pictures.asked.count { it.first == large })
+    }
+
+    @Test
+    fun aMangaCoverRetryKeepsTheFallbackFadingWhileTheLargePictureLoads() {
+        val large = pictures.failing("/large.png")
+        val medium = pictures.picture("/medium.png", RED)
+        val manga = mangaFixture.copy(posterUrl = medium, largePosterUrl = large)
+        var content by mutableStateOf(MangaTitleContent.Shown(manga, manga.titles.romaji, detailsRead = true))
+        compose.mainClock.autoAdvance = false
+        showManga({ content }) {}
+        compose.mainClock.advanceTimeByFrame()
+        pictures.await(compose, large)
+        compose.mainClock.advanceTimeByFrame()
+        load(medium)
+        val start = Color.green(coverCentre())
+        repeat(2) { compose.mainClock.advanceTimeByFrame() }
+        val fading = Color.green(coverCentre())
+        assertTrue(fading in 1 until start)
+
+        pictures.picture("/large.png", BLUE, held = true)
+        compose.runOnUiThread {
+            content = content.copy(coverAttempt = 1)
+            Snapshot.sendApplyNotifications()
+        }
+        repeat(2) { compose.mainClock.advanceTimeByFrame() }
+        awaitRequest(large, 2)
+        val waiting = Color.green(coverCentre())
+        assertTrue("green channel $start -> $fading -> $waiting", waiting in 1 until fading)
+        compose.mainClock.advanceTimeBy(MotionBounds.CHANGE)
+        assertEquals(RED, coverCentre())
+        pictures.release()
+        pictures.await(compose) { requests(large).size == 2 }
+        assertEquals(RED, coverCentre())
+        compose.mainClock.advanceTimeBy(MotionBounds.CHANGE)
+        assertEquals(BLUE, coverCentre())
     }
 
     @Test

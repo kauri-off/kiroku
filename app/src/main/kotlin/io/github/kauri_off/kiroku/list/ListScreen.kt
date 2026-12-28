@@ -275,7 +275,15 @@ private fun AnimeListBody(
                     val waitingForMatches = matches.isNullOrEmpty() && state.reading != null && !state.readingAgain
                     key(state.activeFilterSession, state.filter) {
                         FilterResults(matches.takeUnless { waitingForMatches }?.isNotEmpty(), bottomPadding) { bottom ->
-                            Rows(checkNotNull(matches), state.owner, state.now, bottom, onEvent, showStatus = true)
+                            Rows(
+                                checkNotNull(matches),
+                                state.owner,
+                                state.now,
+                                bottom,
+                                onEvent,
+                                showStatus = true,
+                                posterRetryKey = remember(state.posterAttempt) { Any() },
+                            )
                         }
                     }
                 }
@@ -657,6 +665,7 @@ private fun Rows(
     onEvent: (ListEvent) -> Unit,
     showStatus: Boolean = false,
     scroll: LazyListState = rememberRowScroll(rows),
+    posterRetryKey: Any = scroll,
 ) {
     val context = LocalContext.current
     val text = remember(context, now) { ListText(context, now) }
@@ -710,7 +719,8 @@ private fun Rows(
                 AnimeRow(
                     title = row.title,
                     posterUrl = row.posterUrl,
-                    posterRetryKey = scroll,
+                    posterRetryKey = posterRetryKey,
+                    posterRowKey = row.id.value.takeIf { owner == ListOwner.Me },
                     onClick = { if (pressIsCurrent()) onEvent(ListEvent.Open(row.id)) },
                     overline = if (showStatus) statusName(row.status) else null,
                     lines =

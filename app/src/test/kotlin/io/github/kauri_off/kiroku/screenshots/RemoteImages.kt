@@ -1,6 +1,7 @@
 package io.github.kauri_off.kiroku.screenshots
 
 import android.content.Context
+import android.graphics.Bitmap
 import coil3.ColorImage
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
@@ -20,6 +21,7 @@ import java.io.IOException
 // uses, with a MAL poster's proportions.
 @OptIn(DelicateCoilApi::class)
 object RemoteImages {
+    const val SQUARE = "https://example.invalid/kiroku/square.jpg"
     const val UNAVAILABLE = "https://example.invalid/kiroku/unavailable.jpg"
     const val BLOCK = 0xFF8C8C8C.toInt()
     const val POSTER_WIDTH = 225
@@ -30,7 +32,11 @@ object RemoteImages {
             FakeImageLoaderEngine
                 .Builder()
                 .intercept({ it == ArrivingPoster.URL }, ArrivingPoster.answer)
-                .intercept({ it == UNAVAILABLE }) { ErrorResult(null, it.request, IOException()) }
+                .intercept({ it == SQUARE }) {
+                    val side = StandInPosters.WIDTH
+                    val art = Bitmap.createBitmap(StandInPosters.draw(42L), 0, 0, side, side)
+                    SuccessResult(art.asImage(), it.request, DataSource.DISK)
+                }.intercept({ it == UNAVAILABLE }) { ErrorResult(null, it.request, IOException()) }
                 .default(ColorImage(BLOCK, width = POSTER_WIDTH, height = POSTER_HEIGHT))
                 .build()
         SingletonImageLoader.setUnsafe(
