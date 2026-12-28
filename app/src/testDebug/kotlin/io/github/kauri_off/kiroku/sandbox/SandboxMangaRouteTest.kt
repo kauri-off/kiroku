@@ -259,14 +259,18 @@ class SandboxMangaRouteTest {
         assertEquals(emptyList<Any>(), connections.asked)
     }
 
+    private fun editRow() {
+        val row = compose.onNode(hasText("Paper Observatory") and SemanticsMatcher.keyIsDefined(SemanticsActions.OnLongClick))
+        compose.waitUntil(WAIT) { runCatching { row.fetchSemanticsNode() }.isSuccess }
+        row.performSemanticsAction(SemanticsActions.OnLongClick)
+    }
+
     @Test
     fun `the personal row saves and the title can retry a refused edit`() {
         val account = signIn()
         openList()
         shows("Paper Observatory")
-        val row = compose.onNode(hasText("Paper Observatory") and SemanticsMatcher.keyIsDefined(SemanticsActions.OnLongClick))
-        compose.waitUntil(WAIT) { runCatching { row.fetchSemanticsNode() }.isSuccess }
-        row.performSemanticsAction(SemanticsActions.OnLongClick)
+        editRow()
         shows("Save")
         setChapters("23")
         compose.onNodeWithText("Save").performClick()
@@ -300,9 +304,7 @@ class SandboxMangaRouteTest {
         val first = signIn()
         openList()
         shows("Paper Observatory")
-        compose
-            .onNode(hasText("Paper Observatory") and SemanticsMatcher.keyIsDefined(SemanticsActions.OnLongClick))
-            .performSemanticsAction(SemanticsActions.OnLongClick)
+        editRow()
         val editor = compose.onNodeWithContentDescription("Chapters read")
         editor.assertExists()
         compose.onNode(hasText("Dropped") and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton)).performClick()

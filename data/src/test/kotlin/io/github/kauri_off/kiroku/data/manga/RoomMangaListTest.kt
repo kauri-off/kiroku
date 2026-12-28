@@ -18,6 +18,7 @@ import io.github.kauri_off.kiroku.core.repository.MangaListRemovalResult
 import io.github.kauri_off.kiroku.core.repository.MangaListStatus
 import io.github.kauri_off.kiroku.data.anime.edited
 import io.github.kauri_off.kiroku.data.db.KirokuDatabase
+import io.github.kauri_off.kiroku.data.db.TestDatabases
 import io.github.kauri_off.kiroku.data.db.execute
 import io.github.kauri_off.kiroku.data.network.MalJson
 import io.github.kauri_off.kiroku.data.network.NetworkFixture
@@ -40,6 +41,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonArray
@@ -75,6 +77,9 @@ class RoomMangaListTest {
 
     @get:Rule
     internal val network = NetworkFixture()
+
+    @get:Rule
+    val databases = TestDatabases()
 
     private val context = RuntimeEnvironment.getApplication()
     private val name = "personal-manga.db"
@@ -878,6 +883,26 @@ class RoomMangaListTest {
             database.close()
             database = KirokuDatabase.open(context, name)
             assertEquals(Outcome.Success(MangaListSnapshot(owner, listOf(initial), null)), repository().stored(owner))
+        }
+
+    @Test
+    fun `invalidations signal both tables and owner replacement without loading snapshots`() =
+        runTest {
+            val owner = signIn("a")
+            val db = databases.open(this)
+            val list = RoomMangaList({ db }, session, { _, _ -> Outcome.Success(listOf(entry())) }, clock, { throw it })
+            assertTrue(list.refresh(owner) is Outcome.Success)
+            var signals = 0
+            list.invalidations(owner).take(4).collect {
+                when (++signals) {
+                    1 -> db.mangaList().requireRefresh(owner.value, true)
+                    2 -> db.mangaList().deleteEntries(owner.value)
+                    3 -> signIn("b")
+                    4 -> assertEquals(Outcome.Failure(DataError.ListEnded), list.stored(owner))
+                }
+            }
+            assertEquals(4, signals)
+            assertTrue(databases.statements.none { it.startsWith("SELECT") && "FROM manga_list_" in it })
         }
 
     @Test

@@ -52,6 +52,8 @@ class SandboxManga(
 
     override fun observe(owner: SignInId) = list.observe(owner)
 
+    override fun invalidations(owner: SignInId) = list.invalidations(owner)
+
     override suspend fun refresh(
         owner: SignInId,
         canDispatch: () -> Boolean,

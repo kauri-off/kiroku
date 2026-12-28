@@ -132,8 +132,8 @@ internal class MangaEditing(
                 val owner = session.owner ?: return@collectLatest
                 observation.collectLatest {
                     observerStopped = false
-                    editor.observe(owner).collect {
-                        readSnapshot(owner)
+                    editor.invalidations(owner).collect {
+                        readSnapshot(owner, retryStorage = true)
                     }
                     observerStopped = true
                 }
@@ -194,9 +194,13 @@ internal class MangaEditing(
             )
     }
 
-    private suspend fun readSnapshot(owner: SignInId): Outcome<MangaListSnapshot?> =
+    private suspend fun readSnapshot(
+        owner: SignInId,
+        retryStorage: Boolean = false,
+    ): Outcome<MangaListSnapshot?> =
         snapshotReads.withLock {
-            val stored = editor.stored(owner)
+            val first = editor.stored(owner)
+            val stored = if (retryStorage && first == Outcome.Failure(DataError.StorageError)) editor.stored(owner) else first
             val session = sessions.first()
             if (session.owner != owner || mutable.value.owner != owner) return@withLock Outcome.Failure(DataError.ListEnded)
             when (stored) {
