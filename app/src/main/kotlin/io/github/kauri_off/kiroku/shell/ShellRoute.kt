@@ -55,7 +55,7 @@ fun ShellRoute(
     navigator: ShellNavigator = rememberShellNavigator(),
     snackbars: SnackbarHostState = remember { SnackbarHostState() },
     entries: ShellEntries = remember { placeholderEntries() },
-    images: ImageLoader? = null,
+    images: ImageLoader? = LocalRouteImages.current,
 ) {
     val decorators =
         listOf(

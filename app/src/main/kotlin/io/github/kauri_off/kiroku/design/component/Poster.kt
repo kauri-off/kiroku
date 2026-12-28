@@ -1,11 +1,13 @@
 package io.github.kauri_off.kiroku.design.component
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.compositionLocalWithComputedDefaultOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -14,7 +16,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
-import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.painter.ColorPainter
@@ -34,10 +35,8 @@ import coil3.memory.MemoryCache
 import coil3.request.ImageRequest
 import io.github.kauri_off.kiroku.design.theme.Sizes
 
-internal val LocalRouteImages = staticCompositionLocalOf<ImageLoader?> { null }
-
-@Composable
-internal fun routeImageLoader(): ImageLoader = LocalRouteImages.current ?: SingletonImageLoader.get(LocalPlatformContext.current)
+internal val LocalRouteImages =
+    compositionLocalWithComputedDefaultOf<ImageLoader?> { SingletonImageLoader.get(LocalPlatformContext.currentValue) }
 
 enum class PosterSize(
     val width: Dp,
@@ -80,7 +79,7 @@ fun Poster(
             .size(size.width * scale, size.height * scale)
             .clip(MaterialTheme.shapes.medium)
             .background(surface)
-    val loader = routeImageLoader()
+    val loader = LocalRouteImages.current ?: return Spacer(drawn)
     val row = rowKey.takeIf { url != null && large == null }
     key(loader, row ?: url, large) {
         val retry = if (retryKey != null && (url != null || large != null)) remember(url) { PosterRetry(retryKey) } else null

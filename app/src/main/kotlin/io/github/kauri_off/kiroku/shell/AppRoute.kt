@@ -24,6 +24,7 @@ import io.github.kauri_off.kiroku.core.model.owner
 import io.github.kauri_off.kiroku.core.repository.BrowseList
 import io.github.kauri_off.kiroku.core.repository.RecentTitleId
 import io.github.kauri_off.kiroku.design.component.LocalMessageCovers
+import io.github.kauri_off.kiroku.design.component.LocalRouteImages
 import io.github.kauri_off.kiroku.design.component.MessageCovers
 import io.github.kauri_off.kiroku.edit.MangaEditSheet
 import io.github.kauri_off.kiroku.link.AppLinks
@@ -130,7 +131,7 @@ fun AppRoute(
     }
     SignInTurns(graph, navigator)
     val session = SignOutTurns(graph, navigator, messages)
-    val images = remember(graph, session) { session?.let(graph::imageLoaderFor) }
+    val images = session?.let { current -> remember(graph, current) { graph.imageLoaderFor(current) } ?: LocalRouteImages.current }
     val mangaEditing = shell.mangaEditing
     val mangaEdit by messages.mangaEditRequest.collectAsScreenState()
     LaunchedEffect(mangaEdit) {

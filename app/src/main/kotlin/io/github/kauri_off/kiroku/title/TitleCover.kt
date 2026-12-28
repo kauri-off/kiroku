@@ -41,6 +41,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import coil3.ImageLoader
 import coil3.compose.AsyncImage
 import coil3.compose.LocalPlatformContext
 import coil3.request.CachePolicy
@@ -49,11 +50,11 @@ import io.github.kauri_off.kiroku.R
 import io.github.kauri_off.kiroku.core.model.TitlePicture
 import io.github.kauri_off.kiroku.design.component.BarTitle
 import io.github.kauri_off.kiroku.design.component.LocalOnTop
+import io.github.kauri_off.kiroku.design.component.LocalRouteImages
 import io.github.kauri_off.kiroku.design.component.Poster
 import io.github.kauri_off.kiroku.design.component.PosterSize
 import io.github.kauri_off.kiroku.design.component.ScreenSnackbarHost
 import io.github.kauri_off.kiroku.design.component.ScreenState
-import io.github.kauri_off.kiroku.design.component.routeImageLoader
 import io.github.kauri_off.kiroku.design.theme.DialogSystemBarAppearance
 import io.github.kauri_off.kiroku.design.theme.Sizes
 import io.github.kauri_off.kiroku.design.theme.Spacing
@@ -140,7 +141,7 @@ internal fun CoverViewer(
         pager.requestScrollToPage(destination)
     }
 
-    val loader = routeImageLoader()
+    val loader = LocalRouteImages.current
     val loaded = remember(loader) { mutableStateMapOf<GalleryPage, LoadedImageSource>() }
     val gallery = pages.size > 1
     val snackbars = remember { SnackbarHostState() }
@@ -170,7 +171,9 @@ internal fun CoverViewer(
                             )
                         }
                     },
-                    actions = { key(loader) { CoverExportActions(title, loader, snackbars, ::selectedImage) } },
+                    actions = {
+                        if (loader != null) key(loader) { CoverExportActions(title, loader, snackbars, ::selectedImage) }
+                    },
                 )
             },
         ) { padding ->
@@ -194,7 +197,7 @@ internal fun CoverViewer(
                     val failure = if (gallery) R.string.title_gallery_failed else R.string.title_cover_failed
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         key(loader, page) {
-                            CoverImage(page.picture.sources(), failure, description) { image ->
+                            CoverImage(loader, page.picture.sources(), failure, description) { image ->
                                 DisposableEffect(image) {
                                     loaded[page] = image
                                     onDispose { loaded.remove(page) }
@@ -244,11 +247,13 @@ private data class GalleryPage(
 
 @Composable
 private fun CoverImage(
+    loader: ImageLoader?,
     sources: List<String>,
     failure: Int,
     description: String,
     onLoaded: @Composable (LoadedImageSource) -> Unit,
 ) {
+    if (loader == null) return ScreenState(ScreenState.Loading)
     var source by remember(sources) { mutableIntStateOf(0) }
     var retrying by remember(sources) { mutableStateOf(false) }
     val url = sources.getOrNull(source)
@@ -277,7 +282,7 @@ private fun CoverImage(
             AsyncImage(
                 model = request,
                 contentDescription = description.takeIf { loaded != null },
-                imageLoader = routeImageLoader(),
+                imageLoader = loader,
                 modifier = Modifier.widthIn(max = Sizes.contentMaxWidth).fillMaxSize(),
                 contentScale = ContentScale.Fit,
                 onSuccess = { loaded = it.result.coverSource(url) },
