@@ -245,10 +245,10 @@ class SandboxMal(
     // The sandbox's own user, made up, with statistics counted from the list, in the fields and kinds of MAL's answer.
     private fun profile(fields: Map<String, Set<String>?>): JsonObject {
         val entries = list.entries().map { it.second }
-        val episodes = entries.sumOf { it.watched }
+        val episodes = entries.sumOf { it.watched.toLong() }
         val scored = entries.filter { it.score > 0 }
 
-        fun days(status: String) = entries.filter { it.status == status }.sumOf { it.watched } * EPISODE_DAYS
+        fun days(status: String) = entries.filter { it.status == status }.sumOf { it.watched.toLong() } * EPISODE_DAYS
         val statistics =
             buildJsonObject {
                 for (status in ListStatusCodes) put("num_items_$status", entries.count { it.status == status })
@@ -256,7 +256,7 @@ class SandboxMal(
                 put("num_items", entries.size)
                 put("num_days_watched", episodes * EPISODE_DAYS)
                 put("num_days", (episodes * EPISODE_DAYS).toInt())
-                put("num_episodes", episodes)
+                put("num_episodes", episodes.coerceAtMost(Int.MAX_VALUE.toLong()))
                 put("num_times_rewatched", 0)
                 put("mean_score", if (scored.isEmpty()) 0.0 else scored.sumOf { it.score }.toDouble() / scored.size)
             }

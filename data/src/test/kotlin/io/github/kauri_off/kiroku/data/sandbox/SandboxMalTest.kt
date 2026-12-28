@@ -225,6 +225,18 @@ class SandboxMalTest {
     ) = assertTrue(sandbox.list.write(id, form) is Written.Done)
 
     @Test
+    fun `the profile keeps watch time when episode counts together exceed the counter range`() {
+        put(NO_TOTAL, mapOf("status" to "watching", "num_watched_episodes" to Int.MAX_VALUE.toString()))
+        put(FINISHED, mapOf("status" to "watching", "num_watched_episodes" to "1"))
+        val statistics =
+            parse(sandbox.ask("GET", "users/@me?fields=${MalFields.PROFILE}").second).jsonObject["anime_statistics"]!!.jsonObject
+        val days = (Int.MAX_VALUE.toLong() + 1) / 60.0
+        assertEquals(Int.MAX_VALUE.toString(), statistics["num_episodes"]!!.jsonPrimitive.content)
+        assertEquals(days, statistics["num_days_watched"]!!.jsonPrimitive.content.toDouble(), 0.000001)
+        assertEquals(days, statistics["num_days_watching"]!!.jsonPrimitive.content.toDouble(), 0.000001)
+    }
+
+    @Test
     fun `the profile counts each status, the whole list and the mean of the scores given, from the list`() {
         put(FINISHED, mapOf("status" to "completed", "score" to "8"))
         put(NO_TOTAL, mapOf("status" to "completed"))
