@@ -229,7 +229,7 @@ class ShellMessages(
                 val change = list.write(write) ?: return@launch
                 var first = true
                 change.applications.collect { application ->
-                    if (steps[id] !== burst) return@collect
+                    if (steps[id] !== burst && shown.value?.serial != burst.serial) return@collect
                     if (application.completed) burst.completion = change
                     val completing = burst.completion?.takeIf { it.completed && it.undo?.actionPending?.value == true }
                     if (completing == null && burst.latest != number) return@collect

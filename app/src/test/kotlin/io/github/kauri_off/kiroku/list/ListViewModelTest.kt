@@ -38,7 +38,9 @@ import io.github.kauri_off.kiroku.core.repository.ListSource
 import io.github.kauri_off.kiroku.core.repository.ListWrite
 import io.github.kauri_off.kiroku.core.repository.PreferencesRepository
 import io.github.kauri_off.kiroku.core.repository.WriteFailure
+import io.github.kauri_off.kiroku.edit.EditSheetEvent
 import io.github.kauri_off.kiroku.edit.EditSheetState
+import io.github.kauri_off.kiroku.edit.EditSheetViewModel
 import io.github.kauri_off.kiroku.plain
 import io.github.kauri_off.kiroku.premiereOn
 import io.github.kauri_off.kiroku.shell.ShellMessage
@@ -452,6 +454,64 @@ class ListViewModelTest {
         assertEquals(before.copy(watchedEpisodes = 23), s.values(anime))
         assertEquals(before.copy(watchedEpisodes = 23), server.entry(anime.id)?.values)
         assertNull(s.message)
+    }
+
+    @Test
+    fun `a score saved during a pending step keeps its visible completion Undo current`() =
+        test { s ->
+            val anime = FixtureAnime.exactToWatch
+            val before = pendingCompletion(s)
+            val shown = checkNotNull(s.messages.current.value)
+            assertEquals(ShellMessage.Text.EpisodeWatched(23), shown.message.text)
+            saveScore(s)
+            assertEquals(shown, s.messages.current.value)
+            advanceUntilIdle()
+            assertTrue(anime.id in s.ids(ListStatus.Completed))
+            assertEquals(24, s.values(anime)?.watchedEpisodes)
+            assertEquals(ShellMessage.Text.MovedToCompleted, s.message?.text)
+            val completed = checkNotNull(s.messages.current.value)
+            assertEquals(shown.serial, completed.serial)
+            s.messages.ended(shown, actionPerformed = true)
+            s.messages.post(ShellMessage(ShellMessage.Text.EpisodeWatched(1)))
+            assertEquals(ShellMessage.Text.MovedToCompleted, s.message?.text)
+            s.tapAction()
+            advanceUntilIdle()
+            val expected = before.copy(watchedEpisodes = 23, score = 9)
+            assertEquals(expected, s.values(anime))
+            val server = s.graph.demo.server
+            assertEquals(expected, server.entry(anime.id)?.values)
+            assertNull(s.message)
+        }
+
+    @Test
+    fun `a score saved during a pending step does not revive its stale Undo behind a Retry`() =
+        test { s ->
+            val failure = WriteFailure(DataError.Refused, ListWrite.SetWatched(FixtureAnime.oneShortOfTotal, 8), set.session.signIn)
+            val retry = ShellMessage(ShellMessage.Text.CouldNotSave, ShellMessage.Action.Retry(failure.retry))
+            s.messages.post(retry)
+            pendingCompletion(s)
+            saveScore(s)
+            advanceUntilIdle()
+            assertEquals(retry, s.message)
+            s.messages.ended(checkNotNull(s.messages.current.value), actionPerformed = false)
+            assertNull(s.message)
+        }
+
+    private suspend fun TestScope.saveScore(s: Subject) {
+        val anime = FixtureAnime.exactToWatch
+        val graph = s.graph
+        val editor =
+            EditSheetViewModel(graph.list, graph.anime, graph.airing, graph.clock, graph.titleLanguage, SavedStateHandle(), s.messages)
+        editor.open(anime.id, madeIn = set.session.signIn)
+        runCurrent()
+        assertEquals(23, editor.sheet?.draft?.watchedEpisodes)
+        editor.onEvent(EditSheetEvent.ScoreChanged(9))
+        editor.onEvent(EditSheetEvent.SaveClicked)
+        runCurrent()
+        editor.viewModelScope.cancel()
+        assertEquals(9, s.values(anime)?.score)
+        val stored = graph.demo.server.entry(anime.id)
+        assertEquals(22, stored?.values?.watchedEpisodes)
     }
 
     @Test
