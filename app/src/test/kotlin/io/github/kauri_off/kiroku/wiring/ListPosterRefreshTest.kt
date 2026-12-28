@@ -34,6 +34,7 @@ import io.github.kauri_off.kiroku.core.fixtures.Fixtures
 import io.github.kauri_off.kiroku.core.model.AnimeId
 import io.github.kauri_off.kiroku.core.model.MangaId
 import io.github.kauri_off.kiroku.core.model.MangaListSnapshot
+import io.github.kauri_off.kiroku.core.model.MangaReadingStatus
 import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.model.Titles
 import io.github.kauri_off.kiroku.core.repository.ListRepository
@@ -93,6 +94,7 @@ class ListPosterRefreshTest {
         val loader: ImageLoader,
         val id: Long = 1,
         val otherOwner: Boolean = false,
+        val rereading: Boolean = false,
         val refreshing: Boolean = false,
         val pass: Int = 0,
     ) {
@@ -114,7 +116,14 @@ class ListPosterRefreshTest {
                 }
                 ListMode.Manga -> {
                     val entry = mangaEntry.copy(id = MangaId(id), titles = Titles(TITLE), posterUrl = url)
-                    val content = mangaListFixture(listOf(entry)).copy(refreshing = refreshing, canEdit = pass > 0, posterAttempt = pass)
+                    val entries =
+                        buildList {
+                            add(entry)
+                            if (rereading) {
+                                add(mangaEntry.copy(id = MangaId(99), status = MangaReadingStatus("rereading"), posterUrl = null))
+                            }
+                        }
+                    val content = mangaListFixture(entries).copy(refreshing = refreshing, canEdit = pass > 0, posterAttempt = pass)
                     val owner = SignInId(if (otherOwner) "second" else "first")
                     ListPane.Manga(MangaListState(owner, content), {})
                 }
@@ -136,6 +145,35 @@ class ListPosterRefreshTest {
 
     @Test
     fun mangaKeepsTheSameArtWhenOnlyTheExtensionChanges() = replace(ListMode.Manga, RED)
+
+    @Test
+    fun addingAnUnfamiliarMangaTabKeepsTheVisiblePoster() = changeTabs(adding = true)
+
+    @Test
+    fun removingAnUnfamiliarMangaTabKeepsTheVisiblePoster() = changeTabs(adding = false)
+
+    @Test
+    fun unrelatedMangaTabsDoNotRestartAnUnchangedPoster() {
+        val current = show(ListMode.Manga)
+        val pixels = update(current.copy(rereading = true)) + update(current)
+        assertEquals(List(pixels.size) { RED }, pixels)
+        assertEquals(1, attempts(checkNotNull(current.url)))
+    }
+
+    private fun changeTabs(adding: Boolean) {
+        val next = pictures.picture("/cover.webp", BLUE, held = true)
+        val current = show(ListMode.Manga, rereading = !adding)
+        val waiting = update(current.copy(url = next, rereading = adding, pass = 1))
+        awaitRequest(next)
+        assertFalse(pictures.hasEnded(next))
+        pictures.release()
+        pictures.await(compose, next)
+        assertEquals(List(waiting.size) { RED }, waiting)
+        assertEquals(RED, pixel())
+        compose.mainClock.advanceTimeBy(MotionBounds.CHANGE)
+        assertEquals(BLUE, pixel())
+        assertEquals(1, attempts(next))
+    }
 
     private fun replace(
         mode: ListMode,
@@ -402,9 +440,12 @@ class ListPosterRefreshTest {
         assertEquals(BLUE, pixel())
     }
 
-    private fun show(mode: ListMode): Row {
+    private fun show(
+        mode: ListMode,
+        rereading: Boolean = false,
+    ): Row {
         val url = pictures.picture("/cover.jpg", RED)
-        val current = Row(mode, url, pictures.loader)
+        val current = Row(mode, url, pictures.loader, rereading = rereading)
         row = current
         compose.setContent {
             val shown = checkNotNull(row)

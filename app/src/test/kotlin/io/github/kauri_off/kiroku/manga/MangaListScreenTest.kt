@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
@@ -24,6 +25,7 @@ import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performSemanticsAction
@@ -135,6 +137,94 @@ class MangaListScreenTest {
         compose.onNodeWithText(mangaEntry.titles.romaji).assertIsDisplayed()
         compose.runOnIdle { state = state.copy(content = mangaListFixture(listOf(mangaEntry, entry))) }
         compose.onNodeWithText("Reading").assertIsSelected()
+    }
+
+    @Test
+    fun aShiftedUnfamiliarStatusKeepsItsSelectionAndScrollAnchor() {
+        val status = MangaReadingStatus("rereading")
+        val entries = longList().map { it.copy(status = status) }
+        val inserted = mangaEntry.copy(status = MangaReadingStatus("paused"), posterUrl = null)
+        show(mangaListFixture(entries), status)
+        val anchor = scrollToAnchor(entries)
+        val top = anchor.getUnclippedBoundsInRoot().top
+        for (rows in listOf(entries + inserted, entries)) {
+            compose.runOnIdle { state = state.copy(content = mangaListFixture(rows)) }
+            compose.onNodeWithText("Rereading").assertIsSelected()
+            assertEquals(top, anchor.assertIsDisplayed().getUnclippedBoundsInRoot().top)
+            assertEquals(status, state.tab)
+        }
+    }
+
+    @Test
+    fun anUnrelatedTabArrivingDuringASwipeKeepsTheGestureAndReportsTheRestingPage() {
+        val initial = mangaListFixture()
+        show(initial)
+        val extra = mangaEntry.copy(id = MangaId(99), status = MangaReadingStatus("rereading"), posterUrl = null)
+        compose.onRoot().performTouchInput {
+            down(Offset(width * 0.9f, centerY))
+            moveBy(Offset(-width * 0.65f, 0f))
+        }
+        compose.runOnIdle { state = state.copy(content = mangaListFixture(initial.entries + extra)) }
+        compose.onRoot().performTouchInput { up() }
+        compose.onNodeWithText("Planned").assertIsSelected()
+        compose.onNodeWithText("Rain at the Edge of Town").assertIsDisplayed()
+        assertEquals(MangaReadingStatus("plan_to_read"), state.tab)
+        compose.onNodeWithText("Rereading").performSemanticsAction(SemanticsActions.OnClick)
+        compose.onNodeWithText("Rereading").assertIsSelected()
+        assertEquals(extra.status, state.tab)
+    }
+
+    @Test
+    fun removingTheDestinationDuringASwipeLeavesTheLastSettledStatus() {
+        val dropped = MangaReadingStatus("dropped")
+        val extra = mangaEntry.copy(id = MangaId(99), status = MangaReadingStatus("rereading"), posterUrl = null)
+        show(mangaListFixture(listOf(mangaEntry, extra)), dropped)
+        compose.onRoot().performTouchInput {
+            down(Offset(width * 0.9f, centerY))
+            moveBy(Offset(-width * 0.65f, 0f))
+        }
+        compose.onNodeWithText("Rereading").assertIsSelected()
+        compose.runOnIdle { state = state.copy(content = mangaListFixture(listOf(mangaEntry))) }
+        compose.onRoot().performTouchInput { up() }
+        compose.onNodeWithText("Dropped").assertIsSelected()
+        compose.onNodeWithText("No titles in Dropped").assertIsDisplayed()
+        assertEquals(dropped, state.tab)
+    }
+
+    @Test
+    fun removingTheTargetOfATabTapDoesNotSelectAStalePage() {
+        val extra = mangaEntry.copy(id = MangaId(99), status = MangaReadingStatus("rereading"), posterUrl = null)
+        show(mangaListFixture(listOf(mangaEntry, extra)))
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithText("Rereading").performSemanticsAction(SemanticsActions.OnClick)
+        compose.mainClock.advanceTimeBy(48)
+        compose.onNodeWithText("Rereading").assertIsSelected()
+        compose.runOnUiThread { state = state.copy(content = mangaListFixture(listOf(mangaEntry))) }
+        compose.mainClock.autoAdvance = true
+        compose.onNodeWithText("Reading").assertIsSelected()
+        compose.onNodeWithText(mangaEntry.titles.romaji).assertIsDisplayed()
+        assertEquals(mangaEntry.status, state.tab)
+    }
+
+    @Test
+    fun aPressCannotOpenTheRowThatReplacesARemovedTab() {
+        val status = MangaReadingStatus("rereading")
+        val extra = mangaEntry.copy(id = MangaId(99), titles = Titles("A second reading"), status = status)
+        val opened = mutableListOf<MangaListEntry>()
+        state = MangaListState(content = mangaListFixture(listOf(mangaEntry, extra)), tab = status)
+        compose.setContent {
+            Screen(state) {
+                if (it is MangaListEvent.Open) opened += it.entry
+                if (it is MangaListEvent.SelectTab) state = state.copy(tab = it.status)
+            }
+        }
+        compose.onNodeWithText(extra.titles.romaji).performTouchInput { down(center) }
+        compose.runOnIdle { state = state.copy(content = mangaListFixture(listOf(mangaEntry))) }
+        compose.onRoot().performTouchInput { up() }
+        compose.onNodeWithText("Reading").assertIsSelected()
+        assertEquals(emptyList<MangaListEntry>(), opened)
+        compose.onNodeWithText(mangaEntry.titles.romaji).performClick()
+        assertEquals(listOf(mangaEntry), opened)
     }
 
     @Test
