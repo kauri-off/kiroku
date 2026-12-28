@@ -30,6 +30,7 @@ internal class Journal(
         val mangaProof: JsonObject? = null,
         val mangaPendingEdit: Boolean = false,
         val mangaExplicitRemoval: Boolean = false,
+        val animeProof: String? = null,
     ) {
         val removableMangaProof: JsonObject? get() = mangaProof.takeUnless { mangaPendingEdit }
     }
@@ -54,11 +55,11 @@ internal class Journal(
         val values = text.uniqueJsonObject() ?: throw Unreadable()
         val id = (values[ID] as? JsonPrimitive)?.longOrNull?.takeIf { it > 0 } ?: throw Unreadable()
         val episodes = (values[EPISODES] as? JsonPrimitive)?.intOrNull?.takeIf { it >= 0 } ?: throw Unreadable()
-        val name = values.mangaText(NAME) ?: throw Unreadable()
-        val user = values.mangaText(USER) ?: throw Unreadable()
+        val name = values.recorderText(NAME) ?: throw Unreadable()
+        val user = values.recorderText(USER) ?: throw Unreadable()
         val media =
             if (MEDIA in values) {
-                val value = values.mangaText(MEDIA)
+                val value = values.recorderText(MEDIA)
                 RecorderMedia.entries.singleOrNull { it.name == value } ?: throw Unreadable()
             } else {
                 RecorderMedia.Anime
@@ -79,7 +80,14 @@ internal class Journal(
         if (pending && (proof == null || values[PENDING_EDIT] != JsonPrimitive(true))) throw Unreadable()
         val explicitRemoval = EXPLICIT_REMOVAL in values
         if (explicitRemoval && (proof == null || pending || values[EXPLICIT_REMOVAL] != JsonPrimitive(true))) throw Unreadable()
-        return Left(RecordedTitle(id, name, episodes, media), user, proof, pending, explicitRemoval)
+        val animeProof =
+            if (ANIME_PROOF in values) {
+                if (media != RecorderMedia.Anime) throw Unreadable()
+                values.recorderText(ANIME_PROOF)?.takeIf { it.matches(Regex("[0-9a-f]{64}")) } ?: throw Unreadable()
+            } else {
+                null
+            }
+        return Left(RecordedTitle(id, name, episodes, media), user, proof, pending, explicitRemoval, animeProof)
     }
 
     // On the disk when this returns: a write to the list never goes out before it.
@@ -91,6 +99,7 @@ internal class Journal(
                 put(NAME, left.title.name)
                 put(USER, left.user)
                 if (left.title.media != RecorderMedia.Anime) put(MEDIA, left.title.media.name)
+                left.animeProof?.let { put(ANIME_PROOF, it) }
                 left.mangaProof?.let { put(PROOF, it) }
                 if (left.mangaPendingEdit) put(PENDING_EDIT, true)
                 if (left.mangaExplicitRemoval) put(EXPLICIT_REMOVAL, true)
@@ -109,16 +118,13 @@ internal class Journal(
         }
     }
 
-    fun delete() {
-        file.delete()
-    }
-
     fun deleteConfirmed() {
         Files.deleteIfExists(file.toPath())
         file.absoluteFile.parentFile?.let(synced)
     }
 
     private companion object {
+        const val ANIME_PROOF = "anime_row_v1"
         const val EXPLICIT_REMOVAL = "manga_explicit_removal"
         const val PENDING_EDIT = "manga_pending_edit"
         const val LEGACY_PROOF = "manga_row"

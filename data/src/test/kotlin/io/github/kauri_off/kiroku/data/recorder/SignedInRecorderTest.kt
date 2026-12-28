@@ -171,10 +171,10 @@ class SignedInRecorderTest {
 
         val entry = "GET /v2/anime/$TITLE"
         val list = "GET /v2/users/@me/animelist"
-        val changes = allWrites.dropLast(2).flatMap { listOf(it, entry) }
+        val changes = allWrites.dropLast(2).flatMap { listOf(entry, it, entry) }.drop(1)
         assertEquals(
             listOf(entry, "GET /v2/users/@me", list, list, list, list, entry) + changes +
-                listOf(entry, "DELETE $change", entry, "DELETE $change", list),
+                listOf(entry, "DELETE $change", entry, entry, "DELETE $change", list),
             events.filter { it != "pause" },
         )
         assertEquals(RecordingRequests, events.count { it != "pause" } - 1)
@@ -253,8 +253,9 @@ class SignedInRecorderTest {
         // The title's own answer keeps quiet, and the list does not.
         mal.tellsTheEntry = false
         val listed = RecordedTitle(101, "Listed 101", 24)
-        assertEquals(Recording.Checked(listed), recorder.checked(101))
-        runBlocking { recorder.record(listed).join() }
+        val checked = recorder.checked(101) as Recording.Checked
+        assertEquals(listed, checked.title)
+        runBlocking { recorder.record(checked.title).join() }
 
         val end = recorder.state.value as Recording.Stopped
         assertEquals(listOf("entry_absent", Halt.OnTheList, ListAfter.Untouched), listOf(end.at, end.halt, end.list))
@@ -312,6 +313,29 @@ class SignedInRecorderTest {
         assertTrue(mal.writes.isEmpty())
         assertEquals(Halt.AnotherAccount, (recorder.state.value as Recording.Stopped).halt)
         assertFalse(journal.exists())
+    }
+
+    @Test
+    fun `an earlier anime check cannot confirm an equal title checked again under another sign-in`() {
+        val session = signedIn()
+        val recorder = recorder(session)
+        val first = recorder.checked() as Recording.Checked
+        mal.user++
+        runBlocking { session.signIn(TokenGrant(ACCESS, REFRESH)) }
+        val second = recorder.checked() as Recording.Checked
+        assertEquals(first, second)
+        val before = mal.asked.toList()
+
+        runBlocking { recorder.record(first.title).join() }
+
+        assertEquals(before, mal.asked)
+        assertTrue(second === recorder.state.value)
+        assertFalse(journal.exists())
+        assertFalse(files.run.exists())
+
+        runBlocking { recorder.record(second.title).join() }
+        assertEquals(allWrites, mal.writes)
+        assertTrue(recorder.state.value is Recording.Recorded)
     }
 
     @Test
@@ -393,8 +417,12 @@ class SignedInRecorderTest {
         val atTheAdd = journals.first()!!
         assertTrue(atTheAdd, """"id":$TITLE""" in atTheAdd && "A finished title" in atTheAdd)
         assertFalse(atTheAdd, "$USER_ID" in atTheAdd || PlantedMal.USER_NAME in atTheAdd)
-        // It is there until MAL has answered the removal.
-        assertEquals(allWrites.size - 1, journals.count { it != null })
+        assertEquals(allWrites.size, journals.count { it != null })
+        for (text in journals.filterNotNull()) {
+            for (secret in SECRETS + listOf(PlantedMal.USER_NAME, "comments", "tags", "updated_at", PlantedMal.CHANGED_AT)) {
+                assertFalse(secret in text)
+            }
+        }
 
         mal.asked.clear()
         journal.parentFile!!.deleteRecursively()
@@ -404,8 +432,7 @@ class SignedInRecorderTest {
         assertEquals(emptyList<String>(), mal.writes)
     }
 
-    @Test
-    fun `a run that ended with its process takes its title off the list at the next start`() {
+    private fun stopAfterFirstPatch() {
         val process = scope()
         val dying =
             recorder(signedIn(), process) {
@@ -418,7 +445,202 @@ class SignedInRecorderTest {
         assertEquals(listOf(allWrites.first()), mal.writes)
         assertTrue(TITLE in mal.onTheList())
         assertTrue(journal.exists())
+    }
 
+    @Test
+    fun `reopening after the first anime patch never removes a replacement on the same account`() {
+        stopAfterFirstPatch()
+        mal.addedElsewhere(TITLE)
+        val replacement = mal.onTheList()
+
+        val next = recorder(runBlocking { fixture.reopen() })
+
+        assertEquals(listOf(allWrites.first()), mal.writes)
+        assertEquals(replacement, mal.onTheList())
+        assertTrue(journal.exists())
+        assertTrue((next.state.value as Recording.Leftover).list.needsRecovery)
+        runBlocking { next.remove().join() }
+        assertEquals(listOf(allWrites.first()), mal.writes)
+        assertTrue(journal.exists())
+    }
+
+    @Test
+    fun `a missing title status cannot clear recovery when the whole anime list still shows the row`() {
+        stopAfterFirstPatch()
+        mal.tellsTheEntry = false
+        val session = runBlocking { fixture.reopen() }
+        val next = recorder(session)
+
+        assertEquals(Recording.Leftover(title, ListAfter.Unresolved, null), next.state.value)
+        assertTrue(journal.exists())
+        mal.tellsTheEntry = true
+        runBlocking { next.recheck().join() }
+        assertEquals(Recording.Leftover(title, ListAfter.Unresolved, null), next.state.value)
+        assertEquals(listOf(allWrites.first()), mal.writes)
+        assertTrue(journal.exists())
+    }
+
+    @Test
+    fun `a legacy anime journal can only check for absence`() {
+        stopAfterFirstPatch()
+        val left = checkNotNull(Journal(journal).read())
+        Journal(journal).write(Journal.Left(left.title, left.user))
+        val next = recorder(runBlocking { fixture.reopen() })
+
+        assertEquals(Recording.Leftover(title, ListAfter.Unresolved, null), next.state.value)
+        runBlocking { next.remove().join() }
+        assertTrue(journal.exists())
+        assertTrue(TITLE in mal.onTheList())
+        assertEquals(listOf(allWrites.first()), mal.writes)
+
+        mal.removedElsewhere(TITLE)
+        var progress: Recording? = null
+        mal.arrived = { if ("users/@me?fields=id" in it) progress = next.state.value }
+        runBlocking { next.recheck().join() }
+        assertEquals(Recording.Checking(TITLE), progress)
+        assertEquals(Recording.Leftover(title, ListAfter.Absent, null), next.state.value)
+        assertFalse(journal.exists())
+        assertEquals(listOf(allWrites.first()), mal.writes)
+    }
+
+    private fun losePatchReply(index: Int) {
+        network.standIn =
+            Interceptor { chain ->
+                val response = chain.proceed(chain.request())
+                if (chain.request().method == "PATCH" && mal.writes.size == index) {
+                    response.close()
+                    throw IOException()
+                }
+                response
+            }
+    }
+
+    @Test
+    fun `a lost add reply cannot authorize deleting even a planned row`() {
+        losePatchReply(1)
+        val session = signedIn()
+        val end = recorder(session).recorded() as Recording.Stopped
+        assertEquals(Halt.NoAnswer, end.halt)
+        assertTrue(mal.asked.last().startsWith("PATCH"))
+        assertEquals(ListAfter.Unresolved, end.list)
+
+        val next = recorder(session)
+        assertEquals(Recording.Leftover(title, ListAfter.Unresolved, null), next.state.value)
+        assertTrue(journal.exists())
+        assertEquals("plan_to_watch", mal.onTheList().getValue(TITLE)["status"])
+        assertEquals(listOf(allWrites.first()), mal.writes)
+    }
+
+    @Test
+    fun `an edit applied without a reply does not match the previous anime checkpoint`() {
+        losePatchReply(2)
+        val session = signedIn()
+        val end = recorder(session).recorded() as Recording.Stopped
+        assertEquals(Halt.NoAnswer, end.halt)
+        assertTrue(mal.asked.last().startsWith("PATCH"))
+
+        val next = recorder(session)
+        assertEquals(Recording.Leftover(title, ListAfter.Unresolved, null), next.state.value)
+        assertTrue(journal.exists())
+        assertEquals("1", mal.onTheList().getValue(TITLE)["num_episodes_watched"])
+        assertEquals(allWrites.take(2), mal.writes)
+    }
+
+    @Test
+    fun `a count capped at the anime total is verified against the returned count`() {
+        instead("num_watched_episodes=13") {
+            val current = Json.parseToJsonElement(mal.bodies.last()).jsonObject.getValue("my_list_status")
+            answer(200, current.toString())
+        }
+
+        val end = recorder(signedIn()).recorded()
+
+        assertEquals(Recording.Recorded(title, SignedInAnswers.size, files.recorded, ListAfter.Same), end)
+        assertEquals(JsonPrimitive(12), stored("count_above_total.200.json")["num_episodes_watched"])
+        assertEquals(allWrites, mal.writes)
+    }
+
+    @Test
+    fun `a changed anime timestamp alone invalidates cleanup even when the previous version returns`() {
+        stopAfterFirstPatch()
+        val session = runBlocking { fixture.reopen() }
+        val current = mal.bodies.last().replace(PlantedMal.CHANGED_AT, PlantedMal.UPDATED_AT)
+        instead("GET /v2/anime/$TITLE?") { answer(200, """{"id":$TITLE,"my_list_status":$current}""") }
+        val next = recorder(session)
+        assertEquals(Recording.Leftover(title, ListAfter.Unresolved, null), next.state.value)
+
+        mal.instead = { null }
+        runBlocking { next.recheck().join() }
+        assertEquals(Recording.Leftover(title, ListAfter.Unresolved, null), recorder(session).state.value)
+        assertTrue(journal.exists())
+        assertEquals(listOf(allWrites.first()), mal.writes)
+    }
+
+    @Test
+    fun `replacement after verified add read-back blocks the next anime patch and cleanup`() {
+        val session = signedIn()
+        val recorder =
+            recorder(session) {
+                if (mal.writes.size == 1 && mal.asked.last().startsWith("GET /v2/anime/$TITLE?")) mal.addedElsewhere(TITLE)
+            }
+        val end = recorder.recorded() as Recording.Stopped
+        assertEquals(ListAfter.Unresolved, end.list)
+        assertEquals(Recording.Leftover(title, ListAfter.Unresolved, null), recorder(session).state.value)
+        assertTrue(journal.exists())
+        assertEquals(PlantedMal.PERSONAL_ENTRY, mal.onTheList()[TITLE])
+        assertEquals(listOf(allWrites.first()), mal.writes)
+    }
+
+    @Test
+    fun `replacement visible on anime add read-back cannot become the checkpoint`() {
+        val session = signedIn()
+        mal.arrived = { if (it.startsWith("GET /v2/anime/$TITLE?") && mal.writes.size == 1) mal.addedElsewhere(TITLE) }
+
+        val end = recorder(session).recorded() as Recording.Stopped
+
+        assertEquals("add_planned_read", end.at)
+        assertEquals(ListAfter.Unresolved, end.list)
+        assertTrue(journal.exists())
+        assertEquals(PlantedMal.PERSONAL_ENTRY, mal.onTheList()[TITLE])
+        assertEquals(listOf(allWrites.first()), mal.writes)
+    }
+
+    @Test
+    fun `a different row returned after anime deletion can only be rechecked`() {
+        val session = signedIn()
+        mal.arrived = {
+            if (it.startsWith("GET /v2/anime/$TITLE?") && mal.writes.lastOrNull() == "DELETE $change") mal.addedElsewhere(TITLE)
+        }
+
+        val end = recorder(session).recorded() as Recording.Stopped
+
+        assertEquals(ListAfter.Unresolved, end.list)
+        assertEquals(Recording.Leftover(title, ListAfter.Unresolved, null), recorder(session).state.value)
+        assertTrue(journal.exists())
+        assertEquals(PlantedMal.PERSONAL_ENTRY, mal.onTheList()[TITLE])
+        assertEquals(allWrites.dropLast(1), mal.writes)
+    }
+
+    @Test
+    fun `the second removal probe cannot delete a title added after confirmed absence`() {
+        val recorder =
+            recorder(signedIn()) {
+                if (mal.writes.lastOrNull() == "DELETE $change" && mal.asked.last().startsWith("GET /v2/anime/$TITLE?")) {
+                    mal.addedElsewhere(TITLE)
+                }
+            }
+
+        val end = recorder.recorded() as Recording.Stopped
+
+        assertEquals(ListAfter.Unresolved, end.list)
+        assertTrue(journal.exists())
+        assertEquals(PlantedMal.PERSONAL_ENTRY, mal.onTheList()[TITLE])
+        assertEquals(allWrites.dropLast(1), mal.writes)
+    }
+
+    @Test
+    fun `a run that ended with its process takes its title off the list at the next start`() {
+        stopAfterFirstPatch()
         val next = recorder(runBlocking { fixture.reopen() })
 
         assertEquals(Recording.Leftover(title, ListAfter.Removed, null), next.state.value)
@@ -448,8 +670,12 @@ class SignedInRecorderTest {
         assertEquals(listOf("score_set", Halt.Unexpected(500), ListAfter.Removed), listOf(end.at, end.halt, end.list))
         val sent = allWrites.takeWhile { "score=7" !in it } + allWrites.first { "score=7" in it }
         assertEquals(sent + "DELETE $change", mal.writes)
-        assertEquals(listOf("GET /v2/users/@me?fields=id", "DELETE $change"), mal.asked.takeLast(3).take(2))
-        assertTrue(mal.asked.last().startsWith("GET /v2/anime/$TITLE?"))
+        val cleanup = mal.asked.takeLast(5)
+        assertEquals("GET /v2/users/@me?fields=id", cleanup.first())
+        assertTrue(cleanup[1].startsWith("GET /v2/anime/$TITLE?"))
+        assertEquals("DELETE $change", cleanup[2])
+        assertTrue(cleanup[3].startsWith("GET /v2/anime/$TITLE?"))
+        assertTrue(cleanup[4].startsWith("GET /v2/users/@me/animelist?"))
         assertEquals(listBefore, mal.onTheList())
         assertFalse(journal.exists())
         assertEquals(mapOf("score_set.200.json" to "an earlier run's"), files.recorded.texts())
@@ -610,6 +836,22 @@ class SignedInRecorderTest {
     }
 
     @Test
+    fun `a refused anime patch still stops all requests if its answer cannot be stored`() {
+        instead("score=7") {
+            files.run.deleteRecursively()
+            files.run.writeText("unavailable")
+            answer(429, "{}")
+        }
+
+        val end = recorder(signedIn()).recorded() as Recording.Stopped
+
+        assertEquals(Halt.Refused(429), end.halt)
+        assertEquals(ListAfter.Left, end.list)
+        assertTrue(mal.asked.last().endsWith("score=7"))
+        assertTrue(journal.exists())
+    }
+
+    @Test
     fun `a write MAL answers with 403 stops the run, and nothing more is sent`() {
         instead("score=7") { answer(403, """{"error":"forbidden"}""") }
 
@@ -639,26 +881,29 @@ class SignedInRecorderTest {
         mal.removalsDoNothing = false
         runBlocking { recorder.remove().join() }
         assertEquals(Recording.Leftover(title, ListAfter.Removed, null), recorder.state.value)
-        assertTrue(mal.asked.last().startsWith("GET /v2/anime/$TITLE?"))
+        val checks = mal.asked.takeLast(2)
+        assertTrue(checks.first().startsWith("GET /v2/anime/$TITLE?"))
+        assertTrue(checks.last().startsWith("GET /v2/users/@me/animelist?"))
         assertFalse(journal.exists())
         assertEquals(listBefore, mal.onTheList())
     }
 
     @Test
-    fun `a title the whole list still holds after the recording is journalled again and can be removed`() {
+    fun `a title the whole list still holds after confirmed removal can only be rechecked`() {
         val recorder = recorder(signedIn())
         mal.arrived = { if (it.startsWith("DELETE")) mal.listStillShows = setOf(TITLE) }
 
         val end = recorder.recorded()
 
-        assertEquals(Recording.Recorded(title, SignedInAnswers.size, files.recorded, ListAfter.Left), end)
+        assertEquals(Recording.Recorded(title, SignedInAnswers.size, files.recorded, ListAfter.Unresolved), end)
         assertTrue(journal.exists())
         recorder.dismiss()
         assertEquals(end, recorder.state.value)
 
         mal.listStillShows = emptySet()
-        runBlocking { recorder.remove().join() }
-        assertEquals(Recording.Leftover(title, ListAfter.Removed, null), recorder.state.value)
+        runBlocking { recorder.recheck().join() }
+        assertEquals(allWrites, mal.writes)
+        assertEquals(Recording.Leftover(title, ListAfter.Absent, null), recorder.state.value)
         assertFalse(journal.exists())
     }
 
@@ -795,7 +1040,7 @@ class SignedInRecorderTest {
     @Test
     fun `the final title check requires unambiguous absence for the checked id`() {
         val recorder = recorder(signedIn())
-        val checked = recorder.checked() as Recording.Checked
+        var checked = recorder.checked() as Recording.Checked
         val body = mal.bodies.single()
         val replies =
             listOf(
@@ -813,7 +1058,8 @@ class SignedInRecorderTest {
             assertFalse(journal.exists())
             assertEquals(ListAfter.Untouched, (recorder.state.value as Recording.Stopped).list)
             mal.instead = { null }
-            assertEquals(checked, recorder.checked())
+            checked = recorder.checked() as Recording.Checked
+            assertEquals(title, checked.title)
         }
     }
 
@@ -899,11 +1145,12 @@ class SignedInRecorderTest {
         mal.titles += 500L to PlantedMal.Title("On the last page", 12)
         val last = RecordedTitle(500, "On the last page", 12)
         val recorder = recorder(signedIn())
-        assertEquals(Recording.Checked(last), recorder.checked(500))
+        val checked = recorder.checked(500) as Recording.Checked
+        assertEquals(last, checked.title)
         mal.addedElsewhere(500)
         mal.tellsTheEntry = false
 
-        runBlocking { recorder.record(last).join() }
+        runBlocking { recorder.record(checked.title).join() }
 
         val end = recorder.state.value as Recording.Stopped
         assertEquals(listOf("entry_absent", Halt.OnTheList, ListAfter.Untouched), listOf(end.at, end.halt, end.list))
@@ -938,13 +1185,13 @@ class SignedInRecorderTest {
     }
 
     @Test
-    fun `an add MAL refuses ends the run there, and the title is taken off in case it was added`() {
+    fun `an add MAL refuses ends the run and absence is verified without deleting`() {
         instead("status=plan_to_watch") { answer(400, """{"error":"bad_request"}""") }
 
         val end = recorder(signedIn()).recorded() as Recording.Stopped
 
-        assertEquals(listOf("add_planned", Halt.Unexpected(400), ListAfter.Removed), listOf(end.at, end.halt, end.list))
-        assertEquals(listOf(allWrites.first(), "DELETE $change"), mal.writes)
+        assertEquals(listOf("add_planned", Halt.Unexpected(400), ListAfter.Absent), listOf(end.at, end.halt, end.list))
+        assertEquals(listOf(allWrites.first()), mal.writes)
         assertFalse(journal.exists())
     }
 
@@ -1006,7 +1253,9 @@ class SignedInRecorderTest {
         instead("score=7") { answer(429, "{}") }
         val session = signedIn()
         recorder(session).recorded()
-        instead("anime/$TITLE") { answer(404, PlantedMal.NOT_FOUND) }
+        mal.removedElsewhere(TITLE)
+        mal.titles -= TITLE
+        mal.instead = { null }
 
         assertEquals(Recording.Leftover(title, ListAfter.Removed, null), recorder(session).state.value)
 
@@ -1017,11 +1266,11 @@ class SignedInRecorderTest {
     @Test
     fun `requests go one at a time with a pause between them`() {
         val recorder = recorder(signedIn())
-        recorder.checked()
+        val checked = recorder.checked() as Recording.Checked
         assertEquals(1, events.size)
         events.clear()
 
-        runBlocking { recorder.record(title).join() }
+        runBlocking { recorder.record(checked.title).join() }
 
         assertTrue(events.size > 2 * SignedInAnswers.size - 4)
         assertEquals(events.indices.map { it % 2 == 1 }, events.map { it == "pause" })
@@ -1277,6 +1526,37 @@ class SignedInRecorderTest {
 
         assertEquals(Recording.ReadStopped("files", Halt.Storage, 0, null), stopped)
         assertEquals(0, network.api.requestCount)
+    }
+
+    @Test
+    fun `manga capture rejects an empty terminal continuation`() {
+        answerPages(pagingBody("https://example.invalid/?offset=2", count = 2), pagingBody(count = 0))
+
+        val end = recorder(signedIn()).captured(ReadCapture.MangaList)
+
+        assertTrue(end is Recording.ReadStopped)
+        assertEquals("manga_list_2", (end as Recording.ReadStopped).at)
+        assertEquals(Halt.Unexpected(200), end.halt)
+        assertTrue(end.folder!!.name.startsWith("run-"))
+        assertEquals(2, network.api.requestCount)
+    }
+
+    @Test
+    fun `manga capture checks the previous offset even on a terminal page`() {
+        val recorder = recorder(signedIn())
+        val first = pagingBody("https://example.invalid/?offset=2", count = 2)
+        val last = pagingBody(count = 1)
+        for (offset in listOf("1", "0&offset=0", "0")) {
+            val previous = JsonPrimitive("https://example.invalid/?offset=$offset")
+            answerPages(first, withPaging(last, JsonObject(mapOf("previous" to previous))))
+            val end = recorder.captured(ReadCapture.MangaList)
+            if (offset == "0") {
+                assertTrue(end is Recording.ReadRecorded)
+            } else {
+                assertEquals("manga_list_2", (end as Recording.ReadStopped).at)
+                assertEquals(Halt.Unexpected(200), end.halt)
+            }
+        }
     }
 
     @Test

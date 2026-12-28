@@ -248,6 +248,26 @@ class MangaRecordingTest {
         }
 
     @Test
+    fun `an earlier manga check cannot confirm an equal title checked again under another sign-in`() =
+        runBlocking {
+            val recorder = recorder()
+            val first = checked(recorder)
+            session.signIn(TokenGrant("replacement-test-access", "other-test-refresh"))
+            val second = checked(recorder)
+            assertEquals(first, second)
+            val before = requests.size
+
+            recorder.record(first).join()
+
+            assertEquals(before, requests.size)
+            assertTrue(writes.isEmpty())
+            assertFalse(journal.exists())
+            assertTrue((recorder.state.value as Recording.Checked).title === second)
+            recorder.record(second).join()
+            assertTrue(recorder.state.value is Recording.Recorded)
+        }
+
+    @Test
     fun `an unconfirmed edit leaves verify-only recovery and never publishes`() =
         runBlocking {
             val recorder = recorder()

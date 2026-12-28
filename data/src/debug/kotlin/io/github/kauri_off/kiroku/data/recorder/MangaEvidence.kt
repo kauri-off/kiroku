@@ -48,7 +48,7 @@ internal fun mangaReply(
     values: JsonElement?,
 ): Kept = Sanitiser(emptyMap()).privateAnswer(name, status, values)
 
-internal fun JsonObject.mangaText(key: String): String? =
+internal fun JsonObject.recorderText(key: String): String? =
     (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
 
 internal const val MANGA_VERSION = "updated_at"
@@ -56,7 +56,7 @@ internal const val MANGA_VERSION = "updated_at"
 internal fun JsonObject.projectMangaCheckpoint(): JsonObject? {
     val values = projectMangaValues() ?: return null
     if (MANGA_VERSION !in this) return values
-    val updated = mangaText(MANGA_VERSION)?.let(::updatedAtOf) ?: return null
+    val updated = recorderText(MANGA_VERSION)?.let(::updatedAtOf) ?: return null
     return JsonObject(values + (MANGA_VERSION to JsonPrimitive(updated.toString())))
 }
 

@@ -46,14 +46,12 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import okhttp3.Response
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
-import java.security.MessageDigest
 import java.util.UUID
 
 // The title a recording is made on, as MAL names it.
@@ -309,15 +307,15 @@ class SignedInRecorder internal constructor(
     fun record(title: RecordedTitle): Job =
         act {
             val checked = shown.value as? Recording.Checked ?: return@act
+            if (checked.title !== title) return@act
             val owner = checkedOwner ?: return@act
             journal.read()?.let { left ->
                 shown.value = Recording.Leftover(left.title, left.recoveryStatus, null)
                 return@act
             }
-            when {
-                title.media == RecorderMedia.Anime && checked.title == title -> shown.value = owner.ran(title)
-                checked.title === title && title.media == RecorderMedia.Manga ->
-                    runManga(title, owner, checkNotNull(mangaFiles))
+            when (title.media) {
+                RecorderMedia.Anime -> shown.value = owner.ran(title)
+                RecorderMedia.Manga -> runManga(title, owner, checkNotNull(mangaFiles))
             }
         }
 
@@ -370,7 +368,7 @@ class SignedInRecorder internal constructor(
                     }
                 val expected = if (readOnly) ListAfter.Unresolved else ListAfter.Left
                 if (list != expected) return@act
-            } else if (readOnly) {
+            } else if (readOnly != (left.animeProof == null)) {
                 return@act
             }
             val stopped = (shown.value as? Recording.Stopped)?.takeIf { it.title == left.title && left.title.media == RecorderMedia.Manga }
@@ -387,10 +385,9 @@ class SignedInRecorder internal constructor(
 
     private val Journal.Left.recoveryStatus: ListAfter
         get() =
-            if (title.media == RecorderMedia.Manga && (removableMangaProof == null || mangaExplicitRemoval)) {
-                ListAfter.Unresolved
-            } else {
-                ListAfter.Left
+            when (title.media) {
+                RecorderMedia.Anime -> if (animeProof == null) ListAfter.Unresolved else ListAfter.Left
+                RecorderMedia.Manga -> if (removableMangaProof == null || mangaExplicitRemoval) ListAfter.Unresolved else ListAfter.Left
             }
 
     // Back to the start, unless work is running or a title may still be on the list.
@@ -474,17 +471,19 @@ class SignedInRecorder internal constructor(
         owner: SessionOwner,
         pending: File,
     ) {
+        var previousOffset: Int? = null
         var offset = 0
         repeat(capture.pages) { index ->
             val name = capture.answer(index)
             val answer = send(name, get("${capture.request}&offset=$offset"), owner, RequestKind.PrivateRead)
             storePrivate(name, answer.kept, pending)
             expect(name, answer.status, ::ok)
-            val next = nextReadOffset(capture, name, answer, offset) ?: return
+            val next = nextReadOffset(capture, name, answer, offset, previousOffset) ?: return
             if (index == capture.pages - 1) {
                 if (capture == ReadCapture.Suggestions) return
                 throw Halted(Halt.Unexpected(answer.status), name)
             }
+            previousOffset = offset
             offset = next
         }
     }
@@ -494,25 +493,19 @@ class SignedInRecorder internal constructor(
         name: String,
         answer: Answer,
         offset: Int,
-    ): Int? {
-        val invalid = Halted(Halt.Unexpected(answer.status), name)
-        val page = answer.page ?: throw invalid
-        val entries = page["data"] as? JsonArray ?: throw invalid
-        val paging = page["paging"]?.takeUnless { it is JsonNull }
-        if (paging == null) {
-            if (capture == ReadCapture.MangaList) throw invalid
-            return null
-        }
-        val next = (paging as? JsonObject ?: throw invalid)["next"]?.takeUnless { it is JsonNull } ?: return null
-        return (next as? JsonPrimitive)
-            ?.takeIf { it.isString }
-            ?.content
-            ?.toHttpUrlOrNull()
-            ?.queryParameterValues("offset")
-            ?.singleOrNull()
-            ?.toIntOrNull()
-            ?.takeIf { it > offset && (capture != ReadCapture.MangaList || it - offset == entries.size) } ?: throw invalid
-    }
+        previousOffset: Int?,
+    ): Int? =
+        runCatching {
+            val page = checkNotNull(answer.page)
+            val entries = page.getValue("data") as JsonArray
+            val paging = page["paging"]?.takeUnless { it is JsonNull }?.jsonObject
+            if (capture == ReadCapture.MangaList) {
+                checkNotNull(paging).checkListContinuation(previousOffset, entries.size)
+            }
+            val next = paging?.listOffset("next")
+            check(next == null || (next > offset && (capture != ReadCapture.MangaList || next - offset == entries.size)))
+            next
+        }.getOrElse { throw Halted(Halt.Unexpected(answer.status), name) }
 
     private suspend fun checkedManga(
         id: Long,
@@ -523,7 +516,7 @@ class SignedInRecorder internal constructor(
             val answer = askManga(CHECK, get("manga/$id?fields=id,title"), owner, ::knownOrNot)
             if (answer.status == NOT_FOUND) throw Halted(Halt.NoSuchTitle, CHECK)
             val page = answer.result ?: throw Halted(Halt.Unexpected(answer.status), CHECK)
-            val name = page.text("title")
+            val name = page.recorderText("title")
             if (page.positiveId() != id || name == null) throw Halted(Halt.Unexpected(answer.status), CHECK)
             val title = RecordedTitle(id, name, 0, RecorderMedia.Manga)
             if (mangaMembership(title, owner, ABSENT).present) throw Halted(Halt.OnTheList, ABSENT)
@@ -845,55 +838,77 @@ class SignedInRecorder internal constructor(
             val before = ownList(checked.id)
             val absent = ask(ABSENT, entry(checked.id, MalFields.OWN_ENTRY), expected = ::knownOrNot)
             val title = recordable(absent, checked.id)
+            val intent = Journal.Left(title, user)
             asOwner(this, JOURNAL) {
-                filed(JOURNAL) { journal.write(Journal.Left(title, user)) }
+                filed(JOURNAL) { journal.write(intent) }
                 written = true
             }
             try {
-                changes(title, first)
+                changes(intent, first)
             } finally {
                 if (!first.uncertain) {
                     filed(JOURNAL) { journal.deleteConfirmed() }
                     written = false
                 }
             }
+            val list = compared(title, before)
             filed(RUN) { keep(files.run, files.recorded) }
-            return Recording.Recorded(title, stored, files.recorded, compared(title, user, before))
+            return Recording.Recorded(title, stored, files.recorded, list)
         } catch (halted: Halted) {
             val left = if (written) journal.read() else null
-            val list =
-                when {
-                    !written -> ListAfter.Untouched
-                    left == null -> ListAfter.Removed
-                    !first.uncertain -> ListAfter.Left
-                    // MAL answers, so the title can be taken off now; otherwise that waits for the next start.
-                    (halted.halt is Halt.Unexpected || halted.halt is Halt.Storage) && removed(left) == null -> ListAfter.Removed
-                    else -> ListAfter.Left
+            val recovered =
+                if (left != null && first.uncertain && (halted.halt is Halt.Unexpected || halted.halt is Halt.Storage)) {
+                    removeAnime(left)
+                } else {
+                    null
                 }
-            return Recording.Stopped(checked, halted.at, halted.halt, stored, files.run, list)
+            val list = recovered?.list ?: left?.recoveryStatus ?: if (written) ListAfter.Removed else ListAfter.Untouched
+            return Recording.Stopped(checked, halted.at, halted.halt, stored, files.run, list, recovered?.halt)
         }
     }
 
-    // The fixed list of changes, each read back; the title is on the list from the first to the removal.
     private suspend fun SessionOwner.changes(
-        title: RecordedTitle,
+        intent: Journal.Left,
         first: PatchAttempt,
     ) {
+        val title = intent.title
+        var row: AnimeRow? = null
         for ((index, write) in OwnTitleWrites.withIndex()) {
             val adds = index == 0
-            ask(
-                write.name,
-                patch(title.id, write.form(title.episodes)),
-                expected = if (adds) ::ok else ::answered,
-                attempt = first.takeIf { adds },
-            )
-            ask("${write.name}_read", entry(title.id, READ_BACK))
+            if (!adds) verifyAnime(intent, checkNotNull(row), READ, kept = false)
+            val form = write.form(title.episodes)
+            val reply = send(write.name, patch(title.id, form), this, RequestKind.Anime, first.takeIf { adds })
+            if (reply.status == OK) {
+                val next = reply.result?.animeRow()?.takeIf { it.confirms(row, form, title.episodes) }
+                filed(JOURNAL) { journal.write(intent.copy(animeProof = next?.proof(intent))) }
+                row = next
+            }
+            storeAnime(write.name, reply)
+            expect(write.name, reply.status, if (adds) ::ok else ::answered)
+            verifyAnime(intent, row ?: throw Halted(Halt.Unexpected(reply.status), write.name), "${write.name}_read")
         }
-        ask("entry_full", entry(title.id, MalFields.OWN_ENTRY))
+        val last = checkNotNull(row)
+        verifyAnime(intent, last, "entry_full", fields = MalFields.OWN_ENTRY)
         ask(REMOVED, delete(title.id))
-        offTheList(ask("removed_read", entry(title.id, READ_BACK), expected = ::knownOrNot), title.id, "removed_read")
-        journal.delete()
+        val after = ask("removed_read", entry(title.id, READ_BACK), expected = ::knownOrNot).animeStatus(title.id, "removed_read")
+        if ((after as? JsonObject)?.animeRow() != last) filed(JOURNAL) { journal.write(intent) }
+        if (after != null) throw Halted(Halt.StillOnTheList, "removed_read")
+        if (currentAnimeStatus(title.id) != null) throw Halted(Halt.StillOnTheList, READ)
         ask("removed_again", delete(title.id), expected = ::knownOrNot)
+    }
+
+    private suspend fun SessionOwner.verifyAnime(
+        intent: Journal.Left,
+        row: AnimeRow,
+        at: String,
+        kept: Boolean = true,
+        fields: String = READ_BACK,
+    ) {
+        val read = ask(at, entry(intent.title.id, fields), kept)
+        if (read.result?.positiveId() != intent.title.id || (read.result?.get("my_list_status") as? JsonObject)?.animeRow() != row) {
+            filed(JOURNAL) { journal.write(intent) }
+            throw Halted(Halt.Unexpected(read.status), at)
+        }
     }
 
     private suspend fun recoveryOwner(): SessionOwner? {
@@ -907,43 +922,56 @@ class SignedInRecorder internal constructor(
     ): Recording.Leftover {
         begin(null)
         val manga = left.title.media == RecorderMedia.Manga
-        shown.value = Recording.Removing(left.title, checking = manga)
+        shown.value =
+            if (!manga && left.animeProof == null) Recording.Checking(left.title.id) else Recording.Removing(left.title, checking = manga)
         try {
             if (manga) return removeManga(left, readOnly = readOnly)
-            val owner = recoveryOwner() ?: return Recording.Leftover(left.title, ListAfter.Left, Halt.NotSignedIn)
-            val halt = owner.removed(left)
-            return Recording.Leftover(left.title, if (halt == null) ListAfter.Removed else ListAfter.Left, halt)
+            val owner = recoveryOwner() ?: return Recording.Leftover(left.title, left.recoveryStatus, Halt.NotSignedIn)
+            return owner.removeAnime(left)
         } finally {
-            if (manga && !currentCoroutineContext().isActive) {
-                shown.value = Recording.Leftover(left.title, ListAfter.Unresolved, Halt.Interrupted)
+            if (!currentCoroutineContext().isActive) {
+                shown.value = Recording.Leftover(left.title, if (manga) ListAfter.Unresolved else left.recoveryStatus, Halt.Interrupted)
             }
         }
     }
 
-    // Null once the title is off the list of the user the recording was made as; another user's list is not touched.
-    private suspend fun SessionOwner.removed(left: Journal.Left): Halt? =
-        try {
+    private suspend fun SessionOwner.removeAnime(left: Journal.Left): Recording.Leftover {
+        val title = left.title
+        var list = left.recoveryStatus
+        return try {
             val user = ask(USER, get("users/@me?fields=id"), kept = false)
             if (userOf(user, USER) != left.user) throw Halted(Halt.AnotherAccount, USER)
-            ask(REMOVED, delete(left.title.id), kept = false, expected = ::knownOrNot)
-            offTheList(ask(READ, entry(left.title.id, READ_BACK), kept = false, expected = ::knownOrNot), left.title.id, READ)
-            journal.delete()
-            null
+            var current = currentAnimeStatus(title.id)
+            if (left.matchesAnime(current)) {
+                ask(REMOVED, delete(title.id), kept = false, expected = ::knownOrNot)
+                current = currentAnimeStatus(title.id)
+                if (left.matchesAnime(current)) throw Halted(Halt.StillOnTheList, READ)
+            }
+            if (left.animeProof != null) filed(JOURNAL) { journal.write(left.copy(animeProof = null)) }
+            list = ListAfter.Unresolved
+            if (current != null || title.id in titlesOnTheList()) return Recording.Leftover(title, list, null)
+            filed(JOURNAL) { journal.deleteConfirmed() }
+            Recording.Leftover(title, if (left.animeProof == null) ListAfter.Absent else ListAfter.Removed, null)
         } catch (halted: Halted) {
-            halted.halt
+            Recording.Leftover(title, list, halted.halt)
         }
+    }
 
-    // The journal goes only on MAL's own answer for this title without an entry, or on MAL's word that it knows no such title.
-    private fun offTheList(
-        read: Answer,
+    private fun Answer.animeStatus(
         id: Long,
         at: String,
-    ) {
-        if (read.status == NOT_FOUND && read.page?.text("error") == UNKNOWN_TITLE) return
-        val title = read.result
-        if (read.status != OK || title?.positiveId() != id) throw Halted(Halt.Unexpected(read.status), at)
-        if (title["my_list_status"].holdsValues) throw Halted(Halt.StillOnTheList, at)
+    ): JsonElement? {
+        if (status == NOT_FOUND && page?.recorderText("error") == UNKNOWN_TITLE) return null
+        val title = result
+        if (status != OK || title?.positiveId() != id) throw Halted(Halt.Unexpected(status), at)
+        return title["my_list_status"]?.takeUnless { it is JsonNull }
     }
+
+    private suspend fun SessionOwner.currentAnimeStatus(id: Long): JsonElement? =
+        ask(READ, entry(id, READ_BACK), kept = false, expected = ::knownOrNot).animeStatus(id, READ)
+
+    private fun Journal.Left.matchesAnime(current: JsonElement?): Boolean =
+        animeProof != null && (current as? JsonObject)?.animeRow()?.proof(this) == animeProof
 
     private suspend fun lifetime() {
         val seconds = session.value.accessTokenLifetime() ?: return
@@ -962,7 +990,7 @@ class SignedInRecorder internal constructor(
         at: String,
     ): String {
         val id = answer.result?.positiveId() ?: throw Halted(Halt.Unexpected(answer.status), at)
-        return MessageDigest.getInstance("SHA-256").digest(id.toString().toByteArray()).joinToString("") { "%02x".format(it) }
+        return id.toString().recorderDigest()
     }
 
     private suspend fun SessionOwner.ownList(id: Long): Set<Long> {
@@ -1029,25 +1057,19 @@ class SignedInRecorder internal constructor(
             next
         }.getOrElse { throw Halted(Halt.Unexpected(status), at) }
 
-    // A title MAL's list still holds is journalled again, so that it can be taken off.
     private suspend fun SessionOwner.compared(
         title: RecordedTitle,
-        user: String,
         before: Set<Long>,
     ): ListAfter {
         val after =
             try {
                 titlesOnTheList()
             } catch (_: Halted) {
-                return ListAfter.Removed
+                return ListAfter.Unresolved
             }
-        if (title.id !in after) return if (after == before) ListAfter.Same else ListAfter.Differs
-        try {
-            journal.write(Journal.Left(title, user))
-        } catch (_: IOException) {
-            return ListAfter.Left
-        }
-        return ListAfter.Left
+        if (title.id in after) return ListAfter.Unresolved
+        filed(JOURNAL) { journal.deleteConfirmed() }
+        return if (after == before) ListAfter.Same else ListAfter.Differs
     }
 
     // The title of [answer] when a recording may be made on it: MAL knows it, it has ended, and it is not on the list.
@@ -1057,30 +1079,18 @@ class SignedInRecorder internal constructor(
     ): RecordedTitle {
         if (answer.status == NOT_FOUND) throw Halted(Halt.NoSuchTitle, ABSENT)
         val title = answer.result
-        val name = title?.text("title")
+        val name = title?.recorderText("title")
         val episodes = title?.integer("num_episodes")?.toIntOrNull()
         if (title?.positiveId() != id || name == null || episodes == null) throw Halted(Halt.Unexpected(answer.status), ABSENT)
         val halt =
             when {
-                title["my_list_status"].holdsValues -> Halt.OnTheList
-                title.text("status") != FINISHED -> Halt.NotFinished
+                answer.animeStatus(id, ABSENT) != null -> Halt.OnTheList
+                title.recorderText("status") != FINISHED -> Halt.NotFinished
                 episodes < FEWEST_EPISODES -> Halt.TooFewEpisodes
                 else -> return RecordedTitle(id, name, episodes)
             }
         throw Halted(halt, ABSENT)
     }
-
-    private val JsonElement?.holdsValues: Boolean
-        get() =
-            when (this) {
-                null, is JsonNull -> false
-                is JsonObject -> isNotEmpty()
-                is JsonArray -> isNotEmpty()
-                is JsonPrimitive -> true
-            }
-
-    private fun JsonObject.text(key: String): String? =
-        (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
 
     private fun JsonObject.integer(key: String): String? = (this[key] as? JsonPrimitive)?.takeUnless { it.isString }.integerText()
 
@@ -1144,12 +1154,23 @@ class SignedInRecorder internal constructor(
         request: Request.Builder,
         kept: Boolean = true,
         expected: (Int) -> Boolean = ::ok,
-        attempt: PatchAttempt? = null,
     ): Answer {
-        val answer = send(name, request, this, RequestKind.Anime, attempt)
-        if (kept) store(name, answer.kept)
+        val answer = send(name, request, this, RequestKind.Anime)
+        if (kept) storeAnime(name, answer)
         expect(name, answer.status, expected)
         return answer
+    }
+
+    private fun storeAnime(
+        name: String,
+        answer: Answer,
+    ) {
+        try {
+            store(name, answer.kept)
+        } catch (halted: Halted) {
+            if (answer.status in REFUSALS) throw Halted(Halt.Refused(answer.status), name)
+            throw halted
+        }
     }
 
     private fun expect(
@@ -1259,7 +1280,7 @@ class SignedInRecorder internal constructor(
         val read = request.method == "GET"
         if (read && body.source().request(MAX_LIST_PAGE + 1L)) return keepStatusOnly(name, code)
         val text = body.string()
-        val page = if (read && jsonType) text.uniqueJsonObject() else null
+        val page = if (jsonType && (read || request.method == "PATCH")) text.uniqueJsonObject() else null
         if (count) return keepStatusOnly(name, code, page)
         val sanitiser = Sanitiser(mapOf(accessToken to "access-token", http.clientId to "client-id"))
         return Attempt.Answered(Outcome.Success(Answer(code, sanitiser.asSent(name, code, text), page, jsonType)))
@@ -1288,7 +1309,7 @@ class SignedInRecorder internal constructor(
             }
         val jsonType = response.headers.isListJson()
         val objectBody = if (jsonType) body?.uniqueJsonObject() else null
-        val errorBody = body.takeIf { objectBody?.mangaText("error") != null }
+        val errorBody = body.takeIf { objectBody?.recorderText("error") != null }
         val refused = http.recordRefusal(status, response.headers, errorBody)
         if (refused || (status in DefinitiveMangaRejections && errorBody != null)) attempt?.uncertain = false
         if (!maySend()) return Attempt.Answered(Outcome.Failure(DataError.ListEnded))
