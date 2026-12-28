@@ -1608,13 +1608,23 @@ abstract class ListEngineContract {
     fun `W1 another optimistic step alone cannot supersede verification of a lost mark`() =
         runTest { verificationDuringRecovery(anotherStep = true) }
 
+    @Test
+    fun `W4 a cancelled removal's delayed verification cannot rebase a new step over stale progress`() =
+        runTest { verificationDuringRecovery(removing = true) }
+
+    @Test
+    fun `W4 a cancelled removal's delayed verification error cannot discard a new step`() =
+        runTest { verificationDuringRecovery(removing = true, failCheck = true) }
+
     private suspend fun TestScope.verificationDuringRecovery(
         failCheck: Boolean = false,
         anotherStep: Boolean = false,
+        removing: Boolean = false,
     ) {
         val s = subject()
         val anime = FixtureAnime.exactToWatch
         val failures = failures(s)
+        val removal = if (removing) localRemovalFailure(s, anime, failures) else null
         val checked = CompletableDeferred<Outcome<ListEntry?>>()
         val release = CompletableDeferred<Unit>()
         s.mal.unreadAnswers = 1
@@ -1629,7 +1639,7 @@ abstract class ListEngineContract {
             checked.await()
             if (anotherStep) s.server.failingLoads.value = true else s.editOnWebsite(anime, 15)
         }
-        checkNotNull(s.list.write(ListWrite.MarkNextWatched(anime)))
+        val change = checkNotNull(s.list.write(removal ?: ListWrite.MarkNextWatched(anime)))
         assertEquals(Outcome.Failure(DataError.ServerError), mark.await())
         val result = checked.await()
         if (failCheck) {
@@ -1642,6 +1652,11 @@ abstract class ListEngineContract {
         advanceTimeBy(3.seconds)
         val stored = checkNotNull(s.local.read(anime.id)?.entry)
         assertEquals(if (anotherStep) 12 else 15, stored.confirmed?.values?.watchedEpisodes)
+        if (removing) {
+            assertFalse(change.matchesAfter(null))
+            assertEquals(15, s.shownWatched(anime))
+            checkNotNull(s.list.write(ListWrite.MarkNextWatched(anime)))
+        }
         assertEquals(if (anotherStep) 14 else 16, s.shownWatched(anime))
         release.complete(Unit)
         settle()
@@ -1649,7 +1664,7 @@ abstract class ListEngineContract {
         assertEquals(expected, s.server.requests.map { it.values?.watchedEpisodes })
         assertEquals(expected.last(), s.serverWatched(anime))
         assertEquals(expected.last(), s.shownWatched(anime))
-        assertTrue(failures.isEmpty())
+        assertEquals(if (removing) 1 else 0, failures.size)
     }
 
     @Test
@@ -2176,8 +2191,8 @@ abstract class ListEngineContract {
     private suspend fun TestScope.localRemovalFailure(
         s: Subject,
         anime: Anime,
+        failures: List<WriteFailure> = failures(s),
     ): ListWrite.Retry {
-        val failures = failures(s)
         s.local.failingWrites = true
         assertNull(s.list.write(ListWrite.Remove(anime)))
         runCurrent()
@@ -2534,6 +2549,158 @@ abstract class ListEngineContract {
         s.server.failingLoads.value = false
         return save
     }
+
+    @Test
+    fun `W2 a held draft can retry over the unanswered save after verification fails`() = runTest { retryUnverifiedDraft() }
+
+    @Test
+    fun `W2 a held draft can retry after repeated failed checks and a failed rollback`() =
+        runTest { retryUnverifiedDraft(repeatCheck = true) }
+
+    @Test
+    fun `W2 a held draft retries only fields still eligible after verification fails`() =
+        runTest {
+            retryUnverifiedDraft(independent = ListField.Score)
+            retryUnverifiedDraft(independent = ListField.WatchedEpisodes)
+            retryUnverifiedDraft(independent = ListField.Status)
+        }
+
+    private suspend fun TestScope.retryUnverifiedDraft(
+        repeatCheck: Boolean = false,
+        independent: ListField? = null,
+    ) {
+        val s = subject()
+        val failures = failures(s)
+        val anime = FixtureAnime.exactToWatch
+        val before = fixtureValues(anime)
+        val first = before.copy(watchedEpisodes = 13, score = 9)
+        val draft = before.copy(watchedEpisodes = 14)
+        val save = draftAcrossRollback(s, first, draft)
+        s.mal.failingEntries = mapOf(anime.id to DataError.ServerError)
+        if (repeatCheck) {
+            s.server.failingLoads.value = true
+            checkNotNull(s.list.write(save))
+            s.local.writesToFail = 1
+            settle()
+            assertEquals(DataError.StorageError, failures.last().error)
+            s.server.failingLoads.value = false
+        }
+        val recovered =
+            when (independent) {
+                ListField.Score -> first.copy(score = 7)
+                ListField.WatchedEpisodes -> first.copy(watchedEpisodes = 15)
+                ListField.Status -> first.copy(status = ListStatus.OnHold)
+                else -> first
+            }
+        if (independent != null) s.server.editOnWebsite(anime, recovered)
+        checkNotNull(s.list.write(if (repeatCheck) failures.last().retry else save))
+        settle()
+        assertEquals(if (repeatCheck) 2 else 1, s.mal.entryReads)
+        assertEquals(1, s.mal.putsUnder.size)
+        assertEquals(if (repeatCheck) 3 else 2, failures.size)
+        assertEquals(recovered, s.shown(anime.id)?.values)
+        val failure = failures.last()
+        assertFalse(failure.settledBy(recovered))
+        s.mal.failingEntries = emptyMap()
+        checkNotNull(s.list.write(failure.retry))
+        settle()
+        val expected =
+            when (independent) {
+                ListField.Score -> draft.copy(score = 7)
+                ListField.WatchedEpisodes, ListField.Status -> recovered.copy(score = 8)
+                else -> draft
+            }
+        val sent = s.server.requests.last()
+        assertEquals(SentValues(expected, expected.changedFrom(recovered)), sent.values)
+        assertEquals(expected, s.server.entry(anime.id)?.values)
+        assertEquals(expected, s.shown(anime.id)?.values)
+    }
+
+    @Test
+    fun `W2 a refused request cannot justify overwriting a later website change when rollback failed`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            val failures = failures(s)
+            s.server.refusingWrites.value = true
+            s.server.failingLoads.value = true
+            checkNotNull(s.list.write(ListWrite.MarkNextWatched(anime)))
+            s.local.writesToFail = 1
+            settle()
+            assertEquals(DataError.StorageError, failures.single().error)
+            assertEquals(12, s.serverWatched(anime))
+            s.server.refusingWrites.value = false
+            s.server.offline.value = true
+            checkNotNull(s.list.write(ListWrite.SetWatched(anime, 14)))
+            settle()
+            assertEquals(2, failures.size)
+            s.server.failingLoads.value = false
+            s.server.offline.value = false
+            s.editOnWebsite(anime, 13)
+            assertEquals(Outcome.Success(Unit), s.list.sync())
+            assertNull(s.list.write(failures.last().retry))
+            settle()
+            assertEquals(13, s.serverWatched(anime))
+        }
+
+    @Test
+    fun `W2 a committed read retires unanswered values even if the server later returns to them`() =
+        runTest {
+            for (sync in listOf(true, false)) {
+                val s = subject()
+                val anime = FixtureAnime.exactToWatch
+                val failures = failures(s)
+                val before = fixtureValues(anime)
+                val first = before.copy(watchedEpisodes = 13, score = 9)
+                val draft = draftAcrossRollback(s, first, before.copy(watchedEpisodes = 14))
+                s.server.editOnWebsite(anime, before)
+                if (sync) {
+                    assertEquals(Outcome.Success(Unit), s.list.sync())
+                } else {
+                    val read = s.list.entryForEdit(anime.id, a.signIn) as Outcome.Success
+                    assertEquals(before, read.value?.values)
+                }
+                s.server.offline.value = true
+                checkNotNull(s.list.write(draft))
+                settle()
+                assertEquals(2, failures.size)
+                s.server.offline.value = false
+                s.server.editOnWebsite(anime, first)
+                assertEquals(Outcome.Success(Unit), s.list.sync())
+                assertNull(s.list.write(failures.last().retry))
+                settle()
+                assertEquals(first, s.server.entry(anime.id)?.values)
+            }
+        }
+
+    @Test
+    fun `S9 a delayed draft check cannot confirm its answer in the replacement list`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            val failures = failures(s)
+            val before = fixtureValues(anime)
+            val draft = draftAcrossRollback(s, before.copy(watchedEpisodes = 13, score = 9), before.copy(watchedEpisodes = 14))
+            val checked = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            s.mal.afterEntryRead = {
+                checked.complete(Unit)
+                release.await()
+            }
+            checkNotNull(s.list.write(draft))
+            checked.await()
+            s.session.value = b
+            runCurrent()
+            s.editOnWebsite(anime, 15)
+            assertEquals(Outcome.Success(Unit), s.list.sync())
+            checkNotNull(s.list.write(ListWrite.MarkNextWatched(anime, b.signIn)))
+            release.complete(Unit)
+            settle()
+            assertEquals(listOf(13, 16), s.server.requests.map { it.values?.watchedEpisodes })
+            assertEquals(listOf(a.signIn, a.signIn, b.signIn), s.mal.expectedOwners)
+            assertEquals(16, s.shownWatched(anime))
+            assertEquals(1, failures.size)
+        }
 
     @Test
     fun `W1 verification keeps both fields of a draft opened before rollback`() =
