@@ -10,15 +10,21 @@ import io.github.kauri_off.kiroku.core.list.ListSort
 import io.github.kauri_off.kiroku.core.list.SortDirection
 import io.github.kauri_off.kiroku.core.list.TabSort
 import io.github.kauri_off.kiroku.core.model.MangaId
+import io.github.kauri_off.kiroku.core.model.MangaListEntry
 import io.github.kauri_off.kiroku.core.model.MangaListSnapshot
 import io.github.kauri_off.kiroku.core.model.MangaReadingStatus
 import io.github.kauri_off.kiroku.core.model.Session
 import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.model.TitleLanguage
+import io.github.kauri_off.kiroku.core.model.Titles
 import io.github.kauri_off.kiroku.core.repository.Connection
+import io.github.kauri_off.kiroku.core.repository.Freshness
+import io.github.kauri_off.kiroku.core.repository.MangaListEdit
 import io.github.kauri_off.kiroku.core.repository.MangaListReader
+import io.github.kauri_off.kiroku.core.repository.MangaListStatus
 import io.github.kauri_off.kiroku.core.repository.PreferencesRepository
 import io.github.kauri_off.kiroku.wiring.MainDispatcherRule
+import io.github.kauri_off.kiroku.wiring.MovingClock
 import io.github.kauri_off.kiroku.wiring.showing
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -26,7 +32,6 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -35,9 +40,9 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Rule
 import org.junit.Test
-import java.time.Clock
 import java.time.Instant
 import java.time.ZoneOffset
 
@@ -46,6 +51,9 @@ class MangaListViewModelTest {
     private val dispatcher = StandardTestDispatcher()
     private val owner = SignInId("first")
     private val now = Instant.parse("2026-11-25T12:00:00Z")
+    private val clock = MovingClock(now, ZoneOffset.UTC)
+    private val language = MutableStateFlow(TitleLanguage.Romaji)
+    private val edits = MutableStateFlow(MangaEditingState())
     private var snapshot = MangaListSnapshot(owner, listOf(mangaEntry), now)
     private var hasStoredList = true
     private val online = MutableStateFlow(false)
@@ -83,16 +91,142 @@ class MangaListViewModelTest {
                 return withContext(NonCancellable) { answer.await() }
             }
         },
-        Clock.fixed(now, ZoneOffset.UTC),
+        clock,
         object : Connection {
             override fun observeOnline() = online.onStart { connectionAdmission.await() }
         },
         sessions,
-        flowOf(TitleLanguage.Romaji),
+        language,
         repo,
         saved,
+        edits,
         onRefreshFailed = failures::add,
     )
+
+    @Test
+    fun `typing and clearing the filter reuse the ordered pages and update the field immediately`() =
+        runTest(dispatcher) {
+            val alpha = mangaEntry.copy(id = MangaId(1), titles = Titles("Alpha"))
+            val moon = mangaEntry.copy(id = MangaId(2), titles = Titles("Moon"))
+            snapshot = snapshot.copy(entries = listOf(moon, alpha))
+            val vm = model()
+            try {
+                showing(vm.shown, vm.state)
+                runCurrent()
+                val ready = vm.state.value.content as MangaListContent.Ready
+
+                fun filter(
+                    event: MangaListEvent,
+                    text: String?,
+                    matches: List<MangaListEntry>?,
+                ) {
+                    vm.control(owner, event)
+                    assertEquals(text, vm.forDisplay(vm.state.value).filterText)
+                    Snapshot.sendApplyNotifications()
+                    runCurrent()
+                    assertSame(ready, vm.state.value.content)
+                    assertEquals(text, vm.state.value.filterText)
+                    assertEquals(matches, vm.state.value.matches)
+                }
+
+                filter(MangaListEvent.StartFilter, "", listOf(alpha, moon))
+                filter(MangaListEvent.FilterChanged("a"), "a", listOf(alpha))
+                filter(MangaListEvent.FilterChanged("AL"), "AL", listOf(alpha))
+                filter(MangaListEvent.FilterChanged("moon"), "moon", listOf(moon))
+                filter(MangaListEvent.FilterChanged(""), "", listOf(alpha, moon))
+                filter(MangaListEvent.EndFilter, null, null)
+
+                vm.control(owner, MangaListEvent.OpenSort(alpha.status))
+                vm.control(owner, MangaListEvent.SelectSort(ListSort.Title))
+                vm.control(owner, MangaListEvent.SelectDirection(SortDirection.Descending))
+                vm.control(owner, MangaListEvent.StartFilter)
+                Snapshot.sendApplyNotifications()
+                runCurrent()
+                assertEquals(listOf(moon, alpha), vm.state.value.matches)
+                assertEquals(1, cachedReads)
+                assertEquals(0, fetches)
+            } finally {
+                vm.viewModelScope.cancel()
+            }
+        }
+
+    @Test
+    fun `an active query follows the title language and pending edits to an unfamiliar status row`() =
+        runTest(dispatcher) {
+            val unfamiliar = MangaReadingStatus("rereading")
+            val row = mangaEntry.copy(titles = Titles("Tsuki", "Moon"), status = unfamiliar)
+            snapshot = snapshot.copy(entries = listOf(row))
+            val confirmed = MangaEditingState(owner, snapshot, signedIn = true)
+            edits.value = confirmed
+            val vm = model()
+            try {
+                showing(vm.shown, vm.state)
+                runCurrent()
+                vm.control(owner, MangaListEvent.StartFilter)
+                vm.control(owner, MangaListEvent.FilterChanged("moon"))
+                Snapshot.sendApplyNotifications()
+                runCurrent()
+                assertEquals(emptyList<MangaListEntry>(), vm.state.value.matches)
+                language.value = TitleLanguage.English
+                runCurrent()
+                assertEquals(listOf(row), vm.state.value.matches)
+
+                val edit = MangaListEdit(status = MangaListStatus.Completed, chaptersRead = 25)
+                edits.value = confirmed.copy(pending = mapOf(row.id to edit))
+                runCurrent()
+                val updated = edit.appliedTo(row)
+                val ready = vm.state.value.content as MangaListContent.Ready
+                assertEquals(listOf(updated), vm.state.value.matches)
+                assertEquals(listOf(updated), ready.pages[updated.status])
+                assertEquals(true, unfamiliar in ready.statuses)
+                edits.value = confirmed
+                runCurrent()
+                assertEquals(listOf(row), vm.state.value.matches)
+                assertEquals(listOf(row), (vm.state.value.content as MangaListContent.Ready).pages[unfamiliar])
+
+                assertEquals(true, ready.canEdit)
+                sessions.value = Session.Expired(owner)
+                runCurrent()
+                assertEquals(false, (vm.state.value.content as MangaListContent.Ready).canEdit)
+                assertEquals(listOf(row), vm.state.value.matches)
+            } finally {
+                vm.viewModelScope.cancel()
+            }
+        }
+
+    @Test
+    fun `filter input rechecks freshness and a pull with unchanged rows advances the poster attempt`() =
+        runTest(dispatcher) {
+            val unfamiliar = MangaReadingStatus("rereading")
+            val saved = SavedStateHandle().apply { saveMangaControls(MangaListControls(owner, unfamiliar)) }
+            val vm = model(saved)
+            try {
+                showing(vm.shown, vm.state)
+                runCurrent()
+                val fresh = vm.state.value.content as MangaListContent.Ready
+                assertEquals(false, unfamiliar in fresh.statuses)
+                clock.instant = now.plusSeconds(Freshness.list.inWholeSeconds)
+                vm.control(owner, MangaListEvent.StartFilter)
+                Snapshot.sendApplyNotifications()
+                runCurrent()
+                assertEquals(true, unfamiliar in (vm.state.value.content as MangaListContent.Ready).statuses)
+                assertEquals(0, fetches)
+
+                answer = CompletableDeferred()
+                vm.refresh()
+                runCurrent()
+                assertEquals(true, (vm.state.value.content as MangaListContent.Ready).refreshing)
+                answer.complete(Outcome.Success(snapshot.copy(syncedAt = clock.instant)))
+                runCurrent()
+                val refreshed = vm.state.value.content as MangaListContent.Ready
+                assertEquals(false, refreshed.refreshing)
+                assertEquals(false, unfamiliar in refreshed.statuses)
+                assertEquals(fresh.posterAttempt + 1, refreshed.posterAttempt)
+                assertEquals(snapshot.entries, vm.state.value.matches)
+            } finally {
+                vm.viewModelScope.cancel()
+            }
+        }
 
     @Test
     fun `recreation during a chapters read sort write starts with the committed direction and order`() =
@@ -284,7 +418,7 @@ class MangaListViewModelTest {
                 assertEquals(TabSort(ListSort.Score, SortDirection.Ascending), vm.state.value.sortFor(planned))
                 assertEquals(defaultMangaSort, vm.state.value.sortFor(mangaEntry.status))
                 val replacement = SignInId("replacement")
-                snapshot = snapshot.copy(owner = replacement)
+                snapshot = snapshot.copy(owner = replacement, entries = listOf(mangaEntry.copy(chaptersRead = 42)))
                 sessions.value = Session.SignedIn(replacement)
                 runCurrent()
                 Snapshot.sendApplyNotifications()
@@ -294,6 +428,8 @@ class MangaListViewModelTest {
                 vm.control(owner, MangaListEvent.SelectTab(planned))
                 runCurrent()
                 assertEquals(replacement, vm.state.value.owner)
+                assertEquals(snapshot.entries, (vm.state.value.content as MangaListContent.Ready).entries)
+                assertEquals(null, vm.state.value.matches)
                 assertEquals(mangaEntry.status, vm.state.value.tab)
                 assertEquals(defaultMangaSort, vm.state.value.sortFor(planned))
                 assertEquals(null, vm.state.value.filterText)
