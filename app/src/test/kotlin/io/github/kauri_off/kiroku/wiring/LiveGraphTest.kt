@@ -290,6 +290,8 @@ class LiveGraphTest {
             val anime = FixtureAnime.exactToWatch
             val tap = Tap(MarkWatched(parts.source.name, anime.id, 2, Shown(2, 1, 2, now, now), owner), now)
             val notice = checkNotNull(graph.withoutScreen.notSaved)
+            val shown = EpisodeNotifications(context, tap.mark.source, { TitleLanguage.Romaji })
+            shown.post(anime, tap.mark.said, owner, alert = true)
             assertTrue(notice.couldNotSave(tap.mark, anime))
             TestScheduledWork.install(context)
             try {

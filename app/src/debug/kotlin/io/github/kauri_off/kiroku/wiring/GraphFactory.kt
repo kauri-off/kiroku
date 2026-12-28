@@ -69,7 +69,22 @@ internal val otherSource: OtherSource? = { context, clientId, clock, scope ->
             lateinit var graph: DemoGraph
             val alarm = DemoAlarm(scope) { graph.demo }
             val shown =
-                EpisodeNotifications(context, DataSource.Demo.key, { graph.titleLanguage.first() }) { owner, _ ->
+                EpisodeNotifications(
+                    context,
+                    DataSource.Demo.key,
+                    { graph.titleLanguage.first() },
+                    mayRestore = { mark ->
+                        val sent = graph.notifications.observeSent().first()
+                        val latest = sent.firstOrNull { it.anime.id == mark.title }
+                        val settings = graph.notifications.observeSettings().first()
+                        val entry = graph.list.observeEntry(mark.title).first()
+                        latest?.episode == mark.said.episode &&
+                            latest.airedAt == mark.said.airedAt &&
+                            entry != null &&
+                            settings.notifies(entry.status) &&
+                            entry.values.watchedEpisodes == mark.said.marks - 1
+                    },
+                ) { owner, _ ->
                     graph.withoutScreen.session().owner == owner
                 }
             // Gone with its process, as the demo is.

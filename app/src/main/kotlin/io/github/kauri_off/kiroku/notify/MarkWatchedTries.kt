@@ -69,14 +69,13 @@ class MarkWatchedTries(
         // Signed out since, or signed in again (a new sign-in, also of the same user after an expiry): the tap's list has ended.
         if (session.owner != mark.owner) return Tried.Dropped
         val ends = tappedAt + WAITED_AT_MOST
-        // A try that starts once the waiting has ended sends nothing, however late the system ran it.
-        if (!clock.instant().isBefore(ends)) return notSaved(notice, mark, null)
         val anime =
             try {
                 app.titleOnList(mark.title)
             } catch (_: DataException) {
                 return again(notice, mark, null, waitAfter(tried), ends)
             } ?: return notSaved(notice, mark, null)
+        if (!clock.instant().isBefore(ends)) return notSaved(notice, mark, anime)
         val work =
             try {
                 app.sendToList(ListWrite.MarkWatched(anime, mark.episode, mark.owner))

@@ -39,7 +39,8 @@ class EpisodeNotificationsTest {
     private var airedAt = Instant.parse("2026-11-12T09:00:00.123456789Z")
     private var language = TitleLanguage.Romaji
 
-    private fun notifications(gap: Duration = Duration.ZERO) = EpisodeNotifications(app, SOURCE, { language }, gap) { _, _ -> true }
+    private fun notifications(gap: Duration = Duration.ZERO) =
+        EpisodeNotifications(app, SOURCE, { language }, gap, mayRestore = { true }) { _, _ -> true }
 
     private val owner = SignInId("a")
     private val kagerou = FixtureAnime.exactToWatch
@@ -561,6 +562,8 @@ class EpisodeNotificationsTest {
             val shown = notifications()
             val (_, said) = announcement(gekkou, 2)
 
+            assertFalse(shown.couldNotSave(MarkWatched("another", gekkou.id, 2, said, owner), gekkou))
+            assertShownExactly()
             assertTrue(shown.couldNotSave(MarkWatched(SOURCE, gekkou.id, 2, said, owner), gekkou))
 
             assertEquals(gekkou.titles.romaji, episode(gekkou)!!.title)

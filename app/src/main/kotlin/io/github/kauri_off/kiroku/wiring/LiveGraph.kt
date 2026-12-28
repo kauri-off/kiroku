@@ -3,6 +3,7 @@ package io.github.kauri_off.kiroku.wiring
 import android.content.Context
 import io.github.kauri_off.kiroku.BuildConfig
 import io.github.kauri_off.kiroku.core.error.DataError
+import io.github.kauri_off.kiroku.core.error.DataException
 import io.github.kauri_off.kiroku.core.error.Outcome
 import io.github.kauri_off.kiroku.core.list.LocalList
 import io.github.kauri_off.kiroku.core.model.AnimeId
@@ -11,6 +12,7 @@ import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.model.owner
 import io.github.kauri_off.kiroku.core.notify.NotificationRuns
 import io.github.kauri_off.kiroku.core.notify.NotificationStore
+import io.github.kauri_off.kiroku.core.notify.notificationsAt
 import io.github.kauri_off.kiroku.core.repository.ListSource
 import io.github.kauri_off.kiroku.core.repository.ListWrite
 import io.github.kauri_off.kiroku.core.repository.SessionRepository
@@ -39,6 +41,7 @@ import io.github.kauri_off.kiroku.data.session.MalSession
 import io.github.kauri_off.kiroku.data.tenrai.TenraiScores
 import io.github.kauri_off.kiroku.notShown
 import io.github.kauri_off.kiroku.notify.EpisodeNotifications
+import io.github.kauri_off.kiroku.notify.MarkWatched
 import io.github.kauri_off.kiroku.notify.MarkWatchedWork
 import io.github.kauri_off.kiroku.signin.SignInOwner
 import kotlinx.coroutines.CancellationException
@@ -273,9 +276,41 @@ internal class LiveGraph(
     // What debug and preview builds keep of the notification engine's runs, for the debug menu; a release build keeps none.
     val runLog = liveRunLog(parts)
 
+    private val records = lazy { notificationStore(parts, preferences) }
+
+    private suspend fun mayRestore(mark: MarkWatched): Boolean {
+        if (!account.mayObserveAs(mark.owner)) return false
+        return try {
+            val store = records.onFirstUse(parts.scope)
+            val (owner, record) = store.read()
+            if (owner != mark.owner) return false
+            val title = record.titles[mark.title] ?: return false
+            if (!title.standing || title.standsAt != mark.said.episode || title.announced?.airedAt != mark.said.airedAt) return false
+            val settings = store.observeSettings().first()
+            val schedules = airing.observeSchedules().first()
+            val current = list.observeOwnedEntriesOf(setOf(mark.title)).first()
+            if (current.owner != mark.owner) return false
+            val one = record.copy(titles = mapOf(mark.title to title))
+            val result = notificationsAt(current.entries, schedules, settings, one, clock.instant())
+            result.standing.singleOrNull()?.marks == mark.said.marks
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: DataException) {
+            false
+        } catch (e: Exception) {
+            parts.unexpected(e)
+            false
+        }
+    }
+
     // The source's notifications on the device; making it posts and reads nothing.
     private val shown by lazy {
-        EpisodeNotifications(parts.context, parts.source.name, { titleLanguage.first() }) { owner, fromNotification ->
+        EpisodeNotifications(
+            parts.context,
+            parts.source.name,
+            { titleLanguage.first() },
+            mayRestore = ::mayRestore,
+        ) { owner, fromNotification ->
             account.mayObserveAs(owner) || (fromNotification && account.mayObserveWhileUnread(owner))
         }
     }
@@ -287,7 +322,7 @@ internal class LiveGraph(
             { airing },
             { connection },
             { shown },
-            { notificationStore(parts, preferences) },
+            { records.value },
             renew = { wayIn.run { } },
             reports = runLog,
         )

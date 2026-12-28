@@ -30,6 +30,7 @@ class EpisodeNotifications(
     override val source: String,
     private val language: suspend () -> TitleLanguage,
     private val gap: Duration = ENQUEUE_GAP,
+    private val mayRestore: suspend (MarkWatched) -> Boolean = { false },
     private val mayShowFailure: suspend (owner: SignInId, fromNotification: Boolean) -> Boolean = { _, _ -> false },
 ) : ShownNotifications,
     NotSavedNotice {
@@ -155,6 +156,7 @@ class EpisodeNotifications(
         anime: Anime?,
     ): Boolean =
         lock.withLock {
+            if (source != mark.source) return@withLock false
             val title = mark.title
             val was = episodes()[title]
             val posted = was?.details()
@@ -179,6 +181,7 @@ class EpisodeNotifications(
                     .build()
             channel()
             enqueue {
+                if (was == null && !mayRestore(mark)) return@withLock false
                 if (!mayShowFailure(mark.owner, anime == null)) return@withLock false
                 system.notify(tag(source, title), EPISODE_ID, failed)
             }

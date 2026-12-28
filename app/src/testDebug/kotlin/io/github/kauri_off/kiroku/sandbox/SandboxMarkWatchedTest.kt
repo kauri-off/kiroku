@@ -42,6 +42,7 @@ import io.github.kauri_off.kiroku.notify.PeriodicWorker
 import io.github.kauri_off.kiroku.notify.Tap
 import io.github.kauri_off.kiroku.notify.TestScheduledWork
 import io.github.kauri_off.kiroku.notify.Tried
+import io.github.kauri_off.kiroku.notify.WaitingEndWorker
 import io.github.kauri_off.kiroku.notify.markWatched
 import io.github.kauri_off.kiroku.scenario.Scenario
 import io.github.kauri_off.kiroku.scenario.WriteFault
@@ -656,6 +657,129 @@ class SandboxMarkWatchedTest {
         assertEquals(shownBefore, posted(soon)?.extras?.getCharSequence(Notification.EXTRA_TEXT))
     }
 
+    private fun action(): MarkWatched = checkNotNull(shadowOf(posted(soon)!!.actions.single().actionIntent).savedIntent.markWatched())
+
+    private fun dismiss() {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        manager.cancel(EpisodeNotifications.tag(SOURCE, soon), EpisodeNotifications.EPISODE_ID)
+    }
+
+    @Test
+    @Config(application = SandboxWorkerApplication::class)
+    fun `a deadline with a retry still waiting cannot restore an episode watched on screen`() {
+        TestScheduledWork.install(context)
+        val graph = announced()
+        (context as SandboxWorkerApplication).withoutScreen = graph.withoutScreen
+        val tap = Tap(action(), Instant.now())
+        graph.scenarios.set(Scenario(offline = true))
+        val request = MarkWatchedWork.tryOf(tap, Duration.ZERO)
+        assertEquals(ListenableWorker.Result.success(), waited { worker(request).doWork() })
+        val work = WorkManager.getInstance(context)
+        val retry = work.getWorkInfosByTag(MarkWatchedWork.tapTag(tap)).get().single()
+        assertEquals(WorkInfo.State.ENQUEUED, retry.state)
+
+        graph.scenarios.set(Scenario())
+        val anime = graph.entry(soon).anime
+        assertEquals(Outcome.Success(Unit), waited { graph.list.send(ListWrite.SetWatched(anime, tap.mark.said.episode)) })
+        waited { graph.withoutScreen.notificationRuns!!.run(RunTrigger.Changed) }
+        assertEquals(anime, waited { graph.withoutScreen.titleOnList(soon) })
+        assertEquals(emptyList<Any>(), ours())
+        val before = graph.asked()
+        val end =
+            TestListenableWorkerBuilder
+                .from(context, WaitingEndWorker::class.java)
+                .setInputData(request.workSpec.input)
+                .build()
+
+        assertEquals(ListenableWorker.Result.success(), waited { end.doWork() })
+
+        assertEquals(WorkInfo.State.ENQUEUED, work.getWorkInfoById(retry.id).get()!!.state)
+        assertEquals(emptyList<String>(), graph.requests(before))
+        assertEquals(emptyList<Any>(), ours())
+    }
+
+    @Test
+    fun `a late terminal answer cannot restore the withdrawn announcement`() {
+        val graph = announced()
+        val mark = action()
+        val anime = graph.entry(soon).anime
+        val delayed =
+            object : WithoutScreen by graph.withoutScreen {
+                override suspend fun sendToList(write: ListWrite): ListWork<Outcome<Unit>> {
+                    assertEquals(Outcome.Success(Unit), graph.list.send(ListWrite.SetWatched(anime, mark.said.episode)))
+                    graph.withoutScreen.notificationRuns!!.run(RunTrigger.Changed)
+                    assertEquals(emptyList<Any>(), ours())
+                    return ListWork.Done(Outcome.Failure(DataError.InvalidRequest))
+                }
+            }
+
+        waited { MarkWatchedTries(delayed, graph.clock, unexpected::add).attempt(mark, now(), 0) }
+
+        assertEquals(emptyList<Any>(), ours())
+    }
+
+    @Test
+    fun `an expired try for a dismissed but still relevant action shows the failure without sending`() {
+        val graph = announced()
+        val mark = action()
+        dismiss()
+        val before = graph.asked()
+
+        waited { graph.tries().attempt(mark, now().minus(MarkWatchedTries.WAITED_AT_MOST), 1) }
+
+        assertEquals(emptyList<String>(), graph.requests(before))
+        assertEquals(COULD_NOT_SAVE.format(mark.episode), posted(soon)?.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString())
+    }
+
+    @Test
+    fun `a deadline cannot replace a newer action or bring back its predecessor after dismissal`() {
+        val graph = announced()
+        val mark = action()
+        assertTrue(mark.episode < mark.said.episode)
+        val anime = graph.entry(soon).anime
+        assertEquals(Outcome.Success(Unit), waited { graph.list.send(ListWrite.SetWatched(anime, mark.episode)) })
+        waited { graph.withoutScreen.notificationRuns!!.run(RunTrigger.Changed) }
+        val newer = action()
+        assertEquals(mark.episode + 1, newer.episode)
+
+        waited { graph.tries().gaveUp(mark) }
+        assertEquals(newer, action())
+        dismiss()
+        waited { graph.tries().gaveUp(mark) }
+        assertEquals(null, posted(soon))
+        waited { graph.tries().gaveUp(newer) }
+        assertEquals(COULD_NOT_SAVE.format(newer.episode), posted(soon)?.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString())
+    }
+
+    @Test
+    fun `a deadline cannot restore a previous airing after a newer episode with the same action was dismissed`() {
+        val graph = announced()
+        val mark = action()
+        val next = graph.coming().single { it.anime.id == soon }
+        time.ahead += Duration.between(now(), next.notifyAt).plusSeconds(1)
+        waited { graph.withoutScreen.notificationRuns!!.run(RunTrigger.Periodic) }
+        val newer = action()
+        assertTrue(newer.said.episode > mark.said.episode)
+        assertEquals(mark.episode, newer.episode)
+        dismiss()
+
+        waited { graph.tries().gaveUp(mark) }
+
+        assertEquals(null, posted(soon))
+    }
+
+    @Test
+    fun `a deadline cannot restore an announcement after notifications were disabled`() {
+        val graph = announced()
+        val mark = action()
+        assertEquals(Outcome.Success(Unit), waited { graph.notifications.changeSettings { it.copy(on = false) } })
+        assertEquals(emptyList<Any>(), ours())
+
+        waited { graph.tries().gaveUp(mark) }
+
+        assertEquals(emptyList<Any>(), ours())
+    }
+
     // The person dismissed the notification before the write failed; the failure is still the engine's to take back.
     @Test
     fun `could not save for a dismissed notification goes when the list shows the episode watched, and at a sign-out with its summary`() {
@@ -664,10 +788,7 @@ class SandboxMarkWatchedTest {
             val title = graph.entry(soon)
             val announced = shown().getValue(soon)
             val mark = markOf(soon, title.values.watchedEpisodes + 2, graph.signIn())
-            context
-                .getSystemService(
-                    NotificationManager::class.java,
-                ).cancel(EpisodeNotifications.tag(SOURCE, soon), EpisodeNotifications.EPISODE_ID)
+            dismiss()
 
             assertEquals(Tried.NotSaved, waited { graph.tries().attempt(mark, now(), 0) })
             assertEquals(COULD_NOT_SAVE.format(mark.episode), posted(soon)?.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString())

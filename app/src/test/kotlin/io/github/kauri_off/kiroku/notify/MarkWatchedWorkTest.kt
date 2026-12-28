@@ -654,7 +654,13 @@ class TapsApplication :
     WithoutScreenOwner,
     HeldRunsOwner {
     val shown by lazy {
-        EpisodeNotifications(this, "test", { TitleLanguage.Romaji }, kotlin.time.Duration.ZERO) { owner, fromNotification ->
+        EpisodeNotifications(
+            this,
+            "test",
+            { TitleLanguage.Romaji },
+            kotlin.time.Duration.ZERO,
+            mayRestore = { true },
+        ) { owner, fromNotification ->
             if (app.unreadable) fromNotification else app.session.owner == owner
         }
     }
