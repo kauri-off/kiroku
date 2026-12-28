@@ -27,7 +27,9 @@ import io.github.kauri_off.kiroku.notShown
 import io.github.kauri_off.kiroku.wiring.DeviceClock
 import io.github.kauri_off.kiroku.wiring.reportUnexpected
 import io.github.kauri_off.kiroku.wiring.withoutScreen
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.Duration
 import java.time.Instant
@@ -177,19 +179,32 @@ class MarkWatchedWorker(
     }
 }
 
-// A day after a tap: when its tries still wait, for a connection the device never got or for their time, the title's
-// notification says it could not be saved. They are left to end themselves, sending nothing once the day is over, so
-// that the taps after them on the title keep their turn and a try that has just started is not cut off.
 class WaitingEndWorker(
     context: Context,
     parameters: WorkerParameters,
 ) : CoroutineWorker(context, parameters) {
     override suspend fun doWork(): Result {
         val tap = with(MarkWatchedWork) { inputData.tap() } ?: return Result.success()
-        val tries = WorkManager.getInstance(applicationContext).getWorkInfosByTagFlow(MarkWatchedWork.tapTag(tap)).first()
+        val work = WorkManager.getInstance(applicationContext)
+        val tries = work.getWorkInfosByTagFlow(MarkWatchedWork.tapTag(tap)).first()
         val waiting = tries.filterNot { it.state.isFinished }
         if (waiting.isEmpty() || waiting.any { it.state == WorkInfo.State.RUNNING }) return Result.success()
         val app = applicationContext.withoutScreen ?: return Result.success()
+        if (app.notSaved?.source != tap.mark.source) return Result.success()
+        // Emptying the retry keeps its successors in order. A retry already running owns the result.
+        for (retry in waiting) {
+            val empty =
+                OneTimeWorkRequest
+                    .Builder(MarkWatchedWorker::class.java)
+                    .setId(retry.id)
+                    .setConstraints(retry.constraints)
+                    .setInitialDelay(Duration.ofMillis(retry.initialDelayMillis))
+                    .addTag(MarkWatchedWork.sourceTag(tap.mark.source))
+                    .addTag(MarkWatchedWork.tapTag(tap))
+                    .build()
+            val updated = withContext(Dispatchers.IO) { work.updateWork(empty).get() }
+            if (updated != WorkManager.UpdateResult.APPLIED_IMMEDIATELY) return Result.success()
+        }
         MarkWatchedTries(app, DeviceClock, reportUnexpected).gaveUp(tap.mark)
         return Result.success()
     }

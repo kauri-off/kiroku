@@ -465,6 +465,33 @@ class MarkWatchedWorkTest {
     }
 
     @Test
+    fun `the deadline and the overdue retry report once in either order and leave the following tap runnable`() {
+        for (deadlineFirst in listOf(true, false)) {
+            val endsAt = Instant.now().plusMillis(500)
+            val tap = Tap(mark, endsAt.minus(MarkWatchedTries.WAITED_AT_MOST))
+            runBlocking { MarkWatchedWork.tapped(application, tap).forEach { it.await() } }
+            val retry = work.getWorkInfosByTag(MarkWatchedWork.tapTag(tap)).get().single()
+            val end = work.getWorkInfosByTag(MarkWatchedWork.endTag(tap)).get().single()
+            tapped()
+            val next = tries().single { it.state == WorkInfo.State.BLOCKED }
+            until { !Instant.now().isBefore(endsAt) }
+            val (first, last) = if (deadlineFirst) end to retry else retry to end
+
+            assertEquals(WorkInfo.State.SUCCEEDED, ran(first.id).state)
+            assertEquals("Could not save: episode\u00A04\u00A0watched", shown()?.text())
+            application.getSystemService(NotificationManager::class.java).cancelAll()
+            assertEquals(WorkInfo.State.SUCCEEDED, ran(last.id).state)
+
+            assertNull(shown())
+            assertTrue(app.sent.isEmpty())
+            assertEquals(WorkInfo.State.ENQUEUED, work.getWorkInfoById(next.id).get()!!.state)
+            assertEquals(WorkInfo.State.SUCCEEDED, ran(next.id).state)
+            assertEquals(listOf<ListWrite>(ListWrite.MarkWatched(title, 4, signIn)), app.sent.toList())
+            app.sent.clear()
+        }
+    }
+
+    @Test
     fun `once the tries have ended, the end of the waiting does nothing`() {
         tapped()
         ran(tries().single().id)
