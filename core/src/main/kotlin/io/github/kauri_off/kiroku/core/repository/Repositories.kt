@@ -290,8 +290,10 @@ data class WriteFailure(
     val retry: ListWrite.Retry get() = ListWrite.Retry(this)
 
     private val pending = if (write is ListWrite.Remove) MutableStateFlow(true) else null
-    internal val actionPending = pending?.asStateFlow() ?: write.actionPending
-    internal val superseded: Boolean get() = pending?.value == false
+    internal var saveRetry = if (write is ListWrite.Save && untouched != null) SaveRetry(write, untouched) else null
+    private val removalPending = pending?.asStateFlow()
+    internal val actionPending: StateFlow<Boolean>? get() = removalPending ?: saveRetry?.pending ?: write.actionPending
+    internal val superseded: Boolean get() = pending?.value == false || saveRetry?.pending?.value == false
 
     @Volatile
     internal var observedRemoval: ListValues? = null
@@ -316,22 +318,7 @@ data class WriteFailure(
         if (write is ListWrite.Remove && untouched == null && observedRemoval?.sameAsWritten(current) == false) return null
         val untouched = untouched ?: return write
         return when (write) {
-            is ListWrite.Save -> {
-                val named = write.only ?: ListField.entries.toSet()
-                val held = untouched.values + write.values
-                val kept =
-                    ListField.units.flatMapTo(mutableSetOf()) { unit ->
-                        val set = unit.filterTo(mutableSetOf()) { it in named }
-                        // The fields it sets and the status, so a date outlives a newer step that leaves the status alone.
-                        val judged = if (ListField.Status in unit) set + ListField.Status else set
-                        if (set.isNotEmpty() && held.any { it.agrees(current, judged) }) set else emptySet()
-                    }
-                when {
-                    kept.isEmpty() -> null
-                    kept == named -> write
-                    else -> write.copy(only = kept)
-                }
-            }
+            is ListWrite.Save -> checkNotNull(saveRetry).left(current)
             is ListWrite.Remove -> write.takeIf { current == null || untouched.values.any { it.sameAsWritten(current) } }
             else -> write
         }
@@ -345,6 +332,56 @@ data class WriteFailure(
             is ListWrite.Remove -> current == null && !uncertainMembership
             else -> false
         }
+}
+
+internal class SaveRetry(
+    write: ListWrite.Save,
+    untouched: Untouched,
+) {
+    private class Remaining(
+        val write: ListWrite.Save,
+        val possible: Set<ListValues?>,
+    )
+
+    @Volatile
+    private var remaining = Remaining(write, untouched.values + write.values)
+    private val active = MutableStateFlow(true)
+    val pending = active.asStateFlow()
+
+    fun observe(
+        current: ListValues?,
+        written: Set<ListField> = emptySet(),
+    ): Boolean {
+        val left = left(current, written)
+        if (left == null) {
+            active.value = false
+            return false
+        }
+        remaining = Remaining(left, setOf(current))
+        return true
+    }
+
+    fun left(
+        current: ListValues?,
+        written: Set<ListField> = emptySet(),
+    ): ListWrite.Save? {
+        val state = remaining
+        val write = state.write
+        if (!active.value || write.addOnly && current != null) return null
+        val named = write.only ?: ListField.entries.toSet()
+        val kept =
+            ListField.units.flatMapTo(mutableSetOf()) { unit ->
+                val set = unit.intersect(named)
+                val judged = if (ListField.Status in unit) set + ListField.Status else set
+                if (judged.any { it in written }) return@flatMapTo emptySet()
+                if (set.isNotEmpty() && state.possible.any { it.agrees(current, judged) }) set else emptySet()
+            }
+        return when {
+            kept.isEmpty() -> null
+            kept == named -> write
+            else -> write.copy(only = kept)
+        }
+    }
 }
 
 // Both are no entry, or both hold the same value in each of [fields].

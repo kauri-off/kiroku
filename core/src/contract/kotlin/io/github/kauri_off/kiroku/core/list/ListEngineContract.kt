@@ -1598,6 +1598,86 @@ abstract class ListEngineContract {
         }
 
     @Test
+    fun `W2 a later entry check vetoes removal even when recovery committed the original count`() =
+        runTest {
+            val s = lateEntryCheck(removing = true)
+            settle()
+            assertTrue(s.server.requests.none { it.values == null })
+            assertEquals(15, s.serverWatched(FixtureAnime.exactToWatch))
+            assertEquals(15, s.shownWatched(FixtureAnime.exactToWatch))
+        }
+
+    @Test
+    fun `W2 contradictory evidence cancels removal even if a fresh read finds the original count again`() =
+        runTest {
+            val s = lateEntryCheck(removing = true)
+            val anime = FixtureAnime.exactToWatch
+            s.mal.afterEntryRead = { s.editOnWebsite(anime, 12) }
+            settle()
+            assertTrue(s.server.requests.none { it.values == null })
+            assertEquals(12, s.serverWatched(anime))
+            assertEquals(12, s.shownWatched(anime))
+        }
+
+    @Test
+    fun `W2 agreeing entry and recovery checks allow removal without more reads`() =
+        runTest {
+            val s = lateEntryCheck(removing = true, changed = false)
+            settle()
+            assertEquals(2, s.mal.entryReads)
+            assertNull(s.serverWatched(FixtureAnime.exactToWatch))
+        }
+
+    @Test
+    fun `W1 a step follows the newer count when recovery captured the older one`() =
+        runTest {
+            val s = lateEntryCheck(removing = false)
+            settle()
+            assertEquals(16, s.serverWatched(FixtureAnime.exactToWatch))
+            assertEquals(16, s.shownWatched(FixtureAnime.exactToWatch))
+            assertEquals(3, s.mal.entryReads)
+        }
+
+    @Test
+    fun `W2 a step cannot guess between conflicting reads when fresh confirmation fails`() =
+        runTest {
+            val s = lateEntryCheck(removing = false)
+            val failures = failures(s)
+            s.mal.afterEntryRead = { s.mal.failingEntries = mapOf(FixtureAnime.exactToWatch.id to DataError.NoConnection) }
+            settle()
+            assertEquals(15, s.serverWatched(FixtureAnime.exactToWatch))
+            assertEquals(DataError.NoConnection, failures.single().error)
+            assertEquals(3, s.mal.entryReads)
+        }
+
+    private suspend fun TestScope.lateEntryCheck(
+        removing: Boolean,
+        changed: Boolean = true,
+    ): Subject {
+        val s = subject()
+        val anime = FixtureAnime.exactToWatch
+        val other = FixtureAnime.oneShortOfTotal
+        val edit = if (removing) localRemovalFailure(s, anime) else ListWrite.MarkNextWatched(anime)
+        s.server.failingWrites.value = true
+        s.server.writeLatency = { if (it.id == other.id) 1500.milliseconds else 1.seconds }
+        val mark = async { s.list.send(ListWrite.MarkWatched(anime, 13)) }
+        s.server.writing.first { it == 1 }
+        checkNotNull(s.list.write(ListWrite.MarkNextWatched(other)))
+        checkNotNull(s.list.write(edit))
+        assertEquals(Outcome.Failure(DataError.ServerError), mark.await())
+        s.server.failingWrites.value = false
+        advanceTimeBy(1250.milliseconds)
+        assertEquals(1, s.server.listDownloads)
+        if (changed) s.editOnWebsite(anime, 15)
+        advanceTimeBy(1.seconds)
+        assertEquals(2, s.mal.entryReads)
+        val stored = s.local.read(anime.id)?.entry
+        assertEquals(12, stored?.confirmed?.values?.watchedEpisodes)
+        assertEquals(1, s.local.downloads.size)
+        return s
+    }
+
+    @Test
     fun `W4 a delayed verification cannot overwrite newer progress committed by recovery`() = runTest { verificationDuringRecovery() }
 
     @Test
@@ -2564,6 +2644,104 @@ abstract class ListEngineContract {
             retryUnverifiedDraft(independent = ListField.WatchedEpisodes)
             retryUnverifiedDraft(independent = ListField.Status)
         }
+
+    @Test
+    fun `W2 a superseded draft score stays superseded when an independent save repeats an unanswered score`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            val before = fixtureValues(anime)
+            val recovered = before.copy(score = 7)
+            val retry = failedDraft(s, before.copy(watchedEpisodes = 14), recovered)
+            val scored = before.copy(score = 9)
+            checkNotNull(s.list.write(ListWrite.Save(anime, scored, setOf(ListField.Score))))
+            settle()
+            assertEquals(scored, s.shown(anime.id)?.values)
+            checkNotNull(s.list.write(retry))
+            settle()
+            val expected = scored.copy(watchedEpisodes = 14)
+            val sent = s.server.requests.last()
+            assertEquals(expected.carrying(ListField.WatchedEpisodes), sent.values)
+            assertEquals(expected, s.server.entry(anime.id)?.values)
+        }
+
+    @Test
+    fun `W2 confirming an unchanged rollback releases the other possible score`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            val before = fixtureValues(anime)
+            val retry = failedDraft(s, before.copy(watchedEpisodes = 14), before)
+            s.server.editOnWebsite(anime, before.copy(score = 9))
+            assertEquals(Outcome.Success(Unit), s.list.sync())
+            checkNotNull(s.list.write(retry))
+            settle()
+            assertEquals(before.copy(watchedEpisodes = 14, score = 9), s.server.entry(anime.id)?.values)
+        }
+
+    @Test
+    fun `W2 an independent save can supersede an unanswered score before recovery succeeds`() =
+        runTest {
+            val s = subject()
+            val failures = failures(s)
+            val anime = FixtureAnime.exactToWatch
+            val before = fixtureValues(anime)
+            val first = before.copy(watchedEpisodes = 13, score = 9)
+            val save = draftAcrossRollback(s, first, before.copy(watchedEpisodes = 14))
+            s.server.failingLoads.value = true
+            checkNotNull(s.list.write(save))
+            settle()
+            val retry = failures.last().retry
+            s.server.failingLoads.value = false
+            checkNotNull(s.list.write(ListWrite.Save(anime, first, setOf(ListField.Score))))
+            settle()
+            assertEquals(first, s.shown(anime.id)?.values)
+            checkNotNull(s.list.write(retry))
+            settle()
+            assertEquals(first.copy(watchedEpisodes = 14), s.server.entry(anime.id)?.values)
+        }
+
+    @Test
+    fun `W2 a draft loses progress and dates together even if the website restores an earlier candidate`() =
+        runTest {
+            val anime = FixtureAnime.exactToWatch
+            val before = fixtureValues(anime)
+            val first = before.copy(watchedEpisodes = 13, score = 9)
+            val draft = before.copy(watchedEpisodes = 14, finishDate = today)
+            val replacements =
+                listOf(first.copy(status = ListStatus.OnHold), first.copy(watchedEpisodes = 15), first.copy(finishDate = today))
+            for (changed in replacements) {
+                val s = subject()
+                val retry = failedDraft(s, draft, changed)
+                s.server.editOnWebsite(anime, first)
+                assertEquals(Outcome.Success(Unit), s.list.sync())
+                checkNotNull(s.list.write(retry))
+                settle()
+                val expected = first.copy(score = 8)
+                val sent = s.server.requests.last()
+                assertEquals(expected.carrying(ListField.Score), sent.values)
+                assertEquals(expected, s.server.entry(anime.id)?.values)
+            }
+        }
+
+    private suspend fun TestScope.failedDraft(
+        s: Subject,
+        draft: ListValues,
+        recovered: ListValues,
+    ): ListWrite.Retry {
+        val anime = FixtureAnime.exactToWatch
+        val failures = failures(s)
+        val first = fixtureValues(anime).copy(watchedEpisodes = 13, score = 9)
+        val save = draftAcrossRollback(s, first, draft)
+        s.mal.failingEntries = mapOf(anime.id to DataError.ServerError)
+        checkNotNull(s.list.write(save))
+        s.server.editOnWebsite(anime, recovered)
+        settle()
+        assertEquals(2, failures.size)
+        assertEquals(recovered, s.shown(anime.id)?.values)
+        s.mal.failingEntries = emptyMap()
+        return failures.last().retry
+    }
 
     private suspend fun TestScope.retryUnverifiedDraft(
         repeatCheck: Boolean = false,
