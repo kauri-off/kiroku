@@ -99,6 +99,7 @@ class ListViewModel(
         val session: Session? = null,
         // Counts the user's refreshes, each of which builds the pages again.
         val refreshes: Int = 0,
+        val posterAttempt: Int = 0,
         // Counts the owners of the list this view model has shown; nothing read for an earlier one is kept.
         val owners: Int = 0,
     )
@@ -430,6 +431,7 @@ class ListViewModel(
             sortSheetOpen = model.sortSheetOpen,
             filter = input.text,
             filterSession = input.session,
+            posterAttempt = model.posterAttempt,
             refreshing = model.refreshing,
             sessionExpired = session is Session.Expired,
             now = pages.now,
@@ -676,7 +678,12 @@ class ListViewModel(
             settled = true
             model.update {
                 if (again || it.orders == null) {
-                    it.copy(entries = synced.associateBy { entry -> entry.anime.id }, airing = schedule).orderedAll()
+                    it
+                        .copy(
+                            entries = synced.associateBy { entry -> entry.anime.id },
+                            airing = schedule,
+                            posterAttempt = if (again) it.posterAttempt + 1 else it.posterAttempt,
+                        ).orderedAll()
                 } else {
                     it
                 }

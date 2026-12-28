@@ -9,16 +9,35 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeDown
 import coil3.ImageLoader
 import coil3.request.ErrorResult
 import coil3.request.SuccessResult
+import io.github.kauri_off.kiroku.core.error.DataError
+import io.github.kauri_off.kiroku.core.error.Outcome
+import io.github.kauri_off.kiroku.core.fixtures.Fixtures
 import io.github.kauri_off.kiroku.core.model.AnimeId
 import io.github.kauri_off.kiroku.core.model.MangaId
+import io.github.kauri_off.kiroku.core.model.MangaListSnapshot
 import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.model.Titles
+import io.github.kauri_off.kiroku.core.repository.ListRepository
+import io.github.kauri_off.kiroku.core.repository.MangaListReader
 import io.github.kauri_off.kiroku.design.MotionBounds
 import io.github.kauri_off.kiroku.design.component.LocalRouteImages
 import io.github.kauri_off.kiroku.design.composeRule
@@ -29,13 +48,22 @@ import io.github.kauri_off.kiroku.list.ListFixtureStates
 import io.github.kauri_off.kiroku.list.ListMode
 import io.github.kauri_off.kiroku.list.ListOwner
 import io.github.kauri_off.kiroku.list.ListPane
+import io.github.kauri_off.kiroku.list.ListRoute
 import io.github.kauri_off.kiroku.list.ListScreen
 import io.github.kauri_off.kiroku.manga.MangaListState
 import io.github.kauri_off.kiroku.manga.mangaEntry
 import io.github.kauri_off.kiroku.manga.mangaListFixture
+import io.github.kauri_off.kiroku.shell.ShellMessages
 import io.github.kauri_off.kiroku.shell.rememberHostShowing
 import io.github.kauri_off.kiroku.wiring.Pictures.Companion.BLUE
 import io.github.kauri_off.kiroku.wiring.Pictures.Companion.RED
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -51,9 +79,10 @@ import org.robolectric.annotation.GraphicsMode
 @Config(qualifiers = "en-w411dp-h891dp")
 class ListPosterRefreshTest {
     private val compose = composeRule()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     @get:Rule
-    val rule = registered(compose)
+    val rule = registered(compose) { scope.cancel() }
 
     @get:Rule
     val pictures = Pictures()
@@ -154,6 +183,160 @@ class ListPosterRefreshTest {
     }
 
     @Test
+    fun aFilteredAnimeListRetriesAFailedReplacementOnlyAfterASuccessfulPull() {
+        val demo = TestGraph.over(scope)
+        val entry = Fixtures.reference.entries.first()
+
+        fun rows(url: String?) = listOf(entry.copy(anime = entry.anime.copy(titles = Titles(TITLE), posterUrl = url)))
+
+        val entries = MutableStateFlow(rows(null))
+        var answer = CompletableDeferred<Outcome<Unit>>()
+        var fetches = 0
+        val graph =
+            object : AppGraph by demo {
+                override val list =
+                    object : ListRepository by demo.list {
+                        override fun observeEntries() = entries
+
+                        override fun observeSyncedAt() = flowOf(demo.clock.instant())
+
+                        override suspend fun sync(expectedOwner: SignInId?): Outcome<Unit> {
+                            fetches++
+                            return answer.await()
+                        }
+                    }
+            }
+        showRoute(graph, ListMode.Anime)
+        compose.onNodeWithContentDescription("Filter by title").performClick()
+        compose.onNode(hasSetTextAction()).performTextReplacement("Paper")
+        val old = pictures.picture("/old.png", RED)
+        compose.runOnIdle { entries.value = rows(old) }
+        pictures.await(compose, old)
+        locatePoster()
+        val next = pictures.failing("/next.png")
+        compose.runOnIdle { entries.value = rows(next) }
+        pictures.await(compose, next)
+        assertTrue(pictures.result(next) is ErrorResult)
+        assertEquals(RED, pixel())
+
+        pull()
+        assertEquals(1, fetches)
+        compose.runOnIdle { answer.complete(Outcome.Failure(DataError.Refused)) }
+        compose.waitForIdle()
+        assertEquals(1, attempts(next))
+        answer = CompletableDeferred()
+        pictures.picture("/next.png", BLUE, held = true)
+        pull()
+        assertEquals(2, fetches)
+        assertEquals(1, attempts(next))
+        compose.runOnIdle { answer.complete(Outcome.Success(Unit)) }
+        compose.waitForIdle()
+        assertEquals(2, attempts(next))
+        assertEquals(RED, pixel())
+        pictures.release()
+        pictures.await(compose) { pictures.ended.any { it.first == next && it.second is SuccessResult } }
+        assertEquals(BLUE, pixel())
+        pull()
+        assertEquals(3, fetches)
+        assertEquals(2, attempts(next))
+    }
+
+    @Test
+    fun aPullJoiningMangaStartupRetriesOnlyFailedPostersWithoutReordering() = mangaStartup(join = true)
+
+    @Test
+    fun mangaStartupAloneDoesNotRetryFailedPosters() = mangaStartup(join = false)
+
+    @Test
+    fun aFailedMangaStartupWithAPullDoesNotRetryPosters() = mangaStartup(join = true, success = false)
+
+    private fun mangaStartup(
+        join: Boolean,
+        success: Boolean = true,
+    ) {
+        val demo = TestGraph.over(scope)
+        val now = demo.clock.instant()
+        val failed = pictures.failing("/failed.png")
+        val loaded = pictures.picture("/loaded.png", RED)
+        val first = mangaEntry.copy(id = MangaId(1), titles = Titles(TITLE), posterUrl = failed, updatedAt = now.minusSeconds(1))
+        val second = mangaEntry.copy(id = MangaId(2), titles = Titles("Other"), posterUrl = loaded, updatedAt = now.minusSeconds(2))
+        val rest =
+            (3L..16L).map { id ->
+                mangaEntry.copy(id = MangaId(id), titles = Titles("Book $id"), posterUrl = null, updatedAt = now.minusSeconds(id))
+            }
+        val answer = CompletableDeferred<Unit>()
+        var fetches = 0
+        val graph =
+            object : AppGraph by demo {
+                override val mangaList =
+                    object : MangaListReader {
+                        override suspend fun stored(owner: SignInId) =
+                            Outcome.Success(MangaListSnapshot(owner, listOf(first, second) + rest, now.minusSeconds(3600)))
+
+                        override suspend fun refresh(
+                            owner: SignInId,
+                            canDispatch: () -> Boolean,
+                        ): Outcome<MangaListSnapshot>? {
+                            if (!canDispatch()) return null
+                            fetches++
+                            answer.await()
+                            if (!success) return Outcome.Failure(DataError.Refused)
+                            val updated = listOf(first, second.copy(updatedAt = now)) + rest
+                            return Outcome.Success(MangaListSnapshot(owner, updated, now))
+                        }
+                    }
+            }
+        showRoute(graph, ListMode.Manga)
+        pictures.await(compose, failed)
+        pictures.await(compose, loaded)
+        assertTrue(pictures.result(failed) is ErrorResult)
+        assertEquals(1, fetches)
+        val row = compose.onNode(hasText(TITLE) and hasClickAction())
+        val initial = row.getUnclippedBoundsInRoot().top
+        pictures.picture("/failed.png", BLUE)
+        if (join) pull()
+        val scroll = SemanticsProperties.VerticalScrollAxisRange
+        val list = compose.onNode(SemanticsMatcher.keyIsDefined(scroll) and hasAnyDescendant(hasText(TITLE)))
+        list.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 20f) }
+        val top = row.getUnclippedBoundsInRoot().top
+        val position = list.fetchSemanticsNode().config[scroll].value()
+        assertTrue(top < initial)
+        assertEquals(1, attempts(failed))
+        compose.runOnIdle { answer.complete(Unit) }
+        compose.waitForIdle()
+        assertEquals(1, fetches)
+        assertEquals(top, row.getUnclippedBoundsInRoot().top)
+        assertEquals(position, list.fetchSemanticsNode().config[scroll].value())
+        if (join && success) {
+            pictures.await(compose) { pictures.ended.any { it.first == failed && it.second is SuccessResult } }
+            val image = capture()
+            assertTrue((0 until image.width).any { image.getPixel(it, image.height / 2) == BLUE })
+        }
+        assertEquals(if (join && success) 2 else 1, attempts(failed))
+        assertEquals(1, attempts(loaded))
+    }
+
+    private fun showRoute(
+        graph: AppGraph,
+        mode: ListMode,
+    ) {
+        val messages = ShellMessages(scope, graph.list)
+        compose.setContent {
+            KirokuTheme(dark = false, dynamicColor = false) {
+                ListRoute(graph, messages, rememberHostShowing(null), { _, _ -> }, {}, {}, mode, {}, {})
+            }
+        }
+        compose.waitForIdle()
+    }
+
+    private fun pull() {
+        compose.onRoot().performTouchInput { swipeDown(startY = centerY, endY = bottom) }
+        compose.waitForIdle()
+    }
+
+    private fun attempts(url: String) = pictures.asked.count { it.first == url }
+
+    @Test
     fun animeKeepsAnUnchangedPosterAcrossRefresh() = unchanged(ListMode.Anime)
 
     @Test
@@ -233,13 +416,17 @@ class ListPosterRefreshTest {
             }
         }
         pictures.await(compose, url)
-        val image = capture()
-        val red = (0 until image.width).filter { image.getPixel(it, image.height / 2) == RED }
-        x = (red.first() + red.last()) / 2
+        locatePoster()
         compose.runOnUiThread { pictures.loader.memoryCache!!.clear() }
         compose.mainClock.autoAdvance = false
         assertEquals(RED, pixel())
         return current
+    }
+
+    private fun locatePoster() {
+        val image = capture()
+        val red = (0 until image.width).filter { image.getPixel(it, image.height / 2) == RED }
+        x = (red.first() + red.last()) / 2
     }
 
     private fun update(next: Row): List<Int> {

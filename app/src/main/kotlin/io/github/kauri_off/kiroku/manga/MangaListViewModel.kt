@@ -52,6 +52,7 @@ internal class MangaListViewModel(
         val error: DataError? = null,
         val refreshing: Boolean = false,
         val orderPass: Int = 0,
+        val posterAttempt: Int = 0,
     )
 
     private val controls = mutableStateOf(saved.restoreMangaControls())
@@ -125,7 +126,7 @@ internal class MangaListViewModel(
                             ),
                         language = titles,
                         refreshing = current.refreshing,
-                        posterAttempt = current.orderPass,
+                        posterAttempt = current.posterAttempt,
                         canEdit = editing?.signedIn == true && account is Session.SignedIn,
                         confirmedStatuses = statuses,
                     )
@@ -257,6 +258,7 @@ internal class MangaListViewModel(
                     read()
                     return@launch
                 }
+                val retryPosters = forced || refreshPending
                 refreshPending = false
                 when (result) {
                     is Outcome.Success -> {
@@ -264,7 +266,11 @@ internal class MangaListViewModel(
                         val updated = result.value.takeIf { it.owner == owner }
                         page.value =
                             if (updated != null) {
-                                Page(updated, orderPass = page.value.orderPass + if (forced) 1 else 0)
+                                Page(
+                                    updated,
+                                    orderPass = page.value.orderPass + if (forced) 1 else 0,
+                                    posterAttempt = page.value.posterAttempt + if (retryPosters) 1 else 0,
+                                )
                             } else {
                                 Page(error = DataError.ListEnded)
                             }
@@ -274,7 +280,7 @@ internal class MangaListViewModel(
                     is Outcome.Failure -> {
                         if (result.error != DataError.NoConnection) recoveryPending = false
                         val kept = snapshot.takeUnless { result.error == DataError.ListEnded }
-                        page.value = Page(kept, result.error, orderPass = page.value.orderPass)
+                        page.value = page.value.copy(snapshot = kept, error = result.error, refreshing = false)
                         if (kept != null) onRefreshFailed(result.error)
                         loads.ended(
                             result.error.takeUnless { recoveryPending },
