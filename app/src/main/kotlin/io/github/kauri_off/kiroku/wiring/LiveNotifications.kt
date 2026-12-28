@@ -1,5 +1,6 @@
 package io.github.kauri_off.kiroku.wiring
 
+import io.github.kauri_off.kiroku.core.error.DataException
 import io.github.kauri_off.kiroku.core.error.Outcome
 import io.github.kauri_off.kiroku.core.model.Session
 import io.github.kauri_off.kiroku.core.notify.Coming
@@ -10,6 +11,8 @@ import io.github.kauri_off.kiroku.core.notify.NotificationStore
 import io.github.kauri_off.kiroku.core.notify.RunReport
 import io.github.kauri_off.kiroku.core.notify.RunTrigger
 import io.github.kauri_off.kiroku.core.notify.SentNotification
+import io.github.kauri_off.kiroku.core.notify.Shown
+import io.github.kauri_off.kiroku.core.notify.notificationsAt
 import io.github.kauri_off.kiroku.core.repository.AiringRepository
 import io.github.kauri_off.kiroku.core.repository.Connection
 import io.github.kauri_off.kiroku.core.repository.ListSource
@@ -17,12 +20,14 @@ import io.github.kauri_off.kiroku.core.repository.NotificationsRepository
 import io.github.kauri_off.kiroku.data.db.RoomNotificationStore
 import io.github.kauri_off.kiroku.data.preferences.StoredPreferences
 import io.github.kauri_off.kiroku.notify.EpisodeNotifications
+import io.github.kauri_off.kiroku.notify.MarkWatched
 import io.github.kauri_off.kiroku.notify.SystemAlarm
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import java.time.Instant
@@ -32,6 +37,40 @@ internal fun liveNotificationStore(
     parts: LiveParts,
     preferences: StoredPreferences,
 ): NotificationStore = RoomNotificationStore(parts.database, preferences, Dispatchers.IO, parts.unexpected)
+
+internal suspend fun AppGraph.isCurrentAction(
+    mark: MarkWatched,
+    unexpected: (Throwable) -> Unit,
+    records: suspend () -> NotificationStore,
+): Boolean {
+    try {
+        val store = records()
+        val (owner, record) = store.read()
+        if (owner != mark.owner) return false
+        val one = record.copy(titles = record.titles.filterKeys { it == mark.title })
+        val settings = store.observeSettings().first()
+        val schedules = airing.observeSchedules().first()
+        val current = list.observeOwnedEntriesOf(setOf(mark.title)).first()
+        if (current.owner != owner) return false
+        val result = notificationsAt(current.entries, schedules, settings, one, clock.instant())
+        val due = result.due.singleOrNull()
+        if (due != null) {
+            val (_, episode, toWatch, marks) = due.announcement
+            return mark.episode == marks && mark.said == Shown(episode, toWatch, marks, due.airedAt, due.notifyAt)
+        }
+        val standing = result.standing.singleOrNull() ?: return false
+        return standing.episode == mark.said.episode &&
+            standing.marks == mark.said.marks &&
+            record.titles[mark.title]?.announced?.airedAt == mark.said.airedAt
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: DataException) {
+        return false
+    } catch (e: Exception) {
+        unexpected(e)
+        return false
+    }
+}
 
 // What a debug or preview build keeps of the engine's runs for its menu; a release build keeps nothing.
 interface KeptRuns {

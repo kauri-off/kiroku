@@ -12,25 +12,23 @@ import io.github.kauri_off.kiroku.core.repository.MangaListStatus
 import io.github.kauri_off.kiroku.core.repository.readingStatus
 import io.github.kauri_off.kiroku.data.list.updatedAtOf
 import io.github.kauri_off.kiroku.data.network.MalHttp
-import io.github.kauri_off.kiroku.data.network.MalJson
 import io.github.kauri_off.kiroku.data.network.ReadAdmission
 import io.github.kauri_off.kiroku.data.network.ReadDeferred
-import io.github.kauri_off.kiroku.data.network.RepairedAnswer
+import io.github.kauri_off.kiroku.data.network.integerText
+import io.github.kauri_off.kiroku.data.network.strictJsonObject
 import io.github.kauri_off.kiroku.data.session.MalSession
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 
 internal class MalMangaListSource(
-    private val http: MalHttp,
+    http: MalHttp,
     private val session: MalSession,
     retired: (SignInId) -> Boolean = { false },
 ) : MangaListSource,
@@ -101,12 +99,7 @@ internal class MalMangaListSource(
             }
         return when (answer) {
             is Outcome.Failure -> answer
-            is Outcome.Success -> {
-                val repairs = mutableSetOf<String>()
-                val entries = answer.value.rows.map { it.toEntry(repairs) }
-                if (repairs.isNotEmpty()) http.unexpected(RepairedAnswer(repairs))
-                Outcome.Success(entries)
-            }
+            is Outcome.Success -> Outcome.Success(answer.value.rows)
         }
     }
 }
@@ -138,8 +131,8 @@ internal fun MangaListRow.toEntry(repairs: MutableSet<String>): MangaListEntry {
     ): Int? =
         read(key) {
             val primitive = it as? JsonPrimitive ?: return@read null
-            val number = primitive.intOrNull?.takeIf { n -> n in range }
-            if (number != null && (primitive.isString || !JsonInteger.matches(primitive.content))) {
+            val number = primitive.integerText()?.toIntOrNull()?.takeIf { n -> n in range }
+            if (number != null && primitive.isString) {
                 unverified += field
                 repairs += "list_status.$key"
             }
@@ -163,99 +156,7 @@ internal fun MangaListRow.toEntry(repairs: MutableSet<String>): MangaListEntry {
 
 private fun JsonElement.text(): String? = (this as? JsonPrimitive)?.takeIf { it.isString }?.content
 
-private const val INTEGER = "-?(?:0|[1-9][0-9]*)"
-private val JsonInteger = Regex(INTEGER)
-private val JsonToken =
-    Regex(
-        """\G(?:[ \t\r\n]++|[{}\[\]:,]|"(?:[^"\\\x00-\x1F]++|\\(?:["\\/bfnrt]|u[0-9A-Fa-f]{4}))*+"""" +
-            """|(?:true|false|null|$INTEGER(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)(?=$|[ \t\r\n,}\]]))""",
-    )
-
-private const val MAX_ACKNOWLEDGMENT_DEPTH = 64
-
-private class JsonStructure(
-    private val payload: String,
-    private val startsObject: (() -> (String) -> Boolean)?,
-) {
-    private var end = 0
-    private val tokens = JsonToken.toPattern().matcher(payload)
-    private var token = next()
-
-    fun isObject(): Boolean = token == "{" && value(0) && token == null && end == payload.length
-
-    private fun next(): String? {
-        while (tokens.find() && tokens.start() == end) {
-            end = tokens.end()
-            val value = tokens.group()
-            if (value[0] !in " \t\r\n") return value
-        }
-        return null
-    }
-
-    private fun take(expected: String): Boolean {
-        if (token != expected) return false
-        token = next()
-        return true
-    }
-
-    private fun value(depth: Int): Boolean {
-        if (depth == MAX_ACKNOWLEDGMENT_DEPTH) return false
-        return when (token) {
-            "{" -> {
-                val member = startsObject?.invoke()
-                collection("}", { takeMember(it, member) }, depth + 1)
-            }
-            "[" -> collection("]", ::value, depth + 1)
-            null, "}", "]", ":", "," -> false
-            else -> {
-                token = next()
-                true
-            }
-        }
-    }
-
-    private fun takeMember(
-        depth: Int,
-        checkName: ((String) -> Boolean)?,
-    ): Boolean {
-        val name = token ?: return false
-        if (name.first() != '"' || checkName?.invoke(name) == false) return false
-        token = next()
-        return take(":") && value(depth)
-    }
-
-    private fun collection(
-        close: String,
-        element: (Int) -> Boolean,
-        depth: Int,
-    ): Boolean {
-        token = next()
-        if (take(close)) return true
-        do {
-            if (!element(depth)) return false
-        } while (take(","))
-        return take(close)
-    }
-}
-
 private fun MangaListWriteAnswer.acknowledgesPatch(): Boolean {
     if (status != 200 || mediaType?.toMediaTypeOrNull()?.subtype?.equals("json", ignoreCase = true) != true) return false
-    return body?.strictMangaObject()?.let { it.isNotEmpty() && "error" !in it } == true
+    return body?.strictJsonObject()?.let { it.isNotEmpty() && "error" !in it } == true
 }
-
-internal fun String.uniqueMangaObject(): JsonObject? =
-    strictMangaObject {
-        val names = mutableSetOf<String>()
-        val add: (String) -> Boolean = { raw -> names.add(MalJson.decodeFromString<String>(raw)) }
-        add
-    }
-
-private fun String.strictMangaObject(startsObject: (() -> (String) -> Boolean)? = null): JsonObject? =
-    try {
-        if (isStrictMangaObject(startsObject)) MalJson.parseToJsonElement(this) as? JsonObject else null
-    } catch (_: SerializationException) {
-        null
-    }
-
-internal fun String.isStrictMangaObject(startsObject: (() -> (String) -> Boolean)? = null): Boolean =
-    JsonStructure(this, startsObject).isObject()

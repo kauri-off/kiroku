@@ -1,5 +1,6 @@
 package io.github.kauri_off.kiroku.data.recorder
 
+import io.github.kauri_off.kiroku.data.network.uniqueJsonObject
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -27,12 +28,14 @@ internal val FreeTexts = setOf("synopsis", "background")
 
 private val JsonNumber = Regex("""-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?""")
 
-internal fun privateReadJson(body: String): JsonElement? =
-    try {
-        Json.parseToJsonElement(body).takeIf { (it is JsonObject || it is JsonArray) && it.hasValidValues() }
+internal fun privateReadJson(body: String): JsonElement? {
+    if (!body.trimStart().startsWith("[")) return body.uniqueJsonObject()
+    return try {
+        Json.parseToJsonElement(body).takeIf { it is JsonArray && it.hasValidValues() }
     } catch (_: SerializationException) {
         null
     }
+}
 
 private fun JsonElement.hasValidValues(): Boolean =
     when (this) {

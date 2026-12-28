@@ -63,12 +63,13 @@ class SourceRulesTest {
                 "fun a() = graph.list.write(step)\n",
                 "fun a() = post(ShellMessage(text, ShellMessage.Action.Change(id)))\n",
                 "val list = graph.list\n",
+                "val entries = graph.list.observeEntries()\n",
                 "class A(private val own: ListSource) : ViewModel()\n",
             )
         for (source in planted) assertEquals(source, 1, readOnlyListProblems("A.kt", source).size)
         val clean =
-            "class A(private val own: Flow<List<ListEntry>>, private val failed: (DataError) -> Unit)\n" +
-                "val a = graph.list.observeEntries()\n"
+            "class A(private val own: Flow<OwnedEntries>, private val failed: (DataError) -> Unit)\n" +
+                "val a = graph.list.observeOwnedEntries()\n"
         assertEquals(0, readOnlyListProblems("A.kt", clean).size)
     }
 
@@ -561,12 +562,13 @@ class SourceRulesTest {
         assertTrue("$without", without.containsAll(known))
         assertTrue("$without", "LiveGraph.kt" !in without && "ListRoute.kt" !in without && "KirokuApplication.kt" !in without)
         assertEquals(emptyList<String>(), sources.flatMap { withoutScreenProblems(relative(it), it.readText()) })
-        // The type hands out neither the list nor the graph: its members are the runs, the list's two calls and the airing's,
-        // reads of the list and the session on the device, and the notice that a write could not be saved.
         val seam = sources.single { it.name == "WithoutScreen.kt" }.readText()
         val members = Regex("""interface WithoutScreen \{(.*?)\n\}""", RegexOption.DOT_MATCHES_ALL).find(KotlinSource(seam).code)
         val declared = Regex("""\b(val|fun)\s+(\w+)""").findAll(checkNotNull(members).groupValues[1]).map { it.groupValues[2] }.toList()
-        assertEquals(listOf("notificationRuns", "syncList", "sendToList", "updateAiring", "titleOnList", "session", "notSaved"), declared)
+        assertEquals(
+            listOf("notificationRuns", "syncList", "sendToList", "updateAiring", "titleOnList", "session", "enqueueTap", "notSaved"),
+            declared,
+        )
     }
 
     @Test

@@ -664,6 +664,84 @@ class ProfileViewModelTest {
         }
 
     @Test
+    fun `a pull before the returning profile sees an earlier refresh still reports and retries its own failure`() =
+        runTest(dispatcher) {
+            val app = opened()
+            val source = ScriptedUserLists(latency = 10.milliseconds)
+            val user = UserListKeeper(source, foregroundScope(), unexpected = { throw it }).beside(app.graph.user)
+            val profile = app.profile(ProfileOwner.Other(otherName), user = user)
+            val first = fixtures.otherUserList.take(1)
+            val second = fixtures.otherUserList.take(2)
+            source.has(otherName, listOf(UserListPart(first)))
+            val screen = showing(profile.state, profile.shown)
+            runCurrent()
+            advanceUntilIdle()
+            screen.cancel()
+            advanceTimeBy(STOPPED_AFTER)
+            runCurrent()
+            source.has(otherName, listOf(UserListPart(second)))
+            assertEquals(Outcome.Success(Unit), user.refreshList(otherName))
+
+            app.graph.connectionSays.value = false
+            source.failure = DataError.NoConnection
+            app.graph.readsHeld = true
+            showing(profile.state, profile.shown)
+            runCurrent()
+            assertEquals(statisticsOf(first), profile.shownContent().statistics)
+            profile.onEvent(ProfileEvent.Refresh)
+            runCurrent()
+            assertEquals(3, source.asked.size)
+            app.graph.readsHeld = false
+            runCurrent()
+            assertTrue(profile.state.value.refreshing)
+            assertEquals(statisticsOf(second), profile.shownContent().statistics)
+            advanceUntilIdle()
+            assertFalse(profile.state.value.refreshing)
+            assertEquals(3, source.asked.size)
+            assertEquals(
+                ShellMessage(ShellMessage.Text.RefreshFailed(DataError.NoConnection)),
+                app.messages.current.value
+                    ?.message,
+            )
+            source.failure = null
+            app.graph.connectionSays.value = true
+            advanceUntilIdle()
+            assertEquals(4, source.asked.size)
+            app.graph.connectionSays.value = false
+            runCurrent()
+            app.graph.connectionSays.value = true
+            advanceUntilIdle()
+            assertEquals(4, source.asked.size)
+        }
+
+    @Test
+    fun `a public pull is not retried when the name becomes the own profile while hidden`() =
+        runTest(dispatcher) {
+            val app = opened()
+            val user = OwnStore(app.graph.user, stored = fixtures.user)
+            val profile = app.profile(ProfileOwner.Other(otherName), user = user)
+            val screen = showing(profile.state, profile.shown)
+            runCurrent()
+            advanceUntilIdle()
+            app.graph.demo.server.offline.value = true
+            profile.onEvent(ProfileEvent.Refresh)
+            advanceUntilIdle()
+            assertEquals(wholeRead + 1, app.requests.size)
+
+            screen.cancel()
+            advanceTimeBy(STOPPED_AFTER)
+            user.held.value = fixtures.user.copy(name = otherName)
+            app.graph.demo.server.offline.value = false
+            advanceUntilIdle()
+            showing(profile.state, profile.shown)
+            runCurrent()
+            advanceUntilIdle()
+            assertTrue(profile.own.value)
+            assertEquals(wholeRead + 1, app.requests.size)
+            assertEquals(0, user.refreshes)
+        }
+
+    @Test
     fun `an offline pull on a fresh own profile is repeated when the connection returns`() =
         runTest(dispatcher) {
             val app = opened()

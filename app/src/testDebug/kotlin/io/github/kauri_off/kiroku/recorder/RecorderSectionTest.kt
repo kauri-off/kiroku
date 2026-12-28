@@ -85,6 +85,27 @@ class RecorderSectionTest {
     }
 
     @Test
+    fun `an unproven anime row offers only a recheck with the anime link`() {
+        show(Recording.Leftover(title, ListAfter.Unresolved, null))
+
+        compose.onNodeWithText("could not verify", substring = true).assertExists()
+        compose.onNodeWithText("myanimelist.net/anime/1", substring = true).assertExists()
+        compose.onNodeWithText("Remove now").assertDoesNotExist()
+        compose.onNodeWithText("Check title").assertIsNotEnabled()
+        compose.onNodeWithText("Check again").performClick()
+        assertEquals(listOf(RecorderEvent.Recheck), events)
+    }
+
+    @Test
+    fun `checking the anime title uses the title progress message`() {
+        show(Recording.Checking(title.id))
+
+        compose.onNodeWithText("Asking MyAnimeList about the title").assertExists()
+        compose.onNodeWithText("Checking your manga list on MyAnimeList").assertDoesNotExist()
+        compose.onNodeWithText("Check title").assertIsNotEnabled()
+    }
+
+    @Test
     fun `an unproven manga row offers a recheck while holding new recordings`() {
         val manga = title.copy(episodes = 0, media = RecorderMedia.Manga)
         showManga(Recording.Leftover(manga, ListAfter.Unresolved, null))
@@ -133,7 +154,7 @@ class RecorderSectionTest {
         compose.onNodeWithText("Kiroku will add this title to your list on MyAnimeList", substring = true).assertExists()
         val requests = "It sends\u00A0$RecordingRequests\u00A0requests, two seconds apart, which takes about two minutes"
         compose.onNodeWithText(requests).assertExists()
-        assertEquals(47, RecordingRequests)
+        assertEquals(66, RecordingRequests)
         assertEquals(emptyList<RecorderEvent>(), events)
 
         compose.onNodeWithText("Cancel").performClick()

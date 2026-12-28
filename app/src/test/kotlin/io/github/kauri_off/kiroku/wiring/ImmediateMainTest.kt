@@ -2,6 +2,7 @@ package io.github.kauri_off.kiroku.wiring
 
 import androidx.lifecycle.SavedStateHandle
 import io.github.kauri_off.kiroku.core.fixtures.FixtureAnime
+import io.github.kauri_off.kiroku.core.model.TitleLanguage
 import io.github.kauri_off.kiroku.edit.EditSheetViewModel
 import io.github.kauri_off.kiroku.list.ListContent
 import io.github.kauri_off.kiroku.list.ListViewModel
@@ -39,7 +40,7 @@ class ImmediateMainTest {
             val graph = TestGraph.over(scope)
             val id = FixtureAnime.exactToWatch.id
             val entry = graph.list.observeEntry(id).first()!!
-            val summary = TitleSummary(entry.anime, entry, graph.airing.observeAiring().first()[id], null)
+            val summary = TitleSummary(entry.anime, entry, graph.airing.observeAiring().first()[id], null, TitleLanguage.Romaji)
             val shell = ShellViewModel(graph.list)
             val messages = shell.messages
             val list =

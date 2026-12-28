@@ -347,7 +347,7 @@ private val writerOrAiring =
     Regex(
         """\b\w*(ListRepository|ListEngine|ListSource|ListWrite|MangaListEditor|ShellMessage|""" +
             """EditSheet|editSheet|Airing(Repository|Source))\w*\b""" +
-            """|\.airing\b|\.(sync|write)\s*\(|\bgraph\.list\b(?!\.observeEntries\(\))|\bgraph\.mangaList\b""",
+            """|\.airing\b|\.(sync|write)\s*\(|\bgraph\.list\b(?!\.observeOwnedEntries\(\))|\bgraph\.mangaList\b""",
     )
 
 fun readOnlyListProblems(

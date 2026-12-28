@@ -380,6 +380,66 @@ class RoomMangaListTest {
         }
 
     @Test
+    fun `a list error in an HTTP 200 preserves the entire snapshot and sync time after reopening`() =
+        runBlocking {
+            val owner = signIn("a")
+            val initial = MangaListSnapshot(owner, listOf(entry(), entry(22)), clock.now)
+            response = { Outcome.Success(initial.entries) }
+            assertEquals(Outcome.Success(initial), repository().refresh(owner))
+            val live = RoomMangaList({ database }, session, network.http, clock) { false }
+            clock.now = clock.now.plusSeconds(60)
+            network.api.enqueue(answer(200, mangaListPageWithError().toString()))
+
+            assertEquals(Outcome.Failure(DataError.ServerError), live.refresh(owner))
+            assertEquals(1, network.api.requestCount)
+            assertEquals("GET", network.api.received().method)
+            assertEquals(Outcome.Success(initial), live.stored(owner))
+            database.close()
+            database = KirokuDatabase.open(context, name)
+            assertEquals(Outcome.Success(initial), repository().stored(owner))
+        }
+
+    @Test
+    fun `a malformed read after ambiguous deletion keeps both rows and requires refresh across reopening`() =
+        runBlocking {
+            val owner = signIn("a")
+            val initial = MangaListSnapshot(owner, listOf(entry(), entry(22)), clock.now)
+            response = { Outcome.Success(initial.entries) }
+            assertEquals(Outcome.Success(initial), repository().refresh(owner))
+            val state = checkNotNull(database.mangaList().state(owner.value))
+            val live = RoomMangaList({ database }, session, network.http, clock) { false }
+            val baseline = initial.entries.first()
+            val stale = Outcome.Success(initial.copy(syncedAt = null))
+            clock.now = clock.now.plusSeconds(60)
+            network.api.enqueue(MockResponse.Builder().code(500).build())
+            network.api.enqueue(answer(200, mangaListPageWithError().toString()))
+
+            assertEquals(MangaListRemovalResult.ReadRequired(DataError.ServerError), live.remove(owner, baseline))
+            val sent = network.api.received()
+            assertEquals("DELETE", sent.method)
+            assertEquals("/v2/manga/17/my_list_status", sent.url.encodedPath)
+            val read = network.api.received()
+            assertEquals("GET", read.method)
+            assertEquals("/v2/users/@me/mangalist", read.url.encodedPath)
+            assertEquals(stale, live.stored(owner))
+
+            database.close()
+            database = KirokuDatabase.open(context, name)
+            val reopened = RoomMangaList({ database }, session, network.http, clock) { false }
+            assertEquals(stale, reopened.stored(owner))
+            network.api.enqueue(answer(200, emptyMangaListPage().toString(), "text/html"))
+            assertEquals(Outcome.Failure(DataError.ServerError), reopened.refresh(owner))
+            assertEquals(stale, reopened.stored(owner))
+            assertEquals(state.copy(needsRefresh = true), database.mangaList().state(owner.value))
+            assertEquals(MangaListRemovalResult.RefreshRequired, reopened.remove(owner, baseline, retry = true))
+            assertEquals(3, network.api.requestCount)
+
+            network.api.enqueue(answer(200, emptyMangaListPage().toString()))
+            assertEquals(Outcome.Success(MangaListSnapshot(owner, emptyList(), clock.now)), reopened.refresh(owner))
+            assertEquals(false, database.mangaList().state(owner.value)?.needsRefresh)
+        }
+
+    @Test
     fun `empty success and 404 require a complete read to establish removal`() =
         runBlocking {
             val owner = signIn("replay")
@@ -811,17 +871,18 @@ class RoomMangaListTest {
                 }
 
                 val placeholder = "INVALID_SCORE_TEST_TOKEN"
+                val beforeInvalid = checkNotNull((list.stored(owner) as Outcome.Success).value)
                 network.api.enqueue(answer(204, ""))
                 network.api.enqueue(
                     answer(200, firstPage.edited(scorePath, JsonPrimitive(placeholder)).toString().replace("\"$placeholder\"", "00")),
                 )
-                for (page in pages.drop(1)) network.api.enqueue(answer(page.status, page.body))
                 check(
                     list.edit(owner, id, MangaListEdit(score = 0)) ==
                         MangaListEditResult.Uncertain(DataError.ServerError, needsRefresh = true),
                 )
                 val sent = network.api.requestCount
-                check(list.edit(owner, id, requested, retryFrom = baseline) == MangaListEditResult.Discarded)
+                check(list.stored(owner) == Outcome.Success(beforeInvalid.copy(syncedAt = null)))
+                check(list.edit(owner, id, requested, retryFrom = baseline) == MangaListEditResult.RefreshRequired)
                 check(network.api.requestCount == sent)
 
                 val repairedPage =

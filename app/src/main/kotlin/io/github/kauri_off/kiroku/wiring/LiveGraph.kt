@@ -49,6 +49,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Interceptor
 import okio.FileSystem
@@ -142,7 +144,7 @@ internal class LiveGraph(
 ) : AppGraph,
     SignInOwner {
     override val clock: Clock = parts.clock
-    private val built = lazy { liveSession(parts) }
+    private val built = lazy { liveSession(parts, ::wasRetired) }
     internal val account by built
     override val images = parts.http.callFactory
     private val imageCache =
@@ -153,11 +155,12 @@ internal class LiveGraph(
     @Volatile
     private var publicManga = MangaListKeeper(publicMangaSource, parts.scope, parts.unexpected)
     override val publicMangaLists: PublicMangaLists get() = publicManga
+    private val tapQueue = Mutex()
     private val sessionWithCleanup by lazy {
         SignOutForgets(
             account,
             imageCache,
-            { MarkWatchedWork.forget(parts.context, parts.source.name) },
+            { tapQueue.withLock { MarkWatchedWork.forget(parts.context, parts.source.name) } },
             { list },
             { airing },
             { user },
@@ -201,6 +204,8 @@ internal class LiveGraph(
 
     internal fun wasRetiredOnDisk(owner: SignInId) = imageCache.wasRecorded(owner)
 
+    private suspend fun wasRetired(owner: SignInId): Boolean = withContext(Dispatchers.IO) { wasRetiredOnDisk(owner) }
+
     private fun hasDatabase() = parts.context.getDatabasePath(parts.databaseName).isFile
 
     private val mangaCleanup =
@@ -227,7 +232,7 @@ internal class LiveGraph(
         RoomRecentTitles(
             { database.onFirstUse(parts.scope) },
             account,
-            wasRetired = { owner -> withContext(Dispatchers.IO) { wasRetiredOnDisk(owner) } },
+            wasRetired = ::wasRetired,
             unexpected = parts.unexpected,
         )
     }
@@ -268,8 +273,21 @@ internal class LiveGraph(
     // What debug and preview builds keep of the notification engine's runs, for the debug menu; a release build keeps none.
     val runLog = liveRunLog(parts)
 
+    private val records = lazy { notificationStore(parts, preferences) }
+
     // The source's notifications on the device; making it posts and reads nothing.
-    private val shown by lazy { EpisodeNotifications(parts.context, parts.source.name, { titleLanguage.first() }) }
+    private val shown by lazy {
+        EpisodeNotifications(
+            parts.context,
+            parts.source.name,
+            { titleLanguage.first() },
+            mayRestore = { mark ->
+                account.mayObserveAs(mark.owner) && isCurrentAction(mark, parts.unexpected) { records.onFirstUse(parts.scope) }
+            },
+        ) { owner, fromNotification ->
+            account.mayObserveAs(owner) || (fromNotification && account.mayObserveWhileUnread(owner))
+        }
+    }
     override val notifications by lazy {
         LiveNotifications(
             parts,
@@ -278,7 +296,7 @@ internal class LiveGraph(
             { airing },
             { connection },
             { shown },
-            { notificationStore(parts, preferences) },
+            { records.value },
             renew = { wayIn.run { } },
             reports = runLog,
         )
@@ -312,6 +330,13 @@ internal class LiveGraph(
             override suspend fun titleOnList(id: AnimeId) = list.observeEntry(id).first()?.anime
 
             override suspend fun session() = account.observeSession().first()
+
+            override suspend fun enqueueTap(
+                owner: SignInId,
+                enqueue: suspend () -> Unit,
+            ) = tapQueue.withLock {
+                if (account.mayObserveAs(owner)) enqueue()
+            }
 
             override val notSaved get() = shown
         }

@@ -163,14 +163,15 @@ class NotificationSequencesTest {
 
         private val failingShown =
             object : ShownNotifications {
-                override suspend fun shown(): Map<AnimeId, Shown> {
+                override suspend fun posted(): Map<AnimeId, PostedNotification> {
                     yield()
-                    return shown.shown()
+                    return shown.posted()
                 }
 
                 override suspend fun post(
                     anime: Anime,
                     notification: Shown,
+                    owner: SignInId,
                     alert: Boolean,
                 ): Boolean {
                     yield()
@@ -178,7 +179,7 @@ class NotificationSequencesTest {
                         postThrows = false
                         throw IllegalStateException("The post was refused")
                     }
-                    val showing = shown.post(anime, notification, alert)
+                    val showing = shown.post(anime, notification, owner, alert)
                     postedAt += shown.posts.last() to clock.now
                     process.step()
                     return showing

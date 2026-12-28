@@ -5,7 +5,6 @@ import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableState
-import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -29,6 +28,7 @@ import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.model.TitleLanguage
 import io.github.kauri_off.kiroku.core.model.owner
 import io.github.kauri_off.kiroku.core.repository.BrowseList
+import io.github.kauri_off.kiroku.core.repository.OwnedEntries
 import io.github.kauri_off.kiroku.core.repository.RecentTitleRemoval
 import io.github.kauri_off.kiroku.design.component.LocalOnTop
 import io.github.kauri_off.kiroku.edit.EditSheetRoute
@@ -38,7 +38,6 @@ import io.github.kauri_off.kiroku.title.TitleSummary
 import io.github.kauri_off.kiroku.wiring.AppGraph
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import java.time.LocalDate
@@ -61,19 +60,19 @@ fun SearchRoute(
     onManga: () -> Unit = {},
     onOpenRecent: (RecentTitleOpening) -> Unit = {},
 ) {
-    val language by remember(graph) { graph.titleLanguage }.collectAsScreenState(TitleLanguage.Romaji)
+    val language = remember(graph) { graph.titleLanguage }.collectAsScreenState(TitleLanguage.Romaji).value
     val search = viewModel { SearchViewModel(graph.search, graph.connection, createSavedStateHandle(), graph.showAdultInSearch) }
     CountAsShown(search.shown)
     val query = search.query
     var recent by rememberSaveable(saver = recentSaver) { mutableStateOf(standIn?.recent.orEmpty().take(MAX_RECENT_SEARCHES)) }
-    val session by remember(graph) { graph.session.observeSession() }.collectAsScreenState(initial = null)
-    val listed by listedEntries(graph)
+    val session = remember(graph) { graph.session.observeSession() }.collectAsScreenState(initial = null).value
+    val listed = listedEntries(graph, session?.owner)
     val editor = editSheetViewModel(graph, messages)
     val text = search.text
     val resultState = if (LocalOnTop.current) search.state else search.cachedState
     val results by resultState.collectAsScreenState()
     val adult by remember(graph) { graph.showAdultInSearch }.collectAsScreenState(initial = null)
-    val historyScope = recentScope(graph)?.takeIf { session != null && it.owner == session?.owner }
+    val historyScope = recentScope(graph)?.takeIf { session != null && it.owner == session.owner }
     val visits = if (text.isEmpty()) recentTitles(graph, historyScope, adult) else emptyList()
     val scope = rememberCoroutineScope()
     val writes = messages.viewedTitles
@@ -139,9 +138,13 @@ fun SearchRoute(
                 is SearchEvent.Open -> {
                     keep(text)
                     val anime = shown?.titles?.firstOrNull { it.id == event.id }
-                    onOpenTitle(event.id, anime?.let { TitleSummary(it, listed?.get(it.id), airing = null, session = session) })
+                    val summary = anime?.let { TitleSummary(it, listed?.get(it.id), null, session, language) }
+                    onOpenTitle(event.id, summary)
                 }
-                is SearchEvent.Edit -> editor.open(event.id, shown?.titles?.firstOrNull { it.id == event.id })
+                is SearchEvent.Edit -> {
+                    val madeIn = session?.owner ?: return@SearchScreen
+                    editor.open(event.id, shown?.titles?.firstOrNull { it.id == event.id }, madeIn)
+                }
                 SearchEvent.LoadMore -> search.loadMore()
                 SearchEvent.Retry -> search.retry()
                 SearchEvent.SignIn -> onSignIn()
@@ -174,7 +177,7 @@ fun BrowseRoute(
     val suggestions = key.list == BrowseList.Suggestions
     val owner = key.owner?.let(::SignInId).takeIf { suggestions }
     val sessionFlow = remember(graph) { graph.session.observeSession() }
-    val session by sessionFlow.collectAsScreenState(initial = null)
+    val session = sessionFlow.collectAsScreenState(initial = null).value
     val belongsToSession = !suggestions || (owner != null && session == Session.SignedIn(owner))
     val browse =
         viewModel {
@@ -201,9 +204,9 @@ fun BrowseRoute(
     CountAsShown(browse.shown)
     val loaded by browse.state.collectAsScreenState()
     val results = if (belongsToSession && loaded.period == period) loaded else BrowseResults()
-    val listed by listedEntries(graph, owner)
+    val listed = listedEntries(graph, owner ?: session?.owner)
     val editor = if (suggestions) null else editSheetViewModel(graph, messages)
-    val language by remember(graph) { graph.titleLanguage }.collectAsScreenState(TitleLanguage.Romaji)
+    val language = remember(graph) { graph.titleLanguage }.collectAsScreenState(TitleLanguage.Romaji).value
     val rows =
         remember(results, listed, language) {
             results.rows { resultRow(it.item, listed?.get(it.item.id)?.values, language, it.position) }
@@ -222,12 +225,12 @@ fun BrowseRoute(
                 BrowseEvent.Back -> onBack()
                 is BrowseEvent.Open -> {
                     val anime = results.titles.firstOrNull { it.item.id == event.id }?.item ?: return@BrowseScreen
-                    onOpenTitle(event.id, TitleSummary(anime, listed?.get(event.id), airing = null, session = session))
+                    onOpenTitle(event.id, TitleSummary(anime, listed?.get(event.id), null, session, language))
                 }
                 is BrowseEvent.Edit -> {
                     if (editor == null) return@BrowseScreen
                     val anime = results.titles.firstOrNull { it.item.id == event.id }?.item ?: return@BrowseScreen
-                    editor.open(event.id, anime)
+                    editor.open(event.id, anime, session?.owner ?: return@BrowseScreen)
                 }
                 is BrowseEvent.SelectPeriod -> {
                     selectedPeriod = event.period
@@ -252,21 +255,16 @@ private fun Session?.hasList(): Boolean = this is Session.SignedIn || this is Se
 @Composable
 private fun listedEntries(
     graph: AppGraph,
-    owner: SignInId? = null,
-): State<Map<AnimeId, ListEntry>?> =
-    remember(graph, owner) {
-        val entries =
-            if (owner == null) {
-                graph.list.observeEntries()
-            } else {
-                graph.list.observeOwnedEntries().map { owned ->
-                    owned.entries.takeIf { owned.owner == owner }.orEmpty()
-                }
-            }
-        entries
-            .map<List<ListEntry>, Map<AnimeId, ListEntry>?> { entries -> entries.associateBy { it.anime.id } }
-            .catch { emit(null) }
-    }.collectAsScreenState(initial = null)
+    owner: SignInId?,
+): Map<AnimeId, ListEntry>? {
+    val owned by
+        remember(graph) {
+            graph.list.observeOwnedEntries().catch { emit(OwnedEntries(null, emptyList())) }
+        }.collectAsScreenState(initial = null)
+    return remember(owned, owner) {
+        owned?.takeIf { owner != null && it.owner == owner }?.entries?.associateBy { it.anime.id }
+    }
+}
 
 private val seasonSaver =
     listSaver<AnimeSeason?, Int>(

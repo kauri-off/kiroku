@@ -198,6 +198,40 @@ class MangaRecordingTest {
         }
 
     @Test
+    fun `a later page at offset zero cannot authorize adding a missing manga title`() =
+        runBlocking {
+            val recorder = recorder()
+            val title = checked(recorder)
+            val later = RecordedAnswers.named("list_public_3").body
+            override = { if (it.url.queryParameter("offset") == "0") json(later) else null }
+
+            recorder.record(title).join()
+
+            assertTrue(writes.isEmpty())
+            val stopped = recorder.state.value as Recording.Stopped
+            assertEquals(Halt.Unexpected(200), stopped.halt)
+            assertEquals(ListAfter.Untouched, stopped.list)
+            assertFalse(journal.exists())
+        }
+
+    @Test
+    fun `a later page at offset zero cannot clear a manga recovery journal`() =
+        runBlocking {
+            val recorder = recorder()
+            override = { if (it.method == "DELETE") MockResponse(code = 204) else null }
+            recorder.record(checked(recorder)).join()
+            assertEquals(ListAfter.Left, (recorder.state.value as Recording.Stopped).list)
+            val later = RecordedAnswers.named("list_public_3").body
+            override = { if (it.url.queryParameter("offset") == "0") json(later) else null }
+
+            recorder.remove().join()
+
+            assertTrue(journal.exists())
+            assertEquals(Halt.Unexpected(200), (recorder.state.value as Recording.Stopped).cleanupHalt)
+            assertEquals(listOf("PATCH", "PATCH", "DELETE"), writes.map { it.method })
+        }
+
+    @Test
     fun `a replacement sign in cannot confirm a checked title even for the same MAL account`() =
         runBlocking {
             val recorder = recorder()
@@ -211,6 +245,26 @@ class MangaRecordingTest {
             assertEquals(ListAfter.Untouched, stopped.list)
             assertEquals(emptyList<RecordedRequest>(), writes)
             assertFalse(journal.exists())
+        }
+
+    @Test
+    fun `an earlier manga check cannot confirm an equal title checked again under another sign-in`() =
+        runBlocking {
+            val recorder = recorder()
+            val first = checked(recorder)
+            session.signIn(TokenGrant("replacement-test-access", "other-test-refresh"))
+            val second = checked(recorder)
+            assertEquals(first, second)
+            val before = requests.size
+
+            recorder.record(first).join()
+
+            assertEquals(before, requests.size)
+            assertTrue(writes.isEmpty())
+            assertFalse(journal.exists())
+            assertTrue((recorder.state.value as Recording.Checked).title === second)
+            recorder.record(second).join()
+            assertTrue(recorder.state.value is Recording.Recorded)
         }
 
     @Test
@@ -550,6 +604,78 @@ class MangaRecordingTest {
         }
 
     @Test
+    fun `a status only add can be verified by a planned row with explicit zero defaults`() =
+        runBlocking {
+            val recorder = recorder()
+            override = { request ->
+                if (request.method == "PATCH" && writes.size == 1) {
+                    val defaults = listOf("score", "num_chapters_read", "num_volumes_read").associateWith { JsonPrimitive(0) }
+                    values = JsonObject(planned + defaults)
+                    json(planned.toString())
+                } else {
+                    null
+                }
+            }
+
+            recorder.record(checked(recorder)).join()
+
+            assertEquals(listOf("PATCH", "PATCH", "DELETE"), writes.map { it.method })
+            validateMangaMutationCapture((recorder.state.value as Recording.Recorded).folder)
+            assertFalse(journal.exists())
+        }
+
+    @Test
+    fun `unacknowledged score cannot become add proof`() = runBlocking { changedPlannedRow("score") }
+
+    @Test
+    fun `unacknowledged chapter progress cannot become add proof`() = runBlocking { changedPlannedRow("num_chapters_read") }
+
+    @Test
+    fun `unacknowledged volume progress cannot become add proof`() = runBlocking { changedPlannedRow("num_volumes_read") }
+
+    private suspend fun changedPlannedRow(field: String) {
+        val recorder = recorder()
+        val title = checked(recorder)
+        val changed = JsonObject(planned + (field to JsonPrimitive(8)))
+        override = { request ->
+            if (request.method == "PATCH" && writes.size == 1) {
+                values = changed
+                json(planned.toString())
+            } else {
+                null
+            }
+        }
+        recorder.record(title).join()
+
+        assertEquals(listOf("PATCH"), writes.map { it.method })
+        assertConflict(recorder, "manga_add_read", listOf("PATCH"))
+        assertEquals(changed, values)
+    }
+
+    @Test
+    fun `a stale planned checkpoint with nonzero progress cannot authorize recovery`() =
+        runBlocking {
+            val recorder = recorder()
+            override = { request -> if (request.method == "DELETE") MockResponse(code = 204) else null }
+            recorder.record(checked(recorder)).join()
+            val left = checkNotNull(Journal(journal).read())
+            val changed = JsonObject(planned + ("score" to JsonPrimitive(8)) + ("updated_at" to JsonPrimitive(UPDATED)))
+            Journal(journal).write(left.copy(mangaProof = changed))
+            values = changed
+            override = { null }
+            val before = writes.size
+
+            val reopened = recorder()
+            assertEquals(before, writes.size)
+            assertEquals(ListAfter.Unresolved, (reopened.state.value as Recording.Leftover).list)
+            reopened.recheck().join()
+            reopened.remove().join()
+            assertEquals(before, writes.size)
+            assertEquals(changed, values)
+            assertTrue(journal.exists())
+        }
+
+    @Test
     fun `an add acknowledgement and read-back cannot disagree on score or authorize edit or cleanup`() =
         runBlocking {
             val recorder = recorder()
@@ -790,6 +916,20 @@ class MangaRecordingTest {
             recorder.check(ID, RecorderMedia.Manga).join()
             assertTrue(recorder.state.value is Recording.NotStarted)
             assertTrue(journal.isDirectory)
+        }
+
+    @Test
+    fun `a manga mutation requires an unambiguous integer account id`() =
+        runBlocking {
+            val recorder = recorder()
+            for (id in listOf("null", "45e0", "45.0", "\"45\"", """46,"id":45""")) {
+                val title = checked(recorder)
+                override = { request -> if (request.url.encodedPath == "/v2/users/@me") json("""{"id":$id}""") else null }
+                recorder.record(title).join()
+                assertEquals(Halt.Unexpected(200), (recorder.state.value as Recording.Stopped).halt)
+                assertTrue(writes.isEmpty())
+                assertFalse(journal.exists())
+            }
         }
 
     @Test

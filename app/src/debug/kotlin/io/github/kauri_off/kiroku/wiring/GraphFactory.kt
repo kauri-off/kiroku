@@ -7,6 +7,7 @@ import coil3.intercept.Interceptor
 import io.github.kauri_off.kiroku.BuildConfig
 import io.github.kauri_off.kiroku.core.demo.Demo
 import io.github.kauri_off.kiroku.core.model.Session
+import io.github.kauri_off.kiroku.core.model.owner
 import io.github.kauri_off.kiroku.core.notify.NotificationAlarm
 import io.github.kauri_off.kiroku.core.notify.RunTrigger
 import io.github.kauri_off.kiroku.core.repository.RecentTitles
@@ -67,7 +68,15 @@ internal val otherSource: OtherSource? = { context, clientId, clock, scope ->
             // Neither is asked for anything before the graph is there: the engine starts no run of its own.
             lateinit var graph: DemoGraph
             val alarm = DemoAlarm(scope) { graph.demo }
-            val shown = EpisodeNotifications(context, DataSource.Demo.key, { graph.titleLanguage.first() })
+            val shown =
+                EpisodeNotifications(
+                    context,
+                    DataSource.Demo.key,
+                    { graph.titleLanguage.first() },
+                    mayRestore = { mark -> graph.isCurrentAction(mark, reportUnexpected) { graph.demo.notificationStore } },
+                ) { owner, _ ->
+                    graph.withoutScreen.session().owner == owner
+                }
             // Gone with its process, as the demo is.
             val runs = RunLog(null)
             DemoGraph(

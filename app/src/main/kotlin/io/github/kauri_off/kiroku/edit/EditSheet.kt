@@ -461,7 +461,6 @@ private fun DateInput(
         value = date?.let { formatDate(it) } ?: "",
         onValueChange = {},
         readOnly = true,
-        singleLine = true,
         label = { Text(label) },
         leadingIcon = { Icon(painterResource(R.drawable.ic_calendar), contentDescription = null) },
         trailingIcon =

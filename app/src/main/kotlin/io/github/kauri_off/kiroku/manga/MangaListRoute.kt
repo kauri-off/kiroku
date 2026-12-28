@@ -12,8 +12,10 @@ import io.github.kauri_off.kiroku.core.model.MangaDetails
 import io.github.kauri_off.kiroku.core.model.MangaListEntry
 import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.model.TitleLanguage
+import io.github.kauri_off.kiroku.core.model.owner
 import io.github.kauri_off.kiroku.core.repository.MangaListReader
 import io.github.kauri_off.kiroku.list.ListPane
+import io.github.kauri_off.kiroku.shell.LocalActiveSession
 import io.github.kauri_off.kiroku.shell.ShellMessage
 import io.github.kauri_off.kiroku.shell.ShellMessages
 import io.github.kauri_off.kiroku.wiring.AppGraph
@@ -54,6 +56,10 @@ internal fun mangaListPane(
     val state = list.forDisplay(loaded)
     val ready = state.content as? MangaListContent.Ready
     CountAsShown(list.shown)
+    val active = LocalActiveSession.current
+    if (active != null && state.owner != null && state.owner != active.owner) {
+        return ListPane.Manga(MangaListState(), onEvent = {})
+    }
     return ListPane.Manga(state, onEvent = {
         when (it) {
             MangaListEvent.SignIn -> onSignIn()

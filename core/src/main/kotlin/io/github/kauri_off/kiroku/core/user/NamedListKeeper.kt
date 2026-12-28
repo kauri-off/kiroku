@@ -15,7 +15,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.transformWhile
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.IOException
@@ -33,16 +32,22 @@ internal class NamedListKeeper<E, Id>(
 ) {
     // A read under way; it ends with no outcome when it was stopped or its user forgotten.
     private class Read(
+        val previous: UserListRead?,
         val end: CompletableDeferred<Outcome<Unit>?> = CompletableDeferred(),
     ) {
         lateinit var job: Job
     }
 
+    private data class Snapshot<E>(
+        val answer: UserListRead?,
+        val list: NamedListState<E>,
+    )
+
     private class User<E>(
         val name: String,
     ) {
         // None once the user was forgotten.
-        val state = MutableStateFlow<NamedListState<E>?>(NamedListState.Reading(emptyList(), null, null))
+        val state = MutableStateFlow<Snapshot<E>?>(Snapshot(null, NamedListState.Reading(emptyList(), null, null)))
 
         // The screens that observe it and the calls that wait for its read; a read is under way only while there is one.
         var waiting = 0
@@ -63,26 +68,36 @@ internal class NamedListKeeper<E, Id>(
     // How many users are held now.
     internal val holding: Int get() = synchronized(lock) { users.size }
 
+    fun lastListRead(name: String): UserListRead? = synchronized(lock) { find(name)?.state?.value?.answer }
+
     fun observeList(name: String): Flow<NamedListState<E>> =
         flow {
             while (true) {
                 val (user, read) =
-                    synchronized(lock) { waitFor(name).let { it to if (it.read == null && it.state.value.owed) read(it) else null } }
+                    synchronized(lock) {
+                        val user = waitFor(name)
+                        val list = user.state.value?.list
+                        user to if (user.read == null && list.owed) read(user) else null
+                    }
                 read?.job?.start()
                 try {
-                    emitAll(user.state.transformWhile { state -> state?.let { emit(it) } != null })
+                    emitAll(user.state.transformWhile { state -> state?.let { emit(it.list) } != null })
                 } finally {
                     leave(user)
                 }
             }
         }
 
-    suspend fun refreshList(name: String): Outcome<Unit> {
+    suspend fun refreshList(
+        name: String,
+        onRead: (UserListRead?) -> Unit = {},
+    ): Outcome<Unit> {
         while (true) {
             val (user, read) =
                 synchronized(lock) { waitFor(name).let { it to (it.read?.takeUnless { read -> read.end.isCompleted } ?: read(it)) } }
             read.job.start()
             try {
+                onRead(read.previous)
                 read.end.await()?.let { return it }
             } finally {
                 leave(user)
@@ -95,9 +110,11 @@ internal class NamedListKeeper<E, Id>(
         synchronized(lock) { users.toList().forEach(::drop) }
     }
 
+    private fun find(name: String) = users.firstOrNull { sameUser(it.name, name) }
+
     private fun waitFor(name: String): User<E> {
         check(scope.isActive) { STOPPED }
-        val user = users.firstOrNull { sameUser(it.name, name) } ?: User<E>(name).also { users += it }
+        val user = find(name) ?: User<E>(name).also { users += it }
         user.shown = ++shows
         user.waiting++
         trim()
@@ -135,13 +152,13 @@ internal class NamedListKeeper<E, Id>(
 
     // The list held stays while it is read again; else the read alone shows. Started by its caller, outside the lock.
     private fun read(user: User<E>): Read {
-        val read = Read()
+        val read = Read(user.state.value?.answer)
         read.job = scope.launch(start = CoroutineStart.LAZY) { run(user, read) }
         user.read = read
-        user.state.update { before ->
+        user.during(read) { before ->
             when (before) {
                 is NamedListState.Whole -> before.copy(again = UserListProgress(0, null))
-                else -> NamedListState.Reading(emptyList(), null, before?.user)
+                else -> NamedListState.Reading(emptyList(), null, before.user)
             }
         }
         // A job that ended while the read was still its user's own ended by no doing of the keeper: the read failed.
@@ -172,7 +189,7 @@ internal class NamedListKeeper<E, Id>(
         user: User<E>,
         read: Read,
     ) {
-        var entries = emptyList<E>()
+        var entries: List<E> = ArrayList(0)
         var total: Int? = null
         var described: UserProfile? = null
         var thrown: Throwable? = null
@@ -199,7 +216,7 @@ internal class NamedListKeeper<E, Id>(
         val error = (end as? Outcome.Failure)?.error
         // A whole list and the user's own answer replace what was held; any other failure leaves a list that was held.
         synchronized(lock) {
-            user.finish(read) { before ->
+            user.finish(read, answered = error == null || error.ofUser) { before ->
                 when {
                     error == null -> NamedListState.Whole(entries, described ?: before.user)
                     error == DataError.UnknownUser -> NamedListState.None(error)
@@ -214,11 +231,15 @@ internal class NamedListKeeper<E, Id>(
 
     private fun User<E>.finish(
         read: Read,
+        answered: Boolean = false,
         change: (NamedListState<E>) -> NamedListState<E>,
     ): NamedListState<E>? {
         val before = state.value?.takeIf { this.read === read } ?: return null
         this.read = null
-        return change(before).also { state.value = it }
+        val list = change(before.list)
+        val latest = if (answered) UserListRead() else read.previous
+        state.value = Snapshot(latest, list)
+        return list
     }
 
     // Changes the state for the read that is the user's own; none for one that was stopped or whose user was forgotten.
@@ -228,7 +249,7 @@ internal class NamedListKeeper<E, Id>(
     ): NamedListState<E>? =
         synchronized(lock) {
             val before = state.value?.takeIf { this.read === read } ?: return null
-            change(before).also { state.value = it }
+            change(before.list).also { state.value = before.copy(list = it) }
         }
 
     // A list that was never read whole, or whose read failed, is read when a screen comes to wait for it.

@@ -14,6 +14,7 @@ import io.github.kauri_off.kiroku.core.model.ListValues
 import io.github.kauri_off.kiroku.core.model.MediaType
 import io.github.kauri_off.kiroku.core.model.RelatedAnime
 import io.github.kauri_off.kiroku.core.model.Session
+import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.model.TitleLanguage
 import io.github.kauri_off.kiroku.core.model.relatedStrip
 import io.github.kauri_off.kiroku.core.model.sequelChain
@@ -47,6 +48,8 @@ sealed interface TitleState {
         // The walk along the chain of sequels has run for a second and goes on.
         val chainLoading: Boolean = false,
         val coverOpen: Boolean = false,
+        val listOwner: SignInId? = null,
+        val awaitingOwner: Boolean = false,
     ) : TitleState
 }
 
@@ -69,6 +72,8 @@ val TitleState.sessionExpired: Boolean get() = session is Session.Expired
 @ConsistentCopyVisibility
 data class TitlePage private constructor(
     val anime: Anime,
+    val language: TitleLanguage,
+    val headingLanguage: TitleLanguage,
     val title: String,
     val total: Int?,
     val facts: HeaderFacts,
@@ -99,6 +104,8 @@ data class TitlePage private constructor(
             clock: Clock,
             pageRead: Boolean = details != null,
             chainPages: Map<AnimeId, AnimeDetails> = emptyMap(),
+            title: String = anime.titles.preferred(language),
+            headingLanguage: TitleLanguage = anime.titles.shownLanguage(language),
         ): TitlePage {
             require(entry == null || entry.anime.id == anime.id)
             val now = ZonedDateTime.now(clock)
@@ -116,7 +123,9 @@ data class TitlePage private constructor(
             fun card(it: RelatedAnime) = RelatedCard(it, it.anime.titles.preferred(language), listStatuses[it.anime.id])
             return TitlePage(
                 anime = anime,
-                title = anime.titles.preferred(language),
+                language = language,
+                headingLanguage = headingLanguage,
+                title = title,
                 total = total,
                 facts = headerFacts(anime, total, onList = entry != null, phase),
                 score = anime.meanScore?.let(MalScore::Given) ?: if (pageRead) MalScore.None else MalScore.NotKnownYet,
@@ -127,7 +136,7 @@ data class TitlePage private constructor(
                     chain?.order.orEmpty().mapIndexed { index, it ->
                         ChainCard(
                             it,
-                            it.titles.preferred(language),
+                            if (it.id == anime.id) title else it.titles.preferred(language),
                             listStatuses[it.id],
                             current = it.id == anime.id,
                             place = (index + 1).takeIf { chain?.whole == true },

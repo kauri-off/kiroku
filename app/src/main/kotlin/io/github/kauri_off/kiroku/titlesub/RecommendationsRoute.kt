@@ -2,18 +2,20 @@ package io.github.kauri_off.kiroku.titlesub
 
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation3.runtime.NavKey
 import io.github.kauri_off.kiroku.CountAsShown
 import io.github.kauri_off.kiroku.collectAsScreenState
 import io.github.kauri_off.kiroku.core.model.AnimeId
+import io.github.kauri_off.kiroku.core.model.owner
 import io.github.kauri_off.kiroku.edit.EditSheetRoute
 import io.github.kauri_off.kiroku.edit.editSheetViewModel
+import io.github.kauri_off.kiroku.shell.LocalActiveSession
 import io.github.kauri_off.kiroku.shell.LocalSuggestionsOwner
 import io.github.kauri_off.kiroku.shell.ShellMessage
 import io.github.kauri_off.kiroku.shell.ShellMessages
 import io.github.kauri_off.kiroku.title.TitleSummary
+import io.github.kauri_off.kiroku.title.titleSession
 import io.github.kauri_off.kiroku.wiring.AppGraph
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
@@ -59,7 +61,16 @@ fun RecommendationsRoute(
             )
         }
     val editor = editSheetViewModel(graph, messages)
-    val state by recommendations.state.collectAsScreenState()
+    val active = titleSession(graph)
+    val current = recommendations.state.collectAsScreenState().value
+    val content = current.content
+    val state =
+        when {
+            content is RecommendationsContent.Shown && current.session?.owner != active?.owner ->
+                current.copy(content = content.copy(rows = content.rows.map { it.copy(entry = null) }), session = null)
+            LocalActiveSession.current == null -> current.copy(session = null)
+            else -> current
+        }
     CountAsShown(recommendations.shown)
     RecommendationsScreen(
         state = state,
@@ -68,7 +79,10 @@ fun RecommendationsRoute(
                 RecommendationsEvent.Back -> onBack()
                 RecommendationsEvent.SignIn -> onSignIn()
                 is RecommendationsEvent.Open -> recommendations.summaryOf(event.id)?.let { onOpenTitle(event.id, it) }
-                is RecommendationsEvent.Edit -> recommendations.summaryOf(event.id)?.let { editor.open(event.id, it.anime) }
+                is RecommendationsEvent.Edit -> {
+                    val madeIn = state.session?.owner ?: return@RecommendationsScreen
+                    recommendations.summaryOf(event.id)?.let { editor.open(event.id, it.anime, madeIn) }
+                }
                 RecommendationsEvent.Reload -> recommendations.onEvent(event)
             }
         },

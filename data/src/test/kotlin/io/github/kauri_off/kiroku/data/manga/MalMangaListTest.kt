@@ -53,6 +53,12 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
+private fun terminalPage() = recordedJson("list_public_3").edited(listOf("paging", "previous"))
+
+internal fun emptyMangaListPage() = terminalPage().edited(listOf("data"), JsonArray(emptyList()))
+
+internal fun mangaListPageWithError() = JsonObject(emptyMangaListPage() + ("error" to recordedJson("list_unknown_user").getValue("error")))
+
 class MalMangaListTest {
     @get:Rule
     val folder = TemporaryFolder()
@@ -247,7 +253,7 @@ class MalMangaListTest {
             assertEquals(owner, download.owner)
             assertEquals(30, download.rows.size)
             assertEquals(30, ids.size)
-            assertTrue(download.rows.any { it.statusCode == "watching" })
+            assertTrue(download.rows.any { it.status.code == "watching" })
             for (offset in listOf("0", "10", "20")) {
                 val request = network.api.received()
                 assertEquals("GET", request.method)
@@ -268,7 +274,7 @@ class MalMangaListTest {
     fun `manga list membership rejects absent or invalid ids and statuses`() =
         runBlocking {
             val owner = signIn("first")
-            val terminal = recordedJson("list_public_3")
+            val terminal = terminalPage()
             val id = listOf("data", "0", "node", "id")
             val status = listOf("data", "0", "list_status", "status")
             val broken =
@@ -293,7 +299,7 @@ class MalMangaListTest {
     fun `an id repeated on a page or on a later page rejects the entire download`() =
         runBlocking {
             val owner = signIn("first")
-            val terminal = recordedJson("list_public_3")
+            val terminal = terminalPage()
             val rows = terminal.getValue("data").jsonArray
             val row = rows.first().jsonObject
             val id = listOf("data", "1", "node", "id")
@@ -316,7 +322,7 @@ class MalMangaListTest {
     fun `a direct terminal page can be empty but partial content cannot end the download`() =
         runBlocking {
             val owner = signIn("first")
-            val terminal = recordedJson("list_public_3").edited(listOf("data"), JsonArray(emptyList()))
+            val terminal = emptyMangaListPage()
             network.api.enqueue(answer(200, terminal.toString()))
             val result = list.fetch(owner) as Outcome.Success
             assertTrue(result.value.rows.isEmpty())
@@ -324,6 +330,135 @@ class MalMangaListTest {
             network.api.enqueue(answer(206, terminal.toString()))
             assertEquals(Outcome.Failure(DataError.ServerError), list.fetch(owner))
         }
+
+    @Test
+    fun `a list page requires exactly one JSON content type`() =
+        runBlocking {
+            val owner = signIn("first")
+            val empty = emptyMangaListPage().toString()
+            val html = answer(200, empty, "text/html")
+            assertRejected(owner, "missing", MockResponse.Builder().body(empty).build())
+            assertRejected(owner, "HTML", html)
+            assertRejected(owner, "conflicting", html.newBuilder().addHeader("Content-Type", "application/json").build())
+        }
+
+    @Test
+    fun `duplicate members cannot hide rows or the next page`() =
+        runBlocking {
+            val owner = signIn("first")
+            val first = recordedJson("list_public_1")
+            val paging = first.getValue("paging").toString()
+            val empty = emptyMangaListPage()
+            val duplicateData = terminalPage().toString().dropLast(1) + ""","data":${empty.getValue("data")}}"""
+            val duplicatePaging = first.toString().dropLast(1) + ""","pa\u0067ing":${empty.getValue("paging")}}"""
+            val duplicateNext = first.toString().replace(paging, paging.dropLast(1) + ""","ne\u0078t":null}""")
+            assertRejected(owner, "data", answer(200, duplicateData))
+            assertRejected(owner, "paging", answer(200, duplicatePaging))
+            assertRejected(owner, "next", answer(200, duplicateNext))
+        }
+
+    @Test
+    fun `bad JSON in an optional field invalidates the page but a missing score is allowed`() =
+        runBlocking {
+            val owner = signIn("first")
+            val page = terminalPage()
+            val score = listOf("data", "0", "list_status", "score")
+            val missing = page.edited(score)
+            network.api.enqueue(answer(200, missing.toString()))
+            val entries = (source.fetch(owner) { true } as Outcome.Success).value
+            assertNull(entries.first().recordedScore)
+
+            val overflow = page.edited(score, MalJson.parseToJsonElement("18446744073709551616"))
+            network.api.enqueue(answer(200, overflow.toString()))
+            val unreadable = (source.fetch(owner) { true } as Outcome.Success).value
+            assertNull(unreadable.first().recordedScore)
+
+            val zero = page.edited(score, JsonPrimitive(0)).toString()
+            assertRejected(owner, "invalid number", answer(200, zero.replaceFirst(""""score":0""", """"score":00""")))
+            assertRejected(owner, "duplicate score", answer(200, zero.replaceFirst(""""score":0""", """"score":0,"sc\u006fre":0""")))
+        }
+
+    @Test
+    fun `a private row without a readable title cannot clear an active refusal`() =
+        runBlocking {
+            val owner = signIn("first")
+            network.api.enqueue(MockResponse.Builder().code(429).build())
+            assertEquals(Outcome.Failure(DataError.Refused), list.fetch(owner))
+            val wait = network.http.refusedFor()
+            assertTrue(!wait.isZero)
+            val node = listOf("data", "0", "node")
+            val page = terminalPage().edited(node + "title").edited(node + "alternative_titles")
+            network.api.enqueue(answer(200, page.toString()))
+
+            val result = list.fetch(owner)
+            assertEquals(wait, network.http.refusedFor())
+            assertEquals(Outcome.Failure(DataError.ServerError), result)
+            assertEquals(2, network.api.requestCount)
+        }
+
+    @Test
+    fun `an error inside a successful list response cannot clear a refusal`() =
+        runBlocking {
+            val owner = signIn("first")
+            network.api.enqueue(MockResponse.Builder().code(429).build())
+            assertEquals(Outcome.Failure(DataError.Refused), list.fetch(owner))
+            val wait = network.http.refusedFor()
+            assertTrue(!wait.isZero)
+            assertRejected(owner, "error", answer(200, mangaListPageWithError().toString()))
+            assertEquals(wait, network.http.refusedFor())
+
+            val unknown = RecordedAnswers.named("list_unknown_user")
+            network.api.enqueue(answer(unknown.status, unknown.body))
+            assertEquals(Outcome.Failure(DataError.NotFound), list.fetch(owner))
+        }
+
+    @Test
+    fun `previous links must agree with the actual sequence of requests`() =
+        runBlocking {
+            val owner = signIn("first")
+            val second = recordedJson("list_public_2")
+            val third = recordedJson("list_public_3")
+            val path = listOf("paging", "previous")
+            val paging = third.getValue("paging").jsonObject
+            val previous = paging.getValue("previous").jsonPrimitive.content
+            val wrong = second.getValue("paging").jsonObject.getValue("previous")
+            val middle = answer(200, second.edited(path).toString())
+            assertRejected(owner, "previous on first", envelope(3))
+            for (link in listOf(wrong, JsonPrimitive("$previous&offset=10"), JsonNull)) {
+                assertRejected(owner, "previous on third", envelope(1), middle, answer(200, third.edited(path, link).toString()))
+            }
+
+            network.api.enqueue(envelope(1))
+            network.api.enqueue(middle)
+            network.api.enqueue(envelope(3))
+            assertEquals(30, (list.fetch(owner) as Outcome.Success).value.rows.size)
+        }
+
+    @Test
+    fun `an empty continuation cannot end a partial list`() =
+        runBlocking {
+            val owner = signIn("first")
+            val third = recordedJson("list_public_3").edited(listOf("data"), JsonArray(emptyList()))
+            assertRejected(owner, "empty continuation", envelope(1), envelope(2), answer(200, third.toString()))
+        }
+
+    private suspend fun assertRejected(
+        owner: SignInId,
+        label: String,
+        vararg pages: MockResponse,
+    ) {
+        val before = network.api.requestCount
+        val failure = Outcome.Failure(DataError.ServerError)
+        pages.forEach { network.api.enqueue(it) }
+        assertEquals(label, failure, list.fetch(owner))
+        assertEquals(label, before + pages.size, network.api.requestCount)
+
+        pages.forEach { network.api.enqueue(it) }
+        var delivered = 0
+        assertEquals(label, failure, MalPublicMangaLists(network.http).read("sample") { delivered++ })
+        assertEquals(label, pages.size - 1, delivered)
+        assertEquals(label, before + 2 * pages.size, network.api.requestCount)
+    }
 
     @Test
     fun `a gap or an ambiguous offset rejects the page before any follow up`() =
@@ -346,7 +481,7 @@ class MalMangaListTest {
             val owner = signIn("first")
             network.api.enqueue(envelope(1))
             network.api.enqueue(redirect("/v2/users/other/mangalist?status=reading"))
-            network.api.enqueue(envelope(3))
+            network.api.enqueue(answer(200, terminalPage().toString()))
 
             assertEquals(Outcome.Failure(DataError.ServerError), list.fetch(owner))
             assertEquals(3, network.api.requestCount)
@@ -376,7 +511,7 @@ class MalMangaListTest {
                     .setHeader("Retry-After", "0")
                     .build(),
             )
-            network.api.enqueue(envelope(3))
+            network.api.enqueue(answer(200, terminalPage().toString()))
 
             val result = list.fetch(owner) as Outcome.Success
             assertEquals(10, result.value.rows.size)

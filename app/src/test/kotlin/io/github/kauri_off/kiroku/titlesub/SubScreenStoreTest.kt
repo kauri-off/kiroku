@@ -2,6 +2,7 @@ package io.github.kauri_off.kiroku.titlesub
 
 import io.github.kauri_off.kiroku.core.error.DataError
 import io.github.kauri_off.kiroku.core.fixtures.FixtureAnime
+import io.github.kauri_off.kiroku.core.model.TitleLanguage
 import io.github.kauri_off.kiroku.title.TitleSummary
 import io.github.kauri_off.kiroku.wiring.MainDispatcherRule
 import io.github.kauri_off.kiroku.wiring.TestGraph
@@ -27,7 +28,7 @@ class SubScreenStoreTest {
 
     private val id = FixtureAnime.premiereYear.id
 
-    private val opened = TitleSummary(FixtureAnime.premiereYear, null, null, null)
+    private val opened = TitleSummary(FixtureAnime.premiereYear, null, null, null, TitleLanguage.Romaji)
 
     @Test
     fun `Related fails on a title store that cannot be read, and Retry reads it again`() =

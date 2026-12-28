@@ -9,6 +9,7 @@ import io.github.kauri_off.kiroku.R
 import io.github.kauri_off.kiroku.core.error.DataError
 import io.github.kauri_off.kiroku.core.model.AnimeId
 import io.github.kauri_off.kiroku.core.model.Session
+import io.github.kauri_off.kiroku.core.model.TitleLanguage
 import io.github.kauri_off.kiroku.design.component.ScreenState
 import io.github.kauri_off.kiroku.search.ResultAnimeRow
 import io.github.kauri_off.kiroku.search.ResultRow
@@ -16,6 +17,7 @@ import io.github.kauri_off.kiroku.search.ResultRow
 internal data class RecommendationsState(
     val content: RecommendationsContent,
     val session: Session? = null,
+    val language: TitleLanguage = TitleLanguage.Romaji,
 )
 
 internal sealed interface RecommendationsContent {

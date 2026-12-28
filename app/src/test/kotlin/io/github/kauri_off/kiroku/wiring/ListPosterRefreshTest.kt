@@ -40,6 +40,7 @@ import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.model.Titles
 import io.github.kauri_off.kiroku.core.repository.ListRepository
 import io.github.kauri_off.kiroku.core.repository.MangaListReader
+import io.github.kauri_off.kiroku.core.repository.OwnedEntries
 import io.github.kauri_off.kiroku.design.MotionBounds
 import io.github.kauri_off.kiroku.design.component.routeImages
 import io.github.kauri_off.kiroku.design.composeRule
@@ -68,6 +69,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -321,6 +323,8 @@ class ListPosterRefreshTest {
                 override val list =
                     object : ListRepository by demo.list {
                         override fun observeEntries() = entries
+
+                        override fun observeOwnedEntries() = entries.map { OwnedEntries(Fixtures.reference.session.signIn, it) }
 
                         override fun observeSyncedAt() = flowOf(demo.clock.instant())
 

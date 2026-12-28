@@ -7,6 +7,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
@@ -17,6 +18,7 @@ import androidx.navigation3.runtime.NavKey
 import io.github.kauri_off.kiroku.CountAsShown
 import io.github.kauri_off.kiroku.collectAsScreenState
 import io.github.kauri_off.kiroku.core.model.AnimeId
+import io.github.kauri_off.kiroku.core.model.Session
 import io.github.kauri_off.kiroku.core.model.owner
 import io.github.kauri_off.kiroku.core.repository.RecentTitle
 import io.github.kauri_off.kiroku.core.repository.RecentTitleId
@@ -25,6 +27,7 @@ import io.github.kauri_off.kiroku.edit.editSheetViewModel
 import io.github.kauri_off.kiroku.notShown
 import io.github.kauri_off.kiroku.search.RecordTitleVisit
 import io.github.kauri_off.kiroku.search.recentOpeningIsCurrent
+import io.github.kauri_off.kiroku.shell.LocalActiveSession
 import io.github.kauri_off.kiroku.shell.LocalSuggestionsOwner
 import io.github.kauri_off.kiroku.shell.ShellMessages
 import io.github.kauri_off.kiroku.shell.TitleImages
@@ -60,6 +63,10 @@ class TitleLinks(
 )
 
 @Composable
+internal fun titleSession(graph: AppGraph): Session? =
+    LocalActiveSession.current ?: remember(graph) { graph.session.observeSession() }.collectAsScreenState(initial = null).value
+
+@Composable
 fun TitleRoute(
     key: TitleKey,
     graph: AppGraph,
@@ -93,21 +100,24 @@ fun TitleRoute(
             if (change.before?.values?.watchedEpisodes != change.after?.values?.watchedEpisodes) completionMessage(change) else null
         }
     val context = LocalContext.current
-    val state by title.state.collectAsScreenState()
+    val source = title.state.collectAsScreenState().value
+    val verified = title.forSession(source, titleSession(graph))
+    val state =
+        if (verified is TitleState.Shown && LocalActiveSession.current == null) verified.copy(listOwner = null) else verified
     val recordableOwner = owner ?: key.opened?.session?.owner
     val shown = state as? TitleState.Shown
     val anime =
         shown
             ?.page
             ?.anime
-            ?.takeIf { recordableOwner == null || state.session?.owner == recordableOwner }
+            ?.takeIf { !shown.awaitingOwner && (recordableOwner == null || state.session?.owner == recordableOwner) }
     RecordTitleVisit(
         graph,
         messages.viewedTitles,
         RecentTitleId.Anime(id.value),
         state.session,
         anime?.let {
-            RecentTitle(RecentTitleId.Anime(id.value), it.titles, it.safeForSearch ?: key.opened?.anime?.safeForSearch)
+            RecentTitle(RecentTitleId.Anime(id.value), it.titles, it.safeForSearch ?: key.opened?.row?.safeForSearch)
         },
     )
     var coverOpen by rememberSaveable(key.id) { mutableStateOf(false) }
@@ -126,18 +136,18 @@ fun TitleRoute(
                             null,
                         ),
                     )
-                TitleEvent.Edit -> editor.open(id)
+                TitleEvent.Edit -> (state as? TitleState.Shown)?.listOwner?.let { editor.open(id, madeIn = it) }
                 is TitleEvent.OpenRelated -> links.openTitle(event.id, title.summaryOf(event.id))
                 TitleEvent.SeeAllRelated -> links.seeAllRelated(id, title.summaryOf(id))
                 TitleEvent.OpenDetails -> links.details(id, title.summaryOf(id))
                 TitleEvent.OpenScores -> links.scores(id)
                 TitleEvent.OpenRecommendations -> links.recommendations(id, title.summaryOf(id))
                 TitleEvent.SignIn -> links.signIn()
-                else -> title.onEvent(event)
+                else -> title.onEvent(event, state)
             }
         }
-    val unowned = shown != null && shown.session == null && shown.page.entry == null
-    TitleImages(unowned, key.recentOwner) {
+    val unowned = source is TitleState.Shown && source.session == null && source.page.entry == null
+    TitleImages(unowned, key.recentOwner, awaitingOwner = shown?.awaitingOwner == true) {
         TitleScreen(shown?.copy(coverOpen = coverOpen) ?: state, onEvent, snackbars)
     }
     EditSheetRoute(editor, messages, takes = { it == id })

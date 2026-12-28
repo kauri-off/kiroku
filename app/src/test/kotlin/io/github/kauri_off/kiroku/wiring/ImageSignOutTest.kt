@@ -544,11 +544,13 @@ class ImageSignOutTest {
                             return super.listOrNull(dir)
                         }
                     }
+                check(scratch.deleteRecursively())
                 val restarted = graph(parts("owed"), restartedFiles)
-                assertEquals(Session.Expired(SIGN_IN), restarted.session.observeSession().first())
+                assertEquals(Session.SignedOut, restarted.session.observeSession().first())
+                assertNull(restarted.imageLoaderFor(Session.Expired(SIGN_IN)).diskCache)
                 val fresh = restarted.loader()
                 assertEquals(DataSource.NETWORK, fresh.load(CACHED).dataSource)
-                assertNull(fresh.diskCache)
+                assertNotEquals(directory, checkNotNull(fresh.diskCache).directory)
                 assertTrue(FileSystem.SYSTEM.exists(directory))
 
                 release.countDown()
@@ -671,7 +673,7 @@ class ImageSignOutTest {
         owner: SignInId,
     ): UUID {
         val now = Instant.now()
-        val tap = Tap(MarkWatched(source, title, 2, Shown(2, 1, 2, now, now)), now, owner)
+        val tap = Tap(MarkWatched(source, title, 2, Shown(2, 1, 2, now, now), owner), now)
         val request = MarkWatchedWork.tryOf(tap, Duration.ofHours(1))
         enqueue(request).await()
         return request.id

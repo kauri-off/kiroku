@@ -24,8 +24,9 @@ fun malSession(
     http: MalHttp,
     clock: Clock,
     scope: CoroutineScope,
+    wasRetired: suspend (SignInId) -> Boolean,
     unexpected: (Throwable) -> Unit,
-): MalSession = malSession(file, MalTokenEndpoint(http), clock, scope, unexpected)
+): MalSession = malSession(file, MalTokenEndpoint(http), clock, scope, wasRetired, unexpected)
 
 // A request made as the signed-in user: it carries the token the session hands it, and a 401 goes back to the session.
 internal suspend fun <T> MalSession.authorised(
@@ -39,7 +40,7 @@ internal suspend fun <T> MalSession.authorised(
     var admission = firstRead
     return authorised(expectedOwner) { accessToken ->
         val maySend = expectedOwner?.let { owner -> { isSignedInAs(owner) } }
-        val maySendWrite = writeAllowed?.let { allowed -> { expectedOwner != null && allowed() && mayWriteAs(expectedOwner) } }
+        val maySendWrite = { expectedOwner != null && writeAllowed?.invoke() != false && mayWriteAs(expectedOwner) }
         val answer =
             http.call(
                 maySendRead = maySend,

@@ -84,6 +84,8 @@ internal class PlantedMal : Dispatcher() {
     // A title the user put on the list elsewhere while a recording ran.
     fun addedElsewhere(id: Long) = synchronized(list) { list[id] = PERSONAL_ENTRY }
 
+    fun removedElsewhere(id: Long) = synchronized(list) { list.remove(id) }
+
     // The list as the website would show it.
     fun onTheList(): Map<Long, Map<String, String>> = synchronized(list) { list.toMap() }
 

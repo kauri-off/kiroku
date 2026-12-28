@@ -18,6 +18,7 @@ import io.github.kauri_off.kiroku.data.recorder.RecordedAnswers
 import io.github.kauri_off.kiroku.data.session.SessionFixture
 import io.github.kauri_off.kiroku.data.session.TokenGrant
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import mockwebserver3.MockResponse
@@ -67,6 +68,30 @@ class MalListsTest {
         val session = sessions.open()
         assertEquals(Outcome.Success(Unit), runBlocking { session.signIn(TokenGrant("access-1", "refresh-1")) })
         listOf(user, ListUser.SignedIn(session))
+    }
+
+    @Test
+    fun `a repeated anime within a signed-in page cannot establish an absent title`() = duplicateIn(1)
+
+    @Test
+    fun `a repeated anime on another signed-in page stops the download there`() = duplicateIn(2)
+
+    private fun duplicateIn(page: Int) {
+        val first = recordedEntries().first()
+        val id = first.anime.id.value
+        val changed = recordedJson("list_public_$page").edited(listOf("data", "1", "node", "id"), JsonPrimitive(id))
+        serve { if (it == (page - 1) * 10) answer(200, changed.toString()) else null }
+        assertEquals(Outcome.Failure(DataError.ServerError), download(bothUsers.last()))
+        assertEquals(page, asked.size)
+    }
+
+    @Test
+    fun `an unreadable personal progress count cannot replace the last confirmed value with zero`() {
+        val broken = recordedJson("list_public_2").edited(listOf("data", "4", "list_status", "num_episodes_watched"), JsonPrimitive("0e"))
+        serve { if (it == 10) answer(200, broken.toString()) else null }
+        assertEquals(Outcome.Failure(DataError.ServerError), download(bothUsers.last()))
+        assertEquals(2, asked.size)
+        assertTrue(download(user) is Outcome.Success)
     }
 
     @Test
@@ -178,6 +203,63 @@ class MalListsTest {
 
     private val link = "https://api.myanimelist.net/v2/users/public-user/animelist"
 
+    private fun rejectPersonalPage(
+        at: Int,
+        body: String,
+    ) {
+        asked.clear()
+        network.unexpected.clear()
+        serve { if (it == at) answer(200, body) else null }
+        val delivered = mutableListOf<Int>()
+        val result = runBlocking { lists.pages(bothUsers.last()) { delivered += it.size } }
+        assertEquals(Outcome.Failure(DataError.ServerError), result)
+        assertEquals(List(at / 10) { 10 }, delivered)
+        assertEquals((0..at step 10).map(Int::toString), asked.map { it.url.queryParameter("offset") })
+        assertTrue(network.unexpected.single() is UnusableAnswer)
+    }
+
+    @Test
+    fun `a signed-in download cannot skip the middle page even when the last page has unique titles`() {
+        rejectPersonalPage(10, body("list_public_3"))
+    }
+
+    @Test
+    fun `a previous link on a signed-in page must unambiguously name the preceding request`() {
+        rejectPersonalPage(0, body("list_public_3"))
+        val third = recordedJson("list_public_3")
+        val path = listOf("paging", "previous")
+        for (previous in listOf(JsonNull, JsonPrimitive("$link?offset=0"), JsonPrimitive("$link?offset=10&offset=10"))) {
+            rejectPersonalPage(20, third.edited(path, previous).toString())
+        }
+
+        val middle = recordedJson("list_public_2").edited(path)
+        serve { if (it == 10) answer(200, middle.toString()) else null }
+        assertEquals(Outcome.Success(recordedEntries()), download(bothUsers.last()))
+    }
+
+    @Test
+    fun `a signed-in next link cannot give more than one offset`() {
+        rejectPersonalPage(0, pageWithNext("list_public_1", "$link?offset=10&offset=20"))
+    }
+
+    @Test
+    fun `personal anime pages require a paging object while public ones can omit it`() {
+        for (paging in listOf(null, JsonNull)) {
+            rejectPersonalPage(10, recordedJson("list_public_2").edited(listOf("paging"), paging).toString())
+            rejectPersonalPage(0, recordedJson("list_public_1").edited(listOf("paging"), paging).toString())
+            assertEquals(Outcome.Success(recordedEntries().take(10)), download(user))
+        }
+    }
+
+    @Test
+    fun `an empty terminal page can be the whole personal list but cannot end a partial download`() {
+        val empty = recordedJson("list_public_3").edited(listOf("data"), JsonArray(emptyList()))
+        rejectPersonalPage(20, empty.toString())
+        val direct = empty.edited(listOf("paging", "previous"))
+        serve { answer(200, direct.toString()) }
+        assertEquals(Outcome.Success(emptyList<ListEntry>()), download(bothUsers.last()))
+    }
+
     @Test
     fun `a next link that does not start where the page ended fails the download, and no page after it is asked`() {
         val wrong =
@@ -213,6 +295,9 @@ class MalListsTest {
         serve()
         val exactly = MalLists(network.http, maxEntries = 30)
         assertEquals(recordedEntries(), (runBlocking { exactly.list(user) } as Outcome.Success).value)
+        val signedIn = bothUsers.last()
+        assertEquals(Outcome.Failure(DataError.ServerError), runBlocking { bounded.list(signedIn) })
+        assertEquals(Outcome.Success(recordedEntries()), runBlocking { exactly.list(signedIn) })
     }
 
     @Test

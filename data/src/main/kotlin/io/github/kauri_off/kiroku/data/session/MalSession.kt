@@ -83,6 +83,7 @@ internal fun malSession(
     endpoint: TokenEndpoint,
     clock: Clock,
     scope: CoroutineScope,
+    wasRetired: suspend (SignInId) -> Boolean = { false },
     unexpected: (Throwable) -> Unit,
 ): MalSession {
     val own = sessionScope(scope, unexpected)
@@ -93,6 +94,7 @@ internal fun malSession(
         clock,
         own,
         unexpected,
+        wasRetired = wasRetired,
     )
 }
 
@@ -104,6 +106,7 @@ class MalSession internal constructor(
     private val scope: CoroutineScope,
     private val unexpected: (Throwable) -> Unit,
     private val retryAfter: (attempt: Int) -> Duration = ::fileRetry,
+    private val wasRetired: suspend (SignInId) -> Boolean = { false },
 ) : SessionRepository {
     private class Renewal(
         val tokens: Tokens,
@@ -137,7 +140,10 @@ class MalSession internal constructor(
         val stored =
             guarded<Stored?>(newGuest()) {
                 try {
-                    store.read()
+                    val value = store.read()
+                    val owner = value.session.owner
+                    if (owner != null && wasRetired(owner)) return newGuest().also { kept(it) }
+                    value
                 } catch (e: IOException) {
                     unread = e
                     null
@@ -262,7 +268,10 @@ class MalSession internal constructor(
 
     internal fun mayWriteAs(owner: SignInId): Boolean = !signingOut && isSignedInAs(owner)
 
-    internal fun mayObserveAs(owner: SignInId): Boolean = !signingOut && state.value?.session?.owner == owner
+    fun mayObserveAs(owner: SignInId): Boolean = !signingOut && state.value?.session?.owner == owner
+
+    suspend fun mayObserveWhileUnread(owner: SignInId): Boolean =
+        guarded(false) { state.value == null && !wasRetired(owner) && currentSession() == null }
 
     internal fun signedInOwner(): SessionOwner? = owners.value?.takeIf { it.id?.let(::isSignedInAs) == true }
 

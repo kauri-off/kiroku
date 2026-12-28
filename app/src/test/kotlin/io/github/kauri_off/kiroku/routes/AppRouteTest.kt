@@ -36,6 +36,7 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.swipeUp
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ViewModelProvider
 import androidx.navigation3.runtime.NavKey
 import io.github.kauri_off.kiroku.core.demo.Demo
 import io.github.kauri_off.kiroku.core.error.DataError
@@ -56,6 +57,7 @@ import io.github.kauri_off.kiroku.core.model.Session
 import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.repository.BrowseList
 import io.github.kauri_off.kiroku.core.repository.ListWrite
+import io.github.kauri_off.kiroku.core.repository.RecentTitles
 import io.github.kauri_off.kiroku.core.repository.SessionRepository
 import io.github.kauri_off.kiroku.design.component.LocalSnackbarUptime
 import io.github.kauri_off.kiroku.design.composeRule
@@ -69,13 +71,16 @@ import io.github.kauri_off.kiroku.search.SearchFixtureStates
 import io.github.kauri_off.kiroku.shell.AppRoute
 import io.github.kauri_off.kiroku.shell.Destination
 import io.github.kauri_off.kiroku.shell.OpenedPage
+import io.github.kauri_off.kiroku.shell.ShellMessage
 import io.github.kauri_off.kiroku.shell.ShellNavigator
+import io.github.kauri_off.kiroku.shell.ShellViewModel
 import io.github.kauri_off.kiroku.shell.rememberShellNavigator
 import io.github.kauri_off.kiroku.title.TitleKey
 import io.github.kauri_off.kiroku.title.TitleTags
 import io.github.kauri_off.kiroku.titlesub.DetailsKey
 import io.github.kauri_off.kiroku.titlesub.RecommendationsKey
 import io.github.kauri_off.kiroku.wiring.AppGraph
+import io.github.kauri_off.kiroku.wiring.DemoRecentTitles
 import io.github.kauri_off.kiroku.wiring.TestGraph
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -84,6 +89,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -604,6 +610,10 @@ class AppRouteTest {
         compose.waitForIdle()
         assertEquals(listOf(Destination.List.root, page), navigator.stackOf(Destination.List))
         assertTrue(displayed(kagerou.titles.romaji).isNotEmpty())
+        click("Add to list")
+        compose.waitForIdle()
+        shows("Demo data has no MyAnimeList account to sign in to")
+        assertEquals(0, graph.demo.server.requests.size)
     }
 
     // S6: a session that ends is not a sign-out; a sign-out from the expired session is one.
@@ -807,6 +817,122 @@ class AppRouteTest {
     }
 
     @Test
+    fun `Undo in the title editor keeps the notification's concurrent completion`() {
+        app()
+        val anime = FixtureAnime.oneShortOfTotal
+        compose.runOnUiThread { navigator.open(TitleKey(anime.id.value)) }
+        compose.waitForIdle()
+        val confirm = pendingMark(anime, 12)
+        stepEpisodesInTitleEditor()
+        shows("Moved to Completed")
+        click("Undo")
+        compose.waitForIdle()
+        assertEquals(11, values(anime)?.watchedEpisodes)
+        compose.runOnUiThread { confirm.complete(Unit) }
+        compose.waitForIdle()
+        compose.waitUntil(5_000) { !graph.demo.store.unconfirmed.value }
+        val completed = checkNotNull(values(anime))
+        assertEquals(ListStatus.Completed, completed.status)
+        assertEquals(12, completed.watchedEpisodes)
+        assertNotNull(completed.finishDate)
+        val requests = graph.demo.server.requests
+        assertEquals(listOf(12), requests.map { it.values?.watchedEpisodes })
+        hides("Undo")
+    }
+
+    @Test
+    fun `a plus one that completes after a notification updates the snackbar and Undo keeps the marked episode`() {
+        app()
+        val server = graph.demo.server
+        val before = checkNotNull(values(kagerou)).copy(watchedEpisodes = 22)
+        server.editOnWebsite(kagerou, before)
+        val confirm = pendingMark(kagerou, 23)
+        plusOnFirstRow()
+        shows("Episode\u00A013 watched")
+        compose.runOnUiThread { confirm.complete(Unit) }
+        compose.waitForIdle()
+        shows("Moved to Completed")
+        hides("Episode\u00A013 watched")
+        click("Undo")
+        compose.waitForIdle()
+        assertEquals(before.copy(watchedEpisodes = 23), values(kagerou))
+        assertEquals(listOf(23, 24, 23), server.requests.map { it.values?.watchedEpisodes })
+        hides("Undo")
+    }
+
+    @Test
+    fun `Undo after two quick taps keeps the notification's episode when the last tap was capped`() {
+        app()
+        val server = graph.demo.server
+        val before = checkNotNull(values(kagerou)).copy(watchedEpisodes = 22)
+        server.editOnWebsite(kagerou, before)
+        compose.runOnIdle { scope.launch { graph.list.sync() } }
+        compose.waitForIdle()
+        assertEquals(before, values(kagerou))
+        val confirm = pendingMark(kagerou, 23)
+        plusOnFirstRow()
+        plusOnFirstRow()
+        shows("Moved to Completed")
+        compose.runOnUiThread { confirm.complete(Unit) }
+        compose.waitForIdle()
+        shows("Moved to Completed")
+        click("Undo")
+        compose.waitForIdle()
+        assertEquals(before.copy(watchedEpisodes = 23), values(kagerou))
+        assertEquals(listOf(23, 24, 25, 23), server.requests.map { it.values?.watchedEpisodes })
+        hides("Undo")
+    }
+
+    private fun interceptWrites(
+        beforeFetch: suspend () -> Unit = {},
+        answer: suspend (Anime, SentValues?) -> Outcome<ListEntry?>,
+    ) {
+        val server = graph.demo.server
+        server.reachedThrough =
+            object : RemoteList by server {
+                override suspend fun fetch(expectedOwner: SignInId?): Outcome<List<ListEntry>> {
+                    beforeFetch()
+                    return Outcome.Success(server.entries())
+                }
+
+                override suspend fun fetchEntry(
+                    id: AnimeId,
+                    expectedOwner: SignInId?,
+                ) = Outcome.Success(server.entry(id))
+
+                override suspend fun put(
+                    anime: Anime,
+                    values: SentValues?,
+                    expectedOwner: SignInId?,
+                ) = answer(anime, values)
+            }
+    }
+
+    private fun pendingMark(
+        title: Anime,
+        episode: Int,
+    ): CompletableDeferred<Unit> {
+        val server = graph.demo.server
+        val confirm = CompletableDeferred<Unit>()
+        interceptWrites { anime, values ->
+            confirm.await()
+            val total = anime.malEpisodes
+            val count = values?.watchedEpisodes
+            val capped =
+                if (total != null && count != null && count > total) {
+                    SentValues(values.values.copy(watchedEpisodes = total), values.fields)
+                } else {
+                    values
+                }
+            server.applied(anime.id, capped)
+        }
+        compose.runOnIdle { scope.launch { graph.list.send(ListWrite.MarkWatched(title, episode)) } }
+        compose.waitForIdle()
+        assertEquals(1, server.writing.value)
+        return confirm
+    }
+
+    @Test
     fun `Undo restores progress after MAL caps a completing episode edit`() {
         val confirm = openCappedCompletion()
         compose.runOnUiThread { confirm.complete(Unit) }
@@ -980,8 +1106,13 @@ class AppRouteTest {
     fun `Undo keeps possibly applied progress from a direct write before reconciliation`() =
         undoBeforeReconciliation(progressSent = true, direct = true)
 
+    @Test
+    fun `Undo restores progress when verification finds the capped completion unchanged`() =
+        undoBeforeReconciliation(progressSent = true, applied = false)
+
     private fun undoBeforeReconciliation(
         progressSent: Boolean,
+        applied: Boolean = progressSent,
         direct: Boolean = false,
     ) {
         val server = graph.demo.server
@@ -995,7 +1126,7 @@ class AppRouteTest {
                     val target = if (progressSent) values.watchedEpisodes == 22 else ListField.Score in values.fields
                     if (target) {
                         fail.await()
-                        if (progressSent) server.applied(kagerou.id, values)
+                        if (applied) server.applied(kagerou.id, values)
                         failed.complete(Unit)
                     }
                     target
@@ -1027,9 +1158,9 @@ class AppRouteTest {
         val failedWrite = server.requests.last()
         assertEquals(setOf(if (progressSent) ListField.WatchedEpisodes else ListField.Score), failedWrite.values?.fields)
         click("Undo")
-        assertCompletionUndone(watched = if (progressSent) 22 else 23)
+        assertCompletionUndone(watched = if (applied) 22 else 23)
         val undo = server.requests.last()
-        assertEquals(if (progressSent) null else 23, undo.values?.watchedEpisodes)
+        assertEquals(if (applied) null else 23, undo.values?.watchedEpisodes)
         compose.runOnUiThread { reconcile.complete(Unit) }
         compose.waitForIdle()
     }
@@ -1072,33 +1203,18 @@ class AppRouteTest {
         runBlocking { graph.demo.store.write(mapOf(kagerou.id to StoredEntry.settled(watching.record))) }
         server.editOnWebsite(kagerou, watching.values)
         val confirm = CompletableDeferred<Unit>()
-        server.reachedThrough =
-            object : RemoteList by server {
-                override suspend fun fetch(expectedOwner: SignInId?): Outcome<List<ListEntry>> {
-                    beforeFetch()
-                    return Outcome.Success(server.entries())
+        interceptWrites(beforeFetch) { anime, values ->
+            when {
+                values != null && values.watchedEpisodes == 25 -> {
+                    confirm.await()
+                    val capped = values.over(server.entry(anime.id)?.values).copy(watchedEpisodes = 24)
+                    server.applied(anime.id, SentValues(capped, values.fields))
                 }
-
-                override suspend fun fetchEntry(
-                    id: AnimeId,
-                    expectedOwner: SignInId?,
-                ) = Outcome.Success(server.entry(id))
-
-                override suspend fun put(
-                    anime: Anime,
-                    values: SentValues?,
-                    expectedOwner: SignInId?,
-                ) = when {
-                    values != null && values.watchedEpisodes == 25 -> {
-                        confirm.await()
-                        val capped = values.over(server.entry(anime.id)?.values).copy(watchedEpisodes = 24)
-                        server.applied(anime.id, SentValues(capped, values.fields))
-                    }
-                    values != null && reject(values) -> Outcome.Failure(DataError.InvalidRequest)
-                    values != null && ambiguousFailure(values) -> Outcome.Failure(DataError.ServerError)
-                    else -> server.applied(anime.id, values)
-                }
+                values != null && reject(values) -> Outcome.Failure(DataError.InvalidRequest)
+                values != null && ambiguousFailure(values) -> Outcome.Failure(DataError.ServerError)
+                else -> server.applied(anime.id, values)
             }
+        }
         app()
         beforeOpening()
         compose.runOnUiThread { navigator.open(TitleKey(kagerou.id.value)) }
@@ -1254,6 +1370,60 @@ class AppRouteTest {
         compose.waitForIdle()
         assertEquals(12, values(kagerou)?.watchedEpisodes)
         assertEquals(ListStatus.Watching, values(kagerou)?.status)
+    }
+
+    @Test
+    fun `a retired Change cannot navigate or leave a recent title for the replacement sign-in`() = retiredChange(delayed = false)
+
+    @Test
+    fun `a retired Change waiting for the recent scope cannot navigate after replacement`() = retiredChange(delayed = true)
+
+    private fun retiredChange(delayed: Boolean) {
+        val original = Session.SignedIn(SignInId("retired"))
+        val replacement = Fixtures.reference.session
+        val sessions = MutableStateFlow<Session>(if (delayed) original else replacement)
+        val session =
+            object : SessionRepository by graph.session {
+                override fun observeSession() = sessions
+            }
+        val history = DemoRecentTitles(session)
+        val reading = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var hold = false
+        val source =
+            object : AppGraph by graph {
+                override val session = session
+                override val recentTitles =
+                    object : RecentTitles by history {
+                        override fun observeScope() =
+                            history.observeScope().onStart {
+                                if (hold) {
+                                    reading.complete(Unit)
+                                    release.await()
+                                }
+                            }
+                    }
+            }
+        app(source)
+        compose.runOnIdle { navigator.select(Destination.Profile) }
+        val messages = compose.runOnIdle { ViewModelProvider(compose.activity)[ShellViewModel::class.java].messages }
+        val action = ShellMessage.Action.Change(kagerou.id, madeIn = original.signIn)
+        compose.runOnIdle {
+            hold = delayed
+            messages.post(ShellMessage(ShellMessage.Text.AddedToPlanned, action))
+            messages.ended(checkNotNull(messages.current.value), actionPerformed = true)
+        }
+        if (delayed) {
+            compose.waitForIdle()
+            assertTrue(reading.isCompleted)
+            sessions.value = replacement
+            release.complete(Unit)
+        }
+        compose.waitForIdle()
+        val recent = runBlocking { history.observe(history.observeScope().first()).first() }
+        assertTrue(recent.isEmpty())
+        assertEquals(listOf(Destination.Profile.root), navigator.stack)
+        assertNull(messages.editRequest.value)
     }
 
     @Test

@@ -3,7 +3,6 @@ package io.github.kauri_off.kiroku.titlesub
 import androidx.lifecycle.viewModelScope
 import io.github.kauri_off.kiroku.core.error.DataError
 import io.github.kauri_off.kiroku.core.model.AnimeId
-import io.github.kauri_off.kiroku.core.model.ListEntry
 import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.model.TitleLanguage
 import io.github.kauri_off.kiroku.core.repository.AdultSearchChoice
@@ -13,6 +12,7 @@ import io.github.kauri_off.kiroku.core.repository.ListSource
 import io.github.kauri_off.kiroku.core.repository.SessionRepository
 import io.github.kauri_off.kiroku.readAgainOnRetry
 import io.github.kauri_off.kiroku.search.resultRow
+import io.github.kauri_off.kiroku.title.TitleEntries
 import io.github.kauri_off.kiroku.title.TitleSummary
 import io.github.kauri_off.kiroku.title.entriesOf
 import io.github.kauri_off.kiroku.title.knownEntries
@@ -43,14 +43,9 @@ internal class RecommendationsViewModel(
     owner: SignInId? = null,
     private val onRefreshFailed: (DataError) -> Unit,
 ) : SubScreenViewModel(id, anime, session, connection, clock, opened, adultSearchChoice) {
-    private class ListRead(
-        val entries: Map<AnimeId, ListEntry> = emptyMap(),
-        val failure: DataError? = null,
-    )
-
     private class Sources(
         val title: Title,
-        val list: ListRead,
+        val list: TitleEntries,
     )
 
     private val titles = title.stateIn(viewModelScope, SharingStarted.WhileSubscribed(), opened?.let(::Title))
@@ -65,9 +60,9 @@ internal class RecommendationsViewModel(
                     .map { anime -> anime.id }
                     .toSet()
             }) { ids ->
-                list.entriesOf(ids, owner).map { ListRead(it) }.readAgainOnRetry(retries) { ListRead(failure = it) }
-            }.map { (title, list) -> Sources(title, list) }
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(), opened?.let { Sources(Title(it), ListRead(it.knownEntries())) })
+                list.entriesOf(ids, owner).readAgainOnRetry(retries) { TitleEntries(failure = it) }
+            }.map { (title, list) -> Sources(title, list.forSession(title.session)) }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(), opened?.let { Sources(Title(it), TitleEntries(it.knownEntries())) })
 
     private val pendingFailures = MutableStateFlow(emptyList<DataError>())
     private val presentation =
@@ -96,7 +91,7 @@ internal class RecommendationsViewModel(
         }.stateIn(
             viewModelScope,
             SharingStarted.WhileSubscribed(replayExpirationMillis = 0),
-            build(sources.value, false, TitleLanguage.Romaji, false),
+            build(sources.value, false, opened?.language ?: TitleLanguage.Romaji, false),
         )
 
     override fun refreshFailed(error: DataError) {
@@ -114,7 +109,7 @@ internal class RecommendationsViewModel(
             source.title.details
                 ?.recommendationsFor(enabled)
                 ?.firstOrNull { it.id == id } ?: return null
-        return TitleSummary(anime, source.list.entries[id], airing = null, session = source.title.session)
+        return TitleSummary(anime, source.list.entries[id], airing = null, session = source.title.session, language = state.value.language)
     }
 
     private fun build(
@@ -145,6 +140,6 @@ internal class RecommendationsViewModel(
                 failure != null -> RecommendationsContent.Failed(failure)
                 else -> RecommendationsContent.Loading
             }
-        return RecommendationsState(content, session)
+        return RecommendationsState(content, session, language)
     }
 }

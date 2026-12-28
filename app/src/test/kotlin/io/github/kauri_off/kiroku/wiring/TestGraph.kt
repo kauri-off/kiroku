@@ -18,6 +18,7 @@ import io.github.kauri_off.kiroku.core.repository.Connection
 import io.github.kauri_off.kiroku.core.repository.ListChange
 import io.github.kauri_off.kiroku.core.repository.ListRepository
 import io.github.kauri_off.kiroku.core.repository.ListWrite
+import io.github.kauri_off.kiroku.core.repository.OwnedEntries
 import io.github.kauri_off.kiroku.core.repository.PreferencesRepository
 import io.github.kauri_off.kiroku.core.repository.SessionRepository
 import io.github.kauri_off.kiroku.core.score.ScoreDistributionRepository
@@ -194,6 +195,12 @@ private class CountedList(
         return inner.sync(expectedOwner)
     }
 
+    override fun observeOwnedEntries(): Flow<OwnedEntries> =
+        readers.of(inner.observeOwnedEntries()).onStart { reads.whole.incrementAndGet() }
+
+    override fun observeOwnedEntriesOf(ids: Set<AnimeId>): Flow<OwnedEntries> =
+        readers.of(inner.observeOwnedEntriesOf(ids)).onStart { reads.sets += ids }
+
     override fun observeEntries(): Flow<List<ListEntry>> = readers.of(inner.observeEntries()).onStart { reads.whole.incrementAndGet() }
 
     override fun observeEntry(id: AnimeId): Flow<ListEntry?> = readers.of(inner.observeEntry(id)).onStart { reads.titles += id }
@@ -259,6 +266,10 @@ private class CountedSession(
 private class LateList(
     private val inner: ListRepository,
 ) : ListRepository by inner {
+    override fun observeOwnedEntries(): Flow<OwnedEntries> = inner.observeOwnedEntries().late()
+
+    override fun observeOwnedEntriesOf(ids: Set<AnimeId>): Flow<OwnedEntries> = inner.observeOwnedEntriesOf(ids).late()
+
     override fun observeEntries(): Flow<List<ListEntry>> = inner.observeEntries().late()
 
     override fun observeEntry(id: AnimeId): Flow<ListEntry?> = inner.observeEntry(id).late()

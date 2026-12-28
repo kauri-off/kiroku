@@ -3,13 +3,17 @@ package io.github.kauri_off.kiroku.notify
 import android.app.Application
 import android.app.Notification
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.os.Build
 import android.os.Looper
+import androidx.work.Data
 import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequest
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.await
 import androidx.work.testing.TestListenableWorkerBuilder
+import androidx.work.testing.WorkManagerTestInitHelper
 import io.github.kauri_off.kiroku.R
 import io.github.kauri_off.kiroku.core.error.DataError
 import io.github.kauri_off.kiroku.core.error.Outcome
@@ -19,6 +23,7 @@ import io.github.kauri_off.kiroku.core.model.AnimeId
 import io.github.kauri_off.kiroku.core.model.Session
 import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.model.TitleLanguage
+import io.github.kauri_off.kiroku.core.model.owner
 import io.github.kauri_off.kiroku.core.notify.RunTrigger
 import io.github.kauri_off.kiroku.core.notify.Shown
 import io.github.kauri_off.kiroku.core.repository.ListWrite
@@ -34,6 +39,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -49,9 +55,11 @@ import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 // The tap kept by scheduled work (N9): the receiver hands it over, each try schedules the next while it waits, each tap's
 // waiting ends a day after it, and a sign-out ends them all. On Android 11, where the system runs such work as a foreground
@@ -68,11 +76,11 @@ class MarkWatchedWorkTest {
 
     private val title = FixtureAnime.exactToWatch
     private val said = Shown(4, 1, 4, NOW, NOW)
-    private val mark = MarkWatched(SOURCE, title.id, 4, said)
     private val signIn = SignInId("a")
+    private val mark = MarkWatched(SOURCE, title.id, 4, said, signIn)
 
     @Before
-    fun scheduledWork() = TestScheduledWork.install(application, tasks)
+    fun scheduledWork() = TestScheduledWork.install(application, Dispatchers.IO, tasks)
 
     @After
     fun noScheduledWork() {
@@ -97,6 +105,12 @@ class MarkWatchedWorkTest {
     private fun tapped(on: MarkWatched = mark) {
         val before = pending()
         application.sendBroadcast(markWatchedIntent(application, on))
+        until { pending() !== before && released() }
+    }
+
+    private fun PendingIntent.deliver() {
+        val before = pending()
+        send()
         until { pending() !== before && released() }
     }
 
@@ -143,6 +157,212 @@ class MarkWatchedWorkTest {
     private fun Notification.text() = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()
 
     @Test
+    fun `a delayed action from a former sign-in cannot mark the same title on the new list`() {
+        runBlocking { application.shown.post(title, said, signIn, alert = true) }
+        val old = shown()!!.actions.single().actionIntent
+        app.session = Session.SignedIn(SignInId("b"))
+
+        old.deliver()
+
+        assertEquals(emptyList<ListWrite>(), app.sent.toList())
+        assertEquals(emptyList<WorkInfo>(), all())
+        assertEquals(emptyList<RunTrigger>(), app.runs.started.toList())
+    }
+
+    @Test
+    fun `a retained action still marks episode three after the notification offers four`() {
+        runBlocking { application.shown.post(title, said.copy(toWatch = 2, marks = 3), signIn, alert = true) }
+        val old = shown()!!.actions.single().actionIntent
+        runBlocking { application.shown.post(title, said, signIn, alert = false) }
+        val current = shown()!!.actions.single().actionIntent
+
+        old.deliver()
+        ran(tries().single().id)
+        assertEquals(listOf<ListWrite>(ListWrite.MarkWatched(title, 3, signIn)), app.sent.toList())
+
+        assertNotEquals(old, current)
+        current.deliver()
+        ran(tries().single { !it.state.isFinished }.id)
+        assertEquals(listOf<ListWrite>(ListWrite.MarkWatched(title, 3, signIn), ListWrite.MarkWatched(title, 4, signIn)), app.sent.toList())
+    }
+
+    @Test
+    fun `a failed write for three leaves the action for four usable and its own failure visible`() {
+        runBlocking { application.shown.post(title, said.copy(toWatch = 2, marks = 3), signIn, alert = true) }
+        val old = shown()!!.actions.single().actionIntent
+        old.deliver()
+        val answer = CompletableDeferred<Unit>()
+        app.holding = answer
+        app.answers += ListWork.Done(Outcome.Failure(DataError.InvalidRequest))
+        val first = tries().single()
+        TestScheduledWork.run(application, first)
+        until { app.sent.isNotEmpty() }
+
+        runBlocking { application.shown.post(title, said, signIn, alert = false) }
+        val current = shown()!!.actions.single().actionIntent
+        answer.complete(Unit)
+        until { work.getWorkInfoById(first.id).get()!!.state == WorkInfo.State.SUCCEEDED }
+
+        assertEquals(listOf<ListWrite>(ListWrite.MarkWatched(title, 3, signIn)), app.sent.toList())
+        assertEquals(current, shown()?.actions?.singleOrNull()?.actionIntent)
+        app.answers += ListWork.Done(Outcome.Failure(DataError.InvalidRequest))
+        current.deliver()
+        ran(tries().single { !it.state.isFinished }.id)
+        assertEquals(ListWrite.MarkWatched(title, 4, signIn), app.sent.last())
+        assertEquals("Could not save: episode\u00A04\u00A0watched", shown()?.text())
+        assertTrue(shown()!!.actions.isNullOrEmpty())
+    }
+
+    @Test
+    fun `the deadline for three cannot replace the action for four while the try is waiting`() {
+        runBlocking { application.shown.post(title, said.copy(toWatch = 2, marks = 3), signIn, alert = true) }
+        val old = shown()!!.actions.single().actionIntent
+        old.deliver()
+        runBlocking { application.shown.post(title, said, signIn, alert = false) }
+        val current = shown()!!.actions.single().actionIntent
+
+        assertEquals(WorkInfo.State.SUCCEEDED, ran(ends().single().id).state)
+
+        assertEquals(current, shown()?.actions?.singleOrNull()?.actionIntent)
+        assertEquals(WorkInfo.State.ENQUEUED, tries().single().state)
+        assertTrue(app.sent.isEmpty())
+    }
+
+    @Test
+    fun `posting the same title for a new sign-in leaves the original pending intent alone`() {
+        runBlocking { application.shown.post(title, said, signIn, alert = true) }
+        val old = shown()!!.actions.single().actionIntent
+        val replacement = mark.copy(owner = SignInId("b"))
+        app.session = Session.SignedIn(replacement.owner)
+        runBlocking { application.shown.post(title, replacement.said, replacement.owner, alert = true) }
+        val current = shown()!!.actions.single().actionIntent
+
+        assertNotEquals(old, current)
+        assertEquals(mark, shadowOf(old).savedIntent.markWatched())
+        assertEquals(replacement, shadowOf(current).savedIntent.markWatched())
+        current.deliver()
+        val scheduled = all().associate { it.id to it.state }
+        old.deliver()
+
+        assertEquals(scheduled, all().associate { it.id to it.state })
+        assertEquals(current, shown()!!.actions.single().actionIntent)
+        assertEquals(WorkInfo.State.SUCCEEDED, ran(tries(replacement).single().id).state)
+        assertEquals(listOf<ListWrite>(ListWrite.MarkWatched(title, 4, replacement.owner)), app.sent.toList())
+        assertEquals(listOf(RunTrigger.MarkedWatched), app.runs.started.toList())
+    }
+
+    @Test
+    fun `two owners' taps at the same time neither block each other nor share a deadline`() {
+        val old = Tap(mark, Instant.now())
+        runBlocking { MarkWatchedWork.tapped(application, old).forEach { it.await() } }
+        val waiting = tries().single()
+        val deadline = ends().single()
+        val replacement = mark.copy(owner = SignInId("b"))
+        app.session = Session.SignedIn(replacement.owner)
+        runBlocking {
+            application.shown.post(title, said, replacement.owner, alert = true)
+            MarkWatchedWork.tapped(application, old.copy(mark = replacement)).forEach { it.await() }
+        }
+        val action = shown()!!.actions.single().actionIntent
+        val current = tries(replacement).single()
+        val currentEnd = all().single { it.id !in setOf(waiting.id, deadline.id, current.id) }
+        assertEquals(WorkInfo.State.ENQUEUED, current.state)
+
+        ran(deadline.id)
+        assertEquals(WorkInfo.State.ENQUEUED, work.getWorkInfoById(current.id).get()!!.state)
+        ran(current.id)
+        ran(currentEnd.id)
+        ran(waiting.id)
+
+        assertEquals(action, shown()!!.actions.single().actionIntent)
+        assertEquals(listOf<ListWrite>(ListWrite.MarkWatched(title, 4, replacement.owner)), app.sent.toList())
+    }
+
+    private fun legacyTap(tappedAt: Instant) =
+        Data
+            .Builder()
+            .putString("source", SOURCE)
+            .putLong("title", title.id.value)
+            .putInt("episode", 4)
+            .putLong("tappedAt", tappedAt.toEpochMilli())
+            .putInt("tried", 2)
+            .putInt("said.episode", 4)
+            .putInt("said.toWatch", 1)
+            .putInt("said.marks", 4)
+            .putLong("said.airedAt", NOW.toEpochMilli())
+            .putLong("said.notifyAt", NOW.toEpochMilli())
+            .putString("madeIn", "b")
+            .build()
+
+    @Test
+    fun `a legacy try stamped with B at delivery cannot mark A's episode under B`() {
+        app.session = Session.SignedIn(SignInId("b"))
+        val request =
+            OneTimeWorkRequest
+                .Builder(MarkWatchedWorker::class.java)
+                .setInputData(legacyTap(Instant.now()))
+                .setInitialDelay(Duration.ofMinutes(1))
+                .build()
+        runBlocking { work.enqueue(request).await() }
+
+        assertEquals(WorkInfo.State.SUCCEEDED, ran(request.id).state)
+
+        assertEquals(emptyList<ListWrite>(), app.sent.toList())
+        assertEquals(emptyList<RunTrigger>(), app.runs.started.toList())
+        assertNull(shown())
+    }
+
+    @Test
+    fun `a legacy deadline stamped with B at delivery cannot replace B's notification while A's try waits`() {
+        val owner = SignInId("b")
+        app.session = Session.SignedIn(owner)
+        val time = Instant.now().minus(Duration.ofDays(1))
+        val data = legacyTap(time)
+        val waiting =
+            OneTimeWorkRequest
+                .Builder(MarkWatchedWorker::class.java)
+                .setInputData(data)
+                .addTag("mark-watched:$SOURCE:${title.id.value}:${time.toEpochMilli()}")
+                .setInitialDelay(Duration.ofMinutes(1))
+                .build()
+        val end =
+            OneTimeWorkRequest
+                .Builder(WaitingEndWorker::class.java)
+                .setInputData(data)
+                .setInitialDelay(Duration.ofDays(1))
+                .build()
+        runBlocking {
+            application.shown.post(title, said, owner, alert = true)
+            work.enqueue(listOf(waiting, end)).await()
+        }
+        val action = shown()!!.actions.single().actionIntent
+
+        assertEquals(WorkInfo.State.SUCCEEDED, ran(end.id).state)
+
+        assertEquals(WorkInfo.State.ENQUEUED, work.getWorkInfoById(waiting.id).get()!!.state)
+        assertEquals(action, shown()?.actions?.singleOrNull()?.actionIntent)
+        assertEquals(emptyList<ListWrite>(), app.sent.toList())
+    }
+
+    @Test
+    fun `a tap requires the posting sign-in and stores no delivery sign-in`() {
+        val tap = Tap(mark, NOW, 2)
+        with(MarkWatchedWork) {
+            val data = tryOf(tap, Duration.ZERO).workSpec.input
+            assertEquals(tap, data.tap())
+            assertNull(data.getString("madeIn"))
+            assertNull(legacyTap(NOW).tap())
+            val blank =
+                Data
+                    .Builder()
+                    .putAll(data)
+                    .putString("postedIn", " ")
+                    .build()
+            assertNull(blank.tap())
+        }
+    }
+
+    @Test
     fun `a tap is held until scheduled work keeps it, a try at once with a connection, and the end of the waiting a day later`() {
         tasks.held = true
         application.sendBroadcast(markWatchedIntent(application, mark))
@@ -158,7 +378,7 @@ class MarkWatchedWorkTest {
         assertEquals(WorkInfo.State.ENQUEUED, first.state)
         assertEquals(NetworkType.CONNECTED, first.constraints.requiredNetworkType)
         assertEquals(0L, first.initialDelayMillis)
-        assertTrue(MarkWatchedWork.tryOf(Tap(mark, NOW, signIn), Duration.ZERO).workSpec.expedited)
+        assertTrue(MarkWatchedWork.tryOf(Tap(mark, NOW), Duration.ZERO).workSpec.expedited)
         val waitingEnds = ends().single()
         assertEquals(WorkInfo.State.ENQUEUED, waitingEnds.state)
         assertEquals(NetworkType.NOT_REQUIRED, waitingEnds.constraints.requiredNetworkType)
@@ -194,7 +414,7 @@ class MarkWatchedWorkTest {
         val next = tries().single { !it.state.isFinished }
         assertEquals(Duration.ofMinutes(15).toMillis(), next.initialDelayMillis)
         assertEquals(NetworkType.CONNECTED, next.constraints.requiredNetworkType)
-        assertFalse(MarkWatchedWork.tryOf(Tap(mark, NOW, signIn), Duration.ofMinutes(15)).workSpec.expedited)
+        assertFalse(MarkWatchedWork.tryOf(Tap(mark, NOW), Duration.ofMinutes(15)).workSpec.expedited)
         ran(next.id)
         val third = tries().single { !it.state.isFinished }
         assertEquals(MarkWatchedTries.waitAfter(1).toMillis(), third.initialDelayMillis)
@@ -211,7 +431,7 @@ class MarkWatchedWorkTest {
     @Test
     fun `taps on one title are tried one after another, in the order they came`() {
         tapped()
-        tapped(mark.copy(episode = 5))
+        tapped(mark.copy(episode = 5, said = said.copy(episode = 5, marks = 5)))
 
         val first = tries().single { it.state == WorkInfo.State.ENQUEUED }
         val second = tries().single { it.state == WorkInfo.State.BLOCKED }
@@ -225,10 +445,10 @@ class MarkWatchedWorkTest {
     // N9: each tap's waiting ends a day after it, whatever taps come later.
     @Test
     fun `at the end of a tap's waiting its tries still waiting for a connection say so and are left, and a later tap keeps its own day`() {
-        runBlocking { application.shown.post(title, said, alert = true) }
+        runBlocking { application.shown.post(title, said, signIn, alert = true) }
         tapped()
         Thread.sleep(2)
-        tapped(mark.copy(episode = 5))
+        tapped(mark.copy(episode = 5, said = said.copy(episode = 5, marks = 5)))
         val (firstEnd, secondEnd) =
             ends().sortedBy { info ->
                 info.tags
@@ -245,6 +465,109 @@ class MarkWatchedWorkTest {
         // Neither tap's tries are cut off: they end themselves, and the later tap has its own end still to come.
         assertEquals(waiting.map { it.state }, tries().map { it.state })
         assertEquals(WorkInfo.State.ENQUEUED, work.getWorkInfoById(secondEnd.id).get()!!.state)
+    }
+
+    private fun overdue(): Pair<WorkInfo, WorkInfo> {
+        val endsAt = Instant.now().plusMillis(500)
+        val tap = Tap(mark, endsAt.minus(MarkWatchedTries.WAITED_AT_MOST))
+        runBlocking { MarkWatchedWork.tapped(application, tap).forEach { it.await() } }
+        val retry = work.getWorkInfosByTag(MarkWatchedWork.tapTag(tap)).get().single()
+        val end = work.getWorkInfosByTag(MarkWatchedWork.endTag(tap)).get().single()
+        until { !Instant.now().isBefore(endsAt) }
+        return end to retry
+    }
+
+    @Test
+    @Config(sdk = [35])
+    fun `a deadline that cannot read the session leaves the overdue retry to report without writing`() {
+        runBlocking { application.shown.post(title, said, signIn, alert = true) }
+        val action = shown()!!.actions.single().actionIntent
+        val (end, retry) = overdue()
+        app.unreadable = true
+
+        assertEquals(WorkInfo.State.SUCCEEDED, ran(end.id).state)
+        assertEquals(action, shown()!!.actions.single().actionIntent)
+        app.unreadable = false
+        assertEquals(WorkInfo.State.SUCCEEDED, ran(retry.id).state)
+
+        assertTrue(app.sent.isEmpty())
+        assertEquals("Could not save: episode\u00A04\u00A0watched", shown()?.text())
+    }
+
+    @Test
+    @Config(sdk = [35])
+    fun `a retry interrupted after racing the deadline can replay without losing the failure`() = raceDeadline(interrupt = true)
+
+    @Test
+    @Config(sdk = [35])
+    fun `a retry that starts while the deadline decides does not report twice`() = raceDeadline(interrupt = false)
+
+    private fun raceDeadline(interrupt: Boolean) {
+        runBlocking { application.shown.post(title, said, signIn, alert = true) }
+        val (end, retry) = overdue()
+        val sawWaiting = CountDownLatch(1)
+        val continueDeadline = CountDownLatch(1)
+        val retryStarted = CountDownLatch(1)
+        val continueRetry = CountDownLatch(1)
+        application.lookups += {
+            sawWaiting.countDown()
+            check(continueDeadline.await(WAIT_SECONDS, TimeUnit.SECONDS))
+        }
+        application.lookups += {
+            retryStarted.countDown()
+            if (interrupt) check(continueRetry.await(WAIT_SECONDS, TimeUnit.SECONDS))
+        }
+        try {
+            TestScheduledWork.run(application, end)
+            until { sawWaiting.count == 0L }
+            TestScheduledWork.run(application, retry)
+            until { retryStarted.count == 0L }
+            continueDeadline.countDown()
+            until { work.getWorkInfoById(end.id).get()!!.state == WorkInfo.State.SUCCEEDED }
+            if (interrupt) {
+                val driver = checkNotNull(WorkManagerTestInitHelper.getTestDriver(application))
+                driver.stopRunningWorkWithReason(retry.id, WorkInfo.STOP_REASON_CONSTRAINT_CONNECTIVITY)
+            }
+        } finally {
+            continueDeadline.countDown()
+            continueRetry.countDown()
+        }
+        if (interrupt) {
+            until { work.getWorkInfoById(retry.id).get()!!.state == WorkInfo.State.ENQUEUED }
+            assertEquals(WorkInfo.State.SUCCEEDED, ran(retry.id).state)
+        } else {
+            until { work.getWorkInfoById(retry.id).get()!!.state == WorkInfo.State.SUCCEEDED }
+        }
+
+        assertTrue(app.sent.isEmpty())
+        assertEquals("Could not save: episode\u00A04\u00A0watched", shown()?.text())
+        assertEquals(1, application.reports.get())
+    }
+
+    @Test
+    fun `the deadline and the overdue retry report once in either order and leave the following tap runnable`() {
+        for (deadlineFirst in listOf(true, false)) {
+            val (end, retry) = overdue()
+            tapped()
+            val next = tries().single { it.state == WorkInfo.State.BLOCKED }
+            val (first, last) = if (deadlineFirst) end to retry else retry to end
+
+            assertEquals(WorkInfo.State.SUCCEEDED, ran(first.id).state)
+            assertEquals("Could not save: episode\u00A04\u00A0watched", shown()?.text())
+            application.getSystemService(NotificationManager::class.java).cancelAll()
+            if (deadlineFirst) {
+                runBlocking { work.pruneWork().await() }
+                assertNull(work.getWorkInfoById(end.id).get())
+            }
+            assertEquals(WorkInfo.State.SUCCEEDED, ran(last.id).state)
+
+            assertNull(shown())
+            assertTrue(app.sent.isEmpty())
+            assertEquals(WorkInfo.State.ENQUEUED, work.getWorkInfoById(next.id).get()!!.state)
+            assertEquals(WorkInfo.State.SUCCEEDED, ran(next.id).state)
+            assertEquals(listOf<ListWrite>(ListWrite.MarkWatched(title, 4, signIn)), app.sent.toList())
+            app.sent.clear()
+        }
     }
 
     @Test
@@ -264,7 +587,7 @@ class MarkWatchedWorkTest {
     fun `a sign-out ends every tap of its source and leaves nothing of them in scheduled work`() {
         tapped()
         // Another source's tap, as that source's process keeps it.
-        runBlocking { MarkWatchedWork.tapped(application, Tap(mark.copy(source = OTHER), Instant.now(), signIn)).forEach { it.await() } }
+        runBlocking { MarkWatchedWork.tapped(application, Tap(mark.copy(source = OTHER), Instant.now())).forEach { it.await() } }
         val ended = all()
         assertEquals(2, ended.size)
 
@@ -278,21 +601,21 @@ class MarkWatchedWorkTest {
 
     @Test
     fun `a try with nobody signed in, or another sign-in than the tap's, sends and shows nothing`() {
-        runBlocking { application.shown.post(title, said, alert = true) }
+        runBlocking { application.shown.post(title, said, signIn, alert = true) }
         val tries = MarkWatchedTries(app, Clock.systemUTC()) { error("Reported: $it") }
         val notification = shown()
 
         app.session = Session.SignedOut
-        assertEquals(Tried.Dropped, runBlocking { tries.attempt(mark, Instant.now(), 0, signIn) })
-        runBlocking { tries.gaveUp(mark, signIn) }
+        assertEquals(Tried.Dropped, runBlocking { tries.attempt(mark, Instant.now(), 0) })
+        runBlocking { tries.gaveUp(mark) }
         app.session = Session.SignedIn(signIn)
-        assertEquals(Tried.Dropped, runBlocking { tries.attempt(mark, Instant.now(), 1, SignInId("b")) })
-        runBlocking { tries.gaveUp(mark, SignInId("b")) }
+        assertEquals(Tried.Dropped, runBlocking { tries.attempt(mark.copy(owner = SignInId("b")), Instant.now(), 1) })
+        runBlocking { tries.gaveUp(mark.copy(owner = SignInId("b"))) }
 
         assertEquals(emptyList<ListWrite>(), app.sent.toList())
         // A sign-out that comes between the try's look at the session and its write.
         app.answers += ListWork.SignedOut
-        assertEquals(Tried.Dropped, runBlocking { tries.attempt(mark, Instant.now(), 0, signIn) })
+        assertEquals(Tried.Dropped, runBlocking { tries.attempt(mark, Instant.now(), 0) })
         assertEquals(notification?.text(), shown()?.text())
     }
 
@@ -302,7 +625,7 @@ class MarkWatchedWorkTest {
         for (at in listOf(Session.SignedIn(signIn), Session.Expired(signIn))) {
             app.sent.clear()
             app.session = at
-            runBlocking { application.shown.post(title, said, alert = true) }
+            runBlocking { application.shown.post(title, said, signIn, alert = true) }
             val notification = shown()?.text()
             tapped()
             app.session = Session.SignedIn(SignInId("b"))
@@ -319,7 +642,7 @@ class MarkWatchedWorkTest {
 
     @Test
     fun `a tap with nobody signed in or of another source is refused and kept nowhere, and one whose session cannot be read says so`() {
-        runBlocking { application.shown.post(title, said, alert = true) }
+        runBlocking { application.shown.post(title, said, signIn, alert = true) }
         val notification = shown()?.text()
         app.session = Session.SignedOut
 
@@ -368,7 +691,7 @@ class MarkWatchedWorkTest {
         app.thrown = IllegalStateException(BROKEN)
         val unexpected = CopyOnWriteArrayList<Throwable>()
 
-        val tried = runBlocking { MarkWatchedTries(app, Clock.systemUTC(), unexpected::add).attempt(mark, Instant.now(), 0, signIn) }
+        val tried = runBlocking { MarkWatchedTries(app, Clock.systemUTC(), unexpected::add).attempt(mark, Instant.now(), 0) }
 
         assertEquals(Tried.NotSaved, tried)
         assertEquals(listOf(BROKEN), unexpected.map { it.message })
@@ -436,9 +759,27 @@ class TapsApplication :
     Application(),
     WithoutScreenOwner,
     HeldRunsOwner {
-    val shown by lazy { EpisodeNotifications(this, "test", { TitleLanguage.Romaji }, kotlin.time.Duration.ZERO) }
-    val app by lazy { ScriptedList(shown) }
-    override val withoutScreen: WithoutScreen get() = app
+    val reports = AtomicInteger()
+    val shown by lazy {
+        EpisodeNotifications(
+            this,
+            "test",
+            { TitleLanguage.Romaji },
+            kotlin.time.Duration.ZERO,
+            mayRestore = { true },
+        ) { owner, fromNotification ->
+            val allowed = if (app.unreadable) fromNotification else app.session.owner == owner
+            if (allowed) reports.incrementAndGet()
+            allowed
+        }
+    }
+    val app: ScriptedList by lazy { ScriptedList(shown) }
+    val lookups = ConcurrentLinkedQueue<() -> Unit>()
+    override val withoutScreen: WithoutScreen
+        get() {
+            lookups.poll()?.invoke()
+            return app
+        }
     override val heldRuns = HeldRuns(CoroutineScope(SupervisorJob() + Dispatchers.Default)) { null }
 }
 
@@ -473,8 +814,8 @@ class ScriptedList(
 
     override suspend fun sendToList(write: ListWrite): ListWork<Outcome<Unit>> {
         thrown?.let { throw it }
-        holding?.await()
         sent += write
+        holding?.await()
         // As the list's engine refuses a write bound to a list that is not the session's.
         if (write.list != null &&
             write.list != (session as? Session.SignedIn)?.signIn

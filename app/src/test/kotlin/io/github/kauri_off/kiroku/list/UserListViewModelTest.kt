@@ -19,6 +19,7 @@ import io.github.kauri_off.kiroku.core.user.ScriptedUserLists
 import io.github.kauri_off.kiroku.core.user.UserListKeeper
 import io.github.kauri_off.kiroku.core.user.UserListPart
 import io.github.kauri_off.kiroku.core.user.UserListProgress
+import io.github.kauri_off.kiroku.core.user.UserListState
 import io.github.kauri_off.kiroku.wiring.MainDispatcherRule
 import io.github.kauri_off.kiroku.wiring.TestGraph
 import io.github.kauri_off.kiroku.wiring.foregroundScope
@@ -26,6 +27,7 @@ import io.github.kauri_off.kiroku.wiring.showing
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
@@ -73,7 +75,7 @@ class UserListViewModelTest {
     ) = UserListViewModel(
         name,
         user,
-        graph.list.observeEntries(),
+        graph.list.observeOwnedEntries(),
         graph.session,
         graph.connection,
         graph.clock,
@@ -110,6 +112,10 @@ class UserListViewModelTest {
                 }
             assertEquals(expected.map { it.anime.id }, after.rows.map { it.id })
             assertEquals(expected.map { it.anime.titles.preferred(TitleLanguage.English) }, after.rows.map { it.title })
+            val row = after.rows.first()
+            val summary = checkNotNull(list.summaryOf(row.id))
+            assertEquals(TitleLanguage.English, summary.language)
+            assertEquals(row.title, summary.anime.titles.preferred(summary.language))
             assertEquals(wholeRead, app.requests.size)
             assertEquals(before.ordering, after.ordering)
         }
@@ -211,7 +217,7 @@ class UserListViewModelTest {
         }
 
     @Test
-    fun `until the person's own entries are read a row opens its title with nothing known`() =
+    fun `a public row keeps its title without progress while the viewer's list is delayed`() =
         runTest(dispatcher) {
             val app = app()
             val list =
@@ -234,7 +240,13 @@ class UserListViewModelTest {
                 list.tabs.pages.values
                     .sumOf { it.rows.size } > 0,
             )
-            assertNull(list.summaryOf(FixtureAnime.exactToWatch.id))
+            val row =
+                list.tabs.pages.values
+                    .flatMap { it.rows }
+                    .single { it.id == FixtureAnime.exactToWatch.id }
+            val summary = checkNotNull(list.summaryOf(row.id))
+            assertEquals(row.title, summary.title)
+            assertNull(summary.entry)
         }
 
     @Test
@@ -358,6 +370,80 @@ class UserListViewModelTest {
                 list.tabs.pages.values
                     .sumOf { it.rows.size },
             )
+        }
+
+    @Test
+    fun `reconnecting after two parts starts again at the first part and finishes once`() =
+        runTest(dispatcher) {
+            val app = app()
+            val (first, second, third) = fixtures.otherUserEntries
+            val parts = listOf(first, second, third).map { UserListPart(listOf(it)) }
+            val source = ScriptedUserLists(PART_TIME)
+            source.has(otherName, parts.take(2), DataError.NoConnection)
+            val keeper = UserListKeeper(source, foregroundScope(), unexpected = { throw it })
+            val list = app.list(user = keeper.beside(app.graph.user))
+            showing(list.state, list.shown)
+            advanceTimeBy(PART_TIME * 2)
+            runCurrent()
+            assertEquals(listOf(first.anime.id, second.anime.id), list.ids(ListStatus.Watching))
+            app.graph.connectionSays.value = false
+            advanceUntilIdle()
+            assertEquals(ListContent.Failed(ListFailure.NoConnection), list.state.value.content)
+            assertEquals(3, source.asked.size)
+
+            source.has(otherName, parts)
+            app.graph.connectionSays.value = true
+            advanceTimeBy(PART_TIME)
+            runCurrent()
+            assertEquals(listOf(first.anime.id), list.ids(ListStatus.Watching))
+            advanceUntilIdle()
+            assertEquals(3, list.state.value.listSize)
+            assertEquals(setOf(first.anime.id, second.anime.id, third.anime.id), list.ids(ListStatus.Watching).toSet())
+            app.graph.connectionSays.value = false
+            runCurrent()
+            app.graph.connectionSays.value = true
+            advanceUntilIdle()
+            assertEquals(6, source.asked.size)
+        }
+
+    @Test
+    fun `a replacement part without an observed reset uses its own statuses and arrival order`() =
+        runTest(dispatcher) {
+            val app = app()
+            val (first, second, third) = fixtures.otherUserEntries
+            val reads = MutableStateFlow<UserListState>(UserListState.Reading(listOf(second, first), null, null))
+            val user =
+                object : UserRepository by app.graph.user {
+                    override fun observeList(name: String) = reads
+                }
+            val list = app.list(user = user)
+            showing(list.state, list.shown)
+            runCurrent()
+            list.onEvent(ListEvent.SelectSort(ListSort.Title))
+            runCurrent()
+            assertEquals(listOf(first.anime.id, second.anime.id), list.ids(ListStatus.Watching))
+            reads.value = UserListState.Reading(listOf(second, first, third), null, null)
+            runCurrent()
+            assertEquals(listOf(first.anime.id, second.anime.id, third.anime.id), list.ids(ListStatus.Watching))
+
+            val moved = second.copy(values = second.values.copy(status = ListStatus.Completed))
+            reads.value = UserListState.Reading(listOf(moved, first, third), null, null)
+            runCurrent()
+            assertEquals(listOf(first.anime.id, third.anime.id), list.ids(ListStatus.Watching))
+            assertEquals(listOf(second.anime.id), list.ids(ListStatus.Completed))
+            val completed = list.tabs.pages.getValue(ListStatus.Completed)
+
+            val replacement = UserListState.Reading(listOf(third, moved, first), null, null)
+            reads.value = replacement
+            runCurrent()
+            assertEquals(listOf(third.anime.id, first.anime.id), list.ids(ListStatus.Watching))
+            assertSame(completed, list.tabs.pages.getValue(ListStatus.Completed))
+            reads.value = UserListState.Whole(replacement.entries, null)
+            runCurrent()
+            assertEquals(listOf(first.anime.id, third.anime.id), list.ids(ListStatus.Watching))
+            reads.value = replacement
+            runCurrent()
+            assertEquals(listOf(third.anime.id, first.anime.id), list.ids(ListStatus.Watching))
         }
 
     @Test

@@ -2,7 +2,10 @@ package io.github.kauri_off.kiroku.design.component
 
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.KeyboardActions
@@ -131,7 +134,7 @@ internal fun ProgressStepperLayout(
     enabled: Boolean = true,
     fieldModifier: Modifier = Modifier,
     labels: ProgressStepperLabels = ProgressStepperLabels.Episodes,
-    maximum: Int = MAX_COUNT,
+    maximum: Int = Int.MAX_VALUE,
     unknown: String? = null,
     invalid: Boolean = false,
     acceptText: (String) -> String? = ::episodeText,
@@ -142,26 +145,30 @@ internal fun ProgressStepperLayout(
     val count = current ?: 0
     val digits = if (invalid) maximum.toString().length else maxOf(text.length, count.toString().length)
     var focused by remember { mutableStateOf(false) }
-    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+    val width = fieldWidth(digits, total, unknown)
+    val minusButton: @Composable () -> Unit = {
         FilledTonalIconButton(
             onClick = { onStep(count - 1) },
             shapes = IconButtonDefaults.shapes(),
-            enabled =
-                enabled && !invalid && count > 0,
+            enabled = enabled && !invalid && count > 0,
         ) {
             Icon(painterResource(R.drawable.ic_remove), contentDescription = minus)
         }
+    }
+    val field: @Composable RowScope.(Boolean) -> Unit = { inlineTotal ->
+        val caption = if (inlineTotal || total == null) null else stringResource(R.string.design_episode_total_separate, total)
         OutlinedTextField(
             value = text,
             onValueChange = { edit -> acceptText(edit)?.let(onTextChange) },
             enabled = enabled,
             isError = invalid,
             singleLine = true,
+            supportingText = caption?.let { { Text(it, Modifier.fillMaxWidth(), textAlign = TextAlign.Center) } },
             placeholder = unknown?.let { { Text(it, Modifier.fillMaxWidth(), textAlign = TextAlign.Center) } },
             textStyle = LocalTextStyle.current.copy(textAlign = TextAlign.Center),
             visualTransformation =
                 totalSuffix(
-                    total.takeIf { unknown == null || text.isNotEmpty() },
+                    total.takeIf { inlineTotal && (unknown == null || text.isNotEmpty()) },
                     if (enabled) MaterialTheme.colorScheme.onSurfaceVariant else OutlinedTextFieldDefaults.colors().disabledTextColor,
                 ),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
@@ -170,7 +177,7 @@ internal fun ProgressStepperLayout(
                 fieldModifier
                     .withoutAutofill()
                     .weight(1f, fill = false)
-                    .width(fieldWidth(digits, total, unknown))
+                    .width(width)
                     .onFocusChanged {
                         if (it.isFocused != focused) {
                             focused = it.isFocused
@@ -178,13 +185,40 @@ internal fun ProgressStepperLayout(
                         }
                     }.semantics { contentDescription = fieldLabel },
         )
+    }
+    val plusButton: @Composable () -> Unit = {
         FilledTonalIconButton(
             onClick = { onStep(count + 1) },
             shapes = IconButtonDefaults.shapes(),
-            enabled =
-                enabled && !invalid && count < maximum,
+            enabled = enabled && !invalid && count < maximum,
         ) {
             Icon(painterResource(R.drawable.ic_add), contentDescription = plus)
+        }
+    }
+    val gap = Arrangement.spacedBy(Spacing.xs)
+    if (labels != ProgressStepperLabels.Episodes) {
+        Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = gap) {
+            minusButton()
+            field(true)
+            plusButton()
+        }
+        return
+    }
+    BoxWithConstraints(modifier) {
+        val inlineTotal = width <= maxWidth
+        val stacked = width + (LocalMinimumInteractiveComponentSize.current + Spacing.xs) * 2 > maxWidth
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = gap) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = gap) {
+                if (!stacked) minusButton()
+                field(inlineTotal)
+                if (!stacked) plusButton()
+            }
+            if (stacked) {
+                Row(horizontalArrangement = gap) {
+                    minusButton()
+                    plusButton()
+                }
+            }
         }
     }
 }
@@ -199,12 +233,10 @@ internal fun typedCount(
     watched: Int,
 ): Int? = text.toIntOrNull()?.takeIf { it != watched }
 
-// The field's text after an edit, or null when the edit is not taken: anything but digits, or more than
-// [MAX_DIGITS] of them.
 internal fun episodeText(edit: String): String? {
     val text = edit.filterNot(Char::isWhitespace)
-    if (text.any { it !in '0'..'9' }) return null
-    return text.takeIf { it.length <= MAX_DIGITS }
+    if (text.length > Int.MAX_VALUE.toString().length || text.any { it !in '0'..'9' }) return null
+    return text.takeIf { it.isEmpty() || it.toIntOrNull() != null }
 }
 
 @Composable
@@ -253,9 +285,6 @@ private fun fieldWidth(
 
 private const val UNKNOWN_TOTAL_DIGITS = 4
 
-// Input sanity, not a ceiling: no title has this many episodes.
-private const val MAX_DIGITS = 5
-internal const val MAX_COUNT = 99_999
 private const val ZERO = '0'
 
 // A text field's own start and end padding, and room for the cursor after the last digit.

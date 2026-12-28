@@ -49,6 +49,16 @@ class ListWriteTest {
     }
 
     @Test
+    fun `only an explicit save can replace existing list values`() {
+        val original = watching(9).copy(finishDate = day)
+        val planned = ListValues(ListStatus.Planned, 0, null, null, null)
+        val add = ListWrite.Save(anime, planned, madeIn = list, addOnly = true)
+        assertEquals(planned, add.applyTo(null, today))
+        assertEquals(original, add.applyTo(entry(original), today))
+        assertEquals(planned, add.copy(addOnly = false).applyTo(entry(original), today))
+    }
+
+    @Test
     fun `a save of no values at all is refused`() {
         assertTrue(runCatching { ListWrite.Save(anime, watching(9), emptySet()) }.isFailure)
     }
@@ -133,6 +143,30 @@ class ListWriteTest {
         val down = ListWrite.StepWatched(anime, -1)
         assertEquals(watching(8), down.applyTo(entry(watching(9)), today))
         assertEquals(watching(0), down.applyTo(entry(watching(0)), today))
+    }
+
+    @Test
+    fun `W9 a row increment and a step cross five digits and stop at the largest count`() {
+        for (write in listOf(ListWrite.MarkNextWatched(anime), ListWrite.StepWatched(anime, 1))) {
+            val completed = watching(100_000).copy(status = ListStatus.Completed, finishDate = day)
+            assertEquals(completed, write.applyTo(entry(watching(99_999)), today))
+            assertEquals(completed.copy(watchedEpisodes = Int.MAX_VALUE), write.applyTo(entry(watching(Int.MAX_VALUE - 1)), today))
+            assertEquals(watching(Int.MAX_VALUE), write.applyTo(entry(watching(Int.MAX_VALUE)), today))
+        }
+    }
+
+    @Test
+    fun `W9 a step rebased near the limit uses only the remaining range`() {
+        val completed = watching(Int.MAX_VALUE).copy(status = ListStatus.Completed, finishDate = day)
+        assertEquals(completed, ListWrite.StepWatched(anime, 3).applyTo(entry(watching(Int.MAX_VALUE - 1)), today))
+        assertEquals(watching(0), ListWrite.StepWatched(anime, Int.MIN_VALUE).applyTo(entry(watching(1)), today))
+    }
+
+    @Test
+    fun `W3 undoing a decrease after later increases cannot overflow`() {
+        val change = ListChange(entry(watching(9)), entry(watching(7)), stepped = true, list)
+        assertEquals(watching(Int.MAX_VALUE), undo(change, watching(Int.MAX_VALUE - 1)))
+        assertEquals(watching(Int.MAX_VALUE), undo(change, watching(Int.MAX_VALUE)))
     }
 
     private fun undo(

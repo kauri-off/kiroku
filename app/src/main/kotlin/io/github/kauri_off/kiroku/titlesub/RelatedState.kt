@@ -29,6 +29,7 @@ sealed interface RelatedState {
 
     data class Shown(
         val groups: List<RelatedGroup>,
+        val language: TitleLanguage,
         override val session: Session?,
     ) : RelatedState
 }
@@ -90,5 +91,6 @@ fun relatedState(
                 },
             )
         },
+        language,
         session,
     )

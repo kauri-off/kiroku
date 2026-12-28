@@ -23,17 +23,19 @@ class MarkWatchedReceiver : BroadcastReceiver() {
         val tappedAt = DeviceClock.instant()
         val pending = goAsync()
         runs.held(HELD_FOR_FOREGROUND, pending::finish) {
-            val tries = app.withoutScreen?.let { MarkWatchedTries(it, DeviceClock, reportUnexpected) } ?: return@held
-            // The tap is the list's it was made in, whatever sign-in comes after it.
-            val madeIn = tries.madeIn(mark) ?: return@held
+            val work = app.withoutScreen ?: return@held
+            val tries = MarkWatchedTries(work, DeviceClock, reportUnexpected)
+            if (!tries.accepts(mark)) return@held
             try {
-                MarkWatchedWork.tapped(app, Tap(mark, tappedAt, madeIn)).forEach { it.await() }
+                work.enqueueTap(mark.owner) {
+                    MarkWatchedWork.tapped(app, Tap(mark, tappedAt)).forEach { it.await() }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 // Scheduled work's own store failed, which is the device's state and not the app's fault: it is logged.
                 logTypes(e)
-                tries.gaveUp(mark, madeIn)
+                tries.gaveUp(mark)
             }
         }
     }

@@ -13,6 +13,7 @@ import io.github.kauri_off.kiroku.core.model.AnimeId
 import io.github.kauri_off.kiroku.core.model.EntryStatus
 import io.github.kauri_off.kiroku.core.model.ListEntry
 import io.github.kauri_off.kiroku.core.model.ListStatus
+import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.model.TitleLanguage
 import io.github.kauri_off.kiroku.core.user.UserListProgress
 import io.github.kauri_off.kiroku.notShown
@@ -38,6 +39,8 @@ data class ListState(
     val listSize: Int? = null,
     val matches: List<ListRow>? = null,
     val filterSession: Int = 0,
+    val listOwner: SignInId? = null,
+    val language: TitleLanguage = TitleLanguage.Romaji,
     val posterAttempt: Int = 0,
 ) {
     init {
@@ -248,7 +251,7 @@ fun listRow(
         posterUrl = anime.posterUrl,
         line2 = line2,
         line3 = line3,
-        plusOne = !readOnly && entry.status == ListStatus.Watching,
+        plusOne = !readOnly && entry.status == ListStatus.Watching && values.watchedEpisodes < Int.MAX_VALUE,
         status = entry.status,
         sortedBy = sortedBy,
     )

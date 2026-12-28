@@ -336,7 +336,7 @@ class NotificationEngine(
             }
         }
         did.due = result.due.isNotEmpty()
-        val posted = shown.shown()
+        val posted = shown.posted()
         val kept = mutableSetOf<AnimeId>()
         // N2: while a due episode is not recorded a near alarm stands, so a run cut off or failed here is made again soon.
         if (result.due.isNotEmpty()) {
@@ -346,12 +346,16 @@ class NotificationEngine(
         for (due in result.due) {
             val announcement = due.announcement
             val notification = Shown(announcement.episode, announcement.toWatch, announcement.marks, due.airedAt, due.notifyAt)
-            val was = posted[announcement.anime.id]
+            val existing = posted[announcement.anime.id]
+            val was = existing?.values
             kept += announcement.anime.id
             mine(read.owner)
             // N1: a run cut off before it recorded finds its notification shown, and does not alert for that airing again.
             val alert = was?.episode != notification.episode || was.airedAt != notification.airedAt
-            val showing = was == notification || shown.post(announcement.anime, notification, alert)
+            val showing =
+                was == notification ||
+                    (!alert && existing.owner != read.owner) ||
+                    shown.post(announcement.anime, notification, read.owner, alert)
             // Recorded as sent also when the device shows nothing, so that a later grant announces no old episode.
             did.posted +=
                 SentNotification(
@@ -364,18 +368,23 @@ class NotificationEngine(
                     showing,
                 )
         }
+        val refresh = verifiedActions(read, result.standing, posted)
         for (announcement in result.standing) {
             // N7: only the notification of the episode that stands is its own; one the person dismissed is not shown again.
-            val was = posted[announcement.anime.id]?.takeIf { it.episode == announcement.episode } ?: continue
-            kept += announcement.anime.id
+            val id = announcement.anime.id
+            val existing = posted[id] ?: continue
+            val was = existing.values
+            if (was.episode != announcement.episode) continue
+            kept += id
+            if (existing.owner != read.owner && id !in refresh) continue
             val notification = was.copy(toWatch = announcement.toWatch, marks = announcement.marks)
-            if (was != notification) {
+            if (was != notification || id in refresh) {
                 mine(read.owner)
-                shown.post(announcement.anime, notification, alert = false)
+                shown.post(announcement.anime, notification, read.owner, alert = false)
             }
         }
         // N7: nothing else stays shown. What a cut-off run posted and never recorded alerted, so it is told as sent first.
-        val others = posted - kept
+        val others = (posted - kept).mapValues { it.value.values }
         if (others.isNotEmpty()) {
             val now = clock.instant()
             val unrecorded = unrecorded(others, now)
@@ -403,6 +412,31 @@ class NotificationEngine(
         seen = seen(read.owner, read.entries, read.schedules, read.settings)
         return if (did.alarmFailed) RunEnd.Failed else RunEnd.Done
     }
+
+    private suspend fun verifiedActions(
+        read: Read,
+        standing: List<Announcement>,
+        posted: Map<AnimeId, PostedNotification>,
+    ): Set<AnimeId> {
+        val retained =
+            standing.mapNotNullTo(mutableSetOf()) { announcement ->
+                val id = announcement.anime.id
+                val old = posted[id] ?: return@mapNotNullTo null
+                id.takeIf { old.owner == null && old.hasAction && old.values.episode == announcement.episode }
+            }
+        if (retained.isEmpty()) return emptySet()
+        val current = list.observeOwnedEntriesOf(retained).first()
+        if (current.owner != read.owner) return emptySet()
+        val latest = local.observeSent().first().associateBy { it.anime.id }
+        return current.entries.mapNotNullTo(mutableSetOf()) { entry ->
+            val id = entry.anime.id
+            val was = posted.getValue(id).values
+            id.takeIf { entry in read.entries && latest[id]?.matches(was) == true }
+        }
+    }
+
+    private fun SentNotification.matches(was: Shown): Boolean =
+        shown && episode == was.episode && airedAt == was.airedAt && notifyAt == was.notifyAt
 
     // The notifications that no sent entry tells of, among those recent enough to have one.
     private suspend fun unrecorded(

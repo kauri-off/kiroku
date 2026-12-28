@@ -4,6 +4,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
@@ -82,6 +83,8 @@ import io.github.kauri_off.kiroku.wiring.AppGraph
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
 
+internal val LocalActiveSession = compositionLocalOf<Session?> { null }
+
 @Composable
 internal fun shellViewModel(graph: AppGraph): ShellViewModel =
     viewModel { ShellViewModel(graph.list, graph.mangaListEditor, graph.session.observeSession()) }
@@ -104,17 +107,15 @@ fun AppRoute(
     LaunchedEffect(edit) {
         edit?.let { request ->
             val owner = request.owner
+            val recent = graph.recentTitles.observeScope().firstOrNull()
             val active = graph.session.observeSession().first()
-            val recentScope =
-                graph.recentTitles
-                    .observeScope()
-                    .firstOrNull()
-                    ?.takeIf { it.owner == active.owner }
+            if (messages.editRequest.value != request) return@let
+            if ((request.madeIn != null && active.owner != request.madeIn) || (owner != null && active.owner != owner)) {
+                messages.editTaken(request)
+                return@let
+            }
+            val recentScope = recent?.takeIf { it.owner == active.owner }
             if (owner != null) {
-                if (active.owner != owner) {
-                    messages.editTaken(request)
-                    return@let
-                }
                 val search = navigator.stackOf(Destination.Search)
                 val origin = search.filterIsInstance<BrowseKey>().lastOrNull { it.list == BrowseList.Suggestions }
                 if (navigator.current != Destination.Search) navigator.select(Destination.Search)
@@ -148,6 +149,7 @@ fun AppRoute(
     if (links != null) LinkTurns(links, navigator, mangaEditing)
     val origin = navigator.mangaEditOrigin()
     CompositionLocalProvider(
+        LocalActiveSession provides session,
         LocalMessageCovers provides covers,
         LocalMangaEditing provides mangaEditing,
         LocalMangaEditOrigin provides origin,

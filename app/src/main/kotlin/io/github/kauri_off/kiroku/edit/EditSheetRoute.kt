@@ -51,7 +51,7 @@ fun EditSheetRoute(
     LaunchedEffect(request, onTop, owner) {
         val edit = request
         if (edit != null && onTop && (edit.owner == null || edit.owner == owner) && takes(edit.id)) {
-            editor.open(edit.id)
+            editor.open(edit.id, madeIn = edit.madeIn)
             messages.editTaken(edit)
         }
     }

@@ -29,7 +29,7 @@ fun UserListRoute(
             UserListViewModel(
                 name,
                 graph.user,
-                graph.list.observeEntries(),
+                graph.list.observeOwnedEntries(),
                 graph.session,
                 graph.connection,
                 graph.clock,

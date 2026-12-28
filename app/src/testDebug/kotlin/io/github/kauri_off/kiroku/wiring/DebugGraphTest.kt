@@ -1,12 +1,17 @@
 package io.github.kauri_off.kiroku.wiring
 
+import android.app.NotificationManager
 import io.github.kauri_off.kiroku.core.error.Outcome
 import io.github.kauri_off.kiroku.core.fixtures.FixtureAnime
 import io.github.kauri_off.kiroku.core.fixtures.FixtureTime
 import io.github.kauri_off.kiroku.core.fixtures.Fixtures
 import io.github.kauri_off.kiroku.core.model.ListEntry
 import io.github.kauri_off.kiroku.core.model.Session
+import io.github.kauri_off.kiroku.core.notify.RunTrigger
 import io.github.kauri_off.kiroku.core.repository.ListWrite
+import io.github.kauri_off.kiroku.notify.EpisodeNotifications
+import io.github.kauri_off.kiroku.notify.MarkWatchedTries
+import io.github.kauri_off.kiroku.notify.markWatched
 import io.github.kauri_off.kiroku.sandbox.SandboxGraph
 import io.github.kauri_off.kiroku.search.searchStandIn
 import io.github.kauri_off.kiroku.source.DataSource
@@ -36,6 +41,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import java.io.File
 import java.time.Clock
 import java.time.Duration
@@ -70,6 +76,43 @@ class DebugGraphTest {
                 assertEquals(Fixtures.at(device).entries, graph.list.observeEntries().first())
                 assertEquals(Fixtures.at(device).now, graph.clock.instant())
             }
+        }
+
+    @Test
+    fun `the demo cannot restore a withdrawn failure after notifications are enabled again`() =
+        runTest {
+            var now = device.instant()
+            val clock =
+                object : Clock() {
+                    override fun instant() = now
+
+                    override fun getZone() = device.zone
+
+                    override fun withZone(zone: ZoneId) = this
+                }
+            val graph = started("", clock) as DemoGraph
+            val next = checkNotNull(graph.notifications.run(RunTrigger.AppOpened).alarm)
+            now = now.plus(Duration.between(graph.clock.instant(), next)).plusSeconds(1)
+            val report = graph.notifications.run(RunTrigger.Alarm)
+            val sent = report.posted.first()
+            val tag = EpisodeNotifications.tag(DataSource.Demo.key, sent.anime.id)
+            val system = context.getSystemService(NotificationManager::class.java)
+            val posted = system.activeNotifications.single { it.tag == tag }
+            val action = posted.notification.actions.single()
+            val mark = checkNotNull(shadowOf(action.actionIntent).savedIntent.markWatched())
+            val tries = MarkWatchedTries(graph.withoutScreen, graph.clock) { throw it }
+            system.cancel(tag, posted.id)
+            tries.gaveUp(mark)
+            val failure = system.activeNotifications.single { it.tag == tag }
+            assertTrue(failure.notification.actions.isNullOrEmpty())
+
+            graph.notifications.changeSettings { it.copy(on = false) }
+            graph.notifications.changeSettings { it.copy(on = true) }
+            assertTrue(system.activeNotifications.none { it.tag == tag })
+
+            tries.attempt(mark, graph.clock.instant().minus(MarkWatchedTries.WAITED_AT_MOST), 1)
+
+            assertTrue(system.activeNotifications.none { it.tag == tag })
         }
 
     @Test

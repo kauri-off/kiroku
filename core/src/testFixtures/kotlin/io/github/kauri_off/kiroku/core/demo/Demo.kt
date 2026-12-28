@@ -59,7 +59,7 @@ class Demo(
     shown: ShownNotifications = InMemoryShownNotifications(),
     runs: (RunReport) -> Unit = {},
 ) {
-    val server = DemoServer(fixtures.entries, clock, latency)
+    val server = DemoServer(fixtures.entries, clock, latency).apply { fixtures.anime.forEach(::retitle) }
 
     val store = DemoStore(fixtures.entries, fixtures.session.signIn)
 
@@ -106,10 +106,12 @@ class Demo(
             unexpected,
         )
 
+    val notificationStore = InMemoryNotificationStore()
+
     // On the real rules over a record in memory; built at its first use and following the list from its first run.
     val notifications: NotificationEngine by lazy {
         NotificationEngine(
-            InMemoryNotificationStore(),
+            notificationStore,
             alarm,
             shown,
             list,
@@ -156,6 +158,7 @@ class Demo(
     // As it started: every failure off, signed in, no details fetched, nobody's list held, the list and the airing data the fixtures'.
     suspend fun reset(): Outcome<Unit> {
         server.reset(fixtures.entries, latency)
+        fixtures.anime.forEach(server::retitle)
         airingSource.failure = null
         airingSource.schedules = fixtures.schedules
         airingSource.hold(false)

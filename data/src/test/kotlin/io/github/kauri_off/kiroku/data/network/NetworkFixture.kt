@@ -112,6 +112,7 @@ internal class NetworkFixture : ExternalResource() {
     val clock = TestClock()
     val log = CopyOnWriteArrayList<String>()
     val unexpected = CopyOnWriteArrayList<Throwable>()
+    var standIn: okhttp3.Interceptor? = null
     var calls: okhttp3.Dispatcher? = null
     var online = true
     var clientId = CLIENT_ID
@@ -143,6 +144,7 @@ internal class NetworkFixture : ExternalResource() {
             unexpected = unexpected::add,
             log = log::add,
             repeatReadsAfter = repeatReadsAfter,
+            standIn = standIn,
             calls = calls,
         )
 

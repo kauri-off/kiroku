@@ -1,5 +1,9 @@
 package io.github.kauri_off.kiroku.data.manga
 
+import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.SQLiteDriver
+import androidx.sqlite.SQLiteStatement
+import androidx.sqlite.driver.AndroidSQLiteDriver
 import io.github.kauri_off.kiroku.core.error.DataError
 import io.github.kauri_off.kiroku.core.error.Outcome
 import io.github.kauri_off.kiroku.core.model.AnimeId
@@ -17,6 +21,7 @@ import io.github.kauri_off.kiroku.data.anime.recordedJson
 import io.github.kauri_off.kiroku.data.db.KirokuDatabase
 import io.github.kauri_off.kiroku.data.db.RoomLocalList
 import io.github.kauri_off.kiroku.data.db.TitleStore
+import io.github.kauri_off.kiroku.data.db.execute
 import io.github.kauri_off.kiroku.data.network.MalFields
 import io.github.kauri_off.kiroku.data.network.NetworkFixture
 import io.github.kauri_off.kiroku.data.network.NetworkFixture.Companion.answer
@@ -28,8 +33,10 @@ import io.github.kauri_off.kiroku.data.session.TokenGrant
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -56,6 +63,7 @@ import java.time.ZoneOffset
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(RobolectricTestRunner::class)
 class MalMangaRepositoryTest {
@@ -195,6 +203,152 @@ class MalMangaRepositoryTest {
                 assertEquals(List(2) { setOf("pictures") }, network.unexpected.map { (it as RepairedAnswer).fields })
                 assertTrue(empty.isEmpty())
                 assertEquals(complete, warm)
+            }
+        }
+    }
+
+    @Test
+    fun `a late manga response returns the newer page and leaves its gallery details and freshness intact`() {
+        val (newer, late) = overlappingRefreshes("manga_pictures")
+        val saved = (newer as Outcome.Success).value
+        assertTrue(saved.details.pictures.isNotEmpty())
+        assertNull(saved.details.rank)
+        assertEquals(network.clock.now.minusSeconds(60), saved.fetchedAt)
+        assertEquals(saved, late)
+        assertTrue(network.unexpected.isEmpty())
+    }
+
+    @Test
+    fun `a failed newer manga refresh leaves the older response usable`() {
+        val (newer, late) = overlappingRefreshes("title_unknown")
+        assertEquals(Outcome.Failure(DataError.NotFound), newer)
+        assertEquals(6, late.details.rank)
+        assertEquals(network.clock.now, late.fetchedAt)
+        assertTrue(network.unexpected.isEmpty())
+    }
+
+    @Test
+    fun `a rolled back newer manga refresh leaves the older response usable`() {
+        val (newer, late) =
+            overlappingRefreshes("manga_pictures") { db ->
+                db.execute(
+                    "CREATE TRIGGER reject_gallery AFTER INSERT ON manga WHEN NEW.pictures IS NOT NULL " +
+                        "BEGIN SELECT RAISE(ABORT, 'cannot save gallery'); END",
+                )
+            }
+        assertEquals(Outcome.Failure(DataError.StorageError), newer)
+        assertEquals(6, late.details.rank)
+        assertEquals(network.clock.now, late.fetchedAt)
+        assertEquals(1, network.unexpected.size)
+    }
+
+    @Test
+    fun `a newer refresh cancelled during the database write rolls back without invalidating the older one`() {
+        val cancel = AtomicReference<Job?>()
+        val driver =
+            object : SQLiteDriver by AndroidSQLiteDriver() {
+                override fun open(fileName: String): SQLiteConnection {
+                    val db = AndroidSQLiteDriver().open(fileName)
+                    return object : SQLiteConnection by db {
+                        override fun prepare(sql: String): SQLiteStatement {
+                            val statement = db.prepare(sql)
+                            if (!sql.startsWith("INSERT") || "INTO `manga` " !in sql) return statement
+                            return object : SQLiteStatement by statement {
+                                override fun step() = statement.step().also { cancel.getAndSet(null)?.cancel() }
+                            }
+                        }
+                    }
+                }
+            }
+        val first = AtomicBoolean(true)
+        val arrived = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        network.answers {
+            if (first.getAndSet(false)) {
+                arrived.countDown()
+                check(release.await(10, TimeUnit.SECONDS))
+                answer(200, recordedJson("manga_completed").toString())
+            } else {
+                answer(200, recordedJson("manga_pictures").toString())
+            }
+        }
+        KirokuDatabase.builder(context, null).setDriver(driver).build().withDatabase { db ->
+            runBlocking {
+                val repo = repository(db)
+                val id = MangaId(1)
+                val older = async(Dispatchers.IO) { repo.refresh(id) }
+                try {
+                    assertTrue(arrived.await(5, TimeUnit.SECONDS))
+                    val newer =
+                        async(Dispatchers.IO) {
+                            cancel.set(currentCoroutineContext()[Job])
+                            repo.refresh(id)
+                        }
+                    withTimeout(5_000) { newer.join() }
+                    assertTrue(newer.isCancelled)
+                    assertNull(cancel.get())
+                    assertEquals(Outcome.Success(null), repo.stored(id))
+                } finally {
+                    release.countDown()
+                }
+                val saved = (older.await() as Outcome.Success).value
+                assertEquals(6, saved.details.rank)
+                assertEquals(Outcome.Success(saved), repo.stored(id))
+                assertEquals(2, network.api.requestCount)
+            }
+        }
+        assertTrue(network.unexpected.isEmpty())
+    }
+
+    @Test
+    fun `a newer publication for another manga does not suppress the held response`() {
+        val (newer, late) = overlappingRefreshes("manga_publishing", MangaId(13))
+        assertEquals(MangaId(13), (newer as Outcome.Success).value.details.id)
+        assertEquals(MangaId(1), late.details.id)
+        assertEquals(6, late.details.rank)
+        assertTrue(network.unexpected.isEmpty())
+    }
+
+    private fun overlappingRefreshes(
+        next: String,
+        nextId: MangaId = MangaId(1),
+        beforeNext: suspend (KirokuDatabase) -> Unit = {},
+    ): Pair<Outcome<StoredManga>?, StoredManga> {
+        val first = AtomicBoolean(true)
+        val arrived = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        network.answers {
+            val recorded =
+                if (first.getAndSet(false)) {
+                    arrived.countDown()
+                    check(release.await(10, TimeUnit.SECONDS))
+                    RecordedAnswers.named("manga_completed")
+                } else {
+                    RecordedAnswers.named(next)
+                }
+            answer(recorded.status, recorded.body)
+        }
+        return KirokuDatabase.builder(context, null).build().withDatabase { db ->
+            runBlocking {
+                val repository = MalMangaRepository(network.http, { db }, network.clock, session) {}
+                val id = MangaId(1)
+                val older = async(Dispatchers.IO) { repository.refresh(id) }
+                val newer =
+                    try {
+                        assertTrue(arrived.await(5, TimeUnit.SECONDS))
+                        beforeNext(db)
+                        val result = repository.refresh(nextId)
+                        if (result is Outcome.Success) assertEquals(result, repository.stored(nextId))
+                        assertTrue(!older.isCompleted)
+                        network.clock.now = network.clock.now.plusSeconds(60)
+                        result
+                    } finally {
+                        release.countDown()
+                    }
+                val late = (older.await() as Outcome.Success).value
+                assertEquals(Outcome.Success(late), repository.stored(id))
+                assertEquals(2, network.api.requestCount)
+                newer to late
             }
         }
     }

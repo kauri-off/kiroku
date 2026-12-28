@@ -18,6 +18,8 @@ import io.github.kauri_off.kiroku.core.fixtures.FixtureAnime
 import io.github.kauri_off.kiroku.core.fixtures.FixtureTime
 import io.github.kauri_off.kiroku.core.fixtures.Fixtures
 import io.github.kauri_off.kiroku.core.list.ListSort
+import io.github.kauri_off.kiroku.core.list.RemoteList
+import io.github.kauri_off.kiroku.core.list.SentValues
 import io.github.kauri_off.kiroku.core.list.SortDirection
 import io.github.kauri_off.kiroku.core.list.TabSort
 import io.github.kauri_off.kiroku.core.list.defaultSort
@@ -26,18 +28,26 @@ import io.github.kauri_off.kiroku.core.model.Anime
 import io.github.kauri_off.kiroku.core.model.AnimeId
 import io.github.kauri_off.kiroku.core.model.EntryStatus
 import io.github.kauri_off.kiroku.core.model.ListStatus
+import io.github.kauri_off.kiroku.core.model.ListValues
 import io.github.kauri_off.kiroku.core.model.PartialDate
+import io.github.kauri_off.kiroku.core.model.Session
+import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.model.TitleLanguage
 import io.github.kauri_off.kiroku.core.repository.AiringRepository
 import io.github.kauri_off.kiroku.core.repository.ListSource
 import io.github.kauri_off.kiroku.core.repository.ListWrite
 import io.github.kauri_off.kiroku.core.repository.PreferencesRepository
+import io.github.kauri_off.kiroku.core.repository.WriteFailure
+import io.github.kauri_off.kiroku.edit.EditSheetEvent
 import io.github.kauri_off.kiroku.edit.EditSheetState
+import io.github.kauri_off.kiroku.edit.EditSheetViewModel
 import io.github.kauri_off.kiroku.plain
 import io.github.kauri_off.kiroku.premiereOn
 import io.github.kauri_off.kiroku.shell.ShellMessage
 import io.github.kauri_off.kiroku.shell.ShellMessages
 import io.github.kauri_off.kiroku.title.TitlePage
+import io.github.kauri_off.kiroku.title.TitleState
+import io.github.kauri_off.kiroku.title.TitleViewModel
 import io.github.kauri_off.kiroku.wiring.MainDispatcherRule
 import io.github.kauri_off.kiroku.wiring.MovingClock
 import io.github.kauri_off.kiroku.wiring.TestGraph
@@ -60,6 +70,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -184,6 +195,49 @@ class ListViewModelTest {
             assertEquals(expected.map { it.anime.id }, s.ids())
             assertEquals(expected.map { it.anime.titles.preferred(TitleLanguage.English) }, s.page().rows.map { it.title })
             assertTrue(before != s.page().rows.map { it.title })
+        }
+
+    @Test
+    fun `a title opens in the row language before the store and preferences answer`() =
+        test { s ->
+            val graph = s.graph
+            val anime = FixtureAnime.exactToWatch
+            val before = s.page().rows.single { it.id == anime.id }
+            graph.preferences.setTitleLanguage(TitleLanguage.English)
+            advanceUntilIdle()
+            val row = s.page().rows.single { it.id == anime.id }
+            assertEquals(anime.titles.romaji, before.title)
+            assertEquals(anime.titles.english, row.title)
+            val summary = checkNotNull(s.list.summaryOf(row.id))
+            val language = CompletableDeferred<Unit>()
+            graph.readsHeld = true
+            val title =
+                TitleViewModel(
+                    row.id,
+                    graph.anime,
+                    graph.list,
+                    graph.airing,
+                    graph.session,
+                    graph.connection,
+                    graph.clock,
+                    graph.titleLanguage.onStart { language.await() },
+                    SavedStateHandle(),
+                    s.messages,
+                    summary,
+                )
+
+            fun heading() = (title.state.value as TitleState.Shown).page.title
+            assertEquals(row.title, heading())
+            showing(title.state, title.shown)
+            runCurrent()
+            assertEquals(row.title, heading())
+            graph.readsHeld = false
+            language.complete(Unit)
+            advanceUntilIdle()
+            assertEquals(row.title, heading())
+            graph.preferences.setTitleLanguage(TitleLanguage.Japanese)
+            advanceUntilIdle()
+            assertEquals(anime.titles.japanese, heading())
         }
 
     private suspend fun Subject.values(anime: Anime) =
@@ -337,6 +391,27 @@ class ListViewModelTest {
         }
 
     @Test
+    fun `PlusOne and Undo cross five digits and only the largest count leaves no room for PlusOne`() =
+        test { s ->
+            val anime = FixtureAnime.unknownTotal
+
+            fun row() = s.page().rows.single { it.id == anime.id }
+            for (count in listOf(99_999, Int.MAX_VALUE - 1)) {
+                s.graph.list.write(ListWrite.SetWatched(anime, count))
+                advanceUntilIdle()
+                assertTrue(row().plusOne)
+                s.list.onEvent(ListEvent.PlusOne(anime.id))
+                advanceUntilIdle()
+                assertEquals(Line2.Progress(count + 1, null), row().line2)
+                assertEquals(count + 1 < Int.MAX_VALUE, row().plusOne)
+                s.tapAction()
+                advanceUntilIdle()
+                assertEquals(Line2.Progress(count, null), row().line2)
+                assertTrue(row().plusOne)
+            }
+        }
+
+    @Test
     fun `PlusOne is written and says so although the List is closed before the write is applied`() =
         test(slowWrites = true) { s ->
             s.list.onEvent(ListEvent.PlusOne(FixtureAnime.exactToWatch.id))
@@ -361,6 +436,221 @@ class ListViewModelTest {
             advanceUntilIdle()
             assertEquals(values, s.values(anime))
             assertEquals(before, s.ids())
+        }
+
+    @Test
+    fun `PlusOne that completes after a notification updates the shown message and Undo`() = completionAfterNotification(queued = false)
+
+    @Test
+    fun `PlusOne that completes after a notification keeps Undo behind a Retry`() = completionAfterNotification(queued = true)
+
+    @Test
+    fun `a capped burst keeps the shown Undo for the step that completed after a notification`() = cappedBurst(queued = false)
+
+    @Test
+    fun `a capped burst keeps the queued Undo for the step that completed after a notification`() = cappedBurst(queued = true)
+
+    @Test
+    fun `a dismissed burst completion does not reappear when the completing step changes`() = cappedBurst(queued = false, dismiss = true)
+
+    private fun cappedBurst(
+        queued: Boolean,
+        dismiss: Boolean = false,
+    ) = test { s ->
+        val anime = FixtureAnime.exactToWatch
+        val server = s.graph.demo.server
+        val failure = WriteFailure(DataError.Refused, ListWrite.SetWatched(FixtureAnime.oneShortOfTotal, 8), set.session.signIn)
+        val retry = ShellMessage(ShellMessage.Text.CouldNotSave, ShellMessage.Action.Retry(failure.retry))
+        if (queued) s.messages.post(retry)
+        val before = pendingCompletion(s)
+        server.reachedThrough =
+            object : RemoteList by server {
+                override suspend fun put(
+                    anime: Anime,
+                    values: SentValues?,
+                    expectedOwner: SignInId?,
+                ) = server.applied(
+                    anime.id,
+                    if (values?.watchedEpisodes == 25) SentValues(values.values.copy(watchedEpisodes = 24), values.fields) else values,
+                )
+            }
+        s.list.onEvent(ListEvent.PlusOne(anime.id))
+        runCurrent()
+        assertEquals(if (queued) retry.text else ShellMessage.Text.MovedToCompleted, s.message?.text)
+        val original = checkNotNull(s.messages.current.value)
+        if (dismiss) s.messages.ended(original, actionPerformed = false)
+        advanceUntilIdle()
+        server.reachedThrough = null
+        assertEquals(listOf(23, 24, 25), server.requests.map { it.values?.watchedEpisodes })
+        assertEquals(24, s.values(anime)?.watchedEpisodes)
+        if (dismiss) {
+            s.messages.ended(original, actionPerformed = true)
+            advanceUntilIdle()
+            assertEquals(24, s.values(anime)?.watchedEpisodes)
+            assertNull(s.message)
+            return@test
+        }
+        if (queued) {
+            assertEquals(retry, s.message)
+            s.messages.ended(checkNotNull(s.messages.current.value), actionPerformed = false)
+        }
+        assertEquals(ShellMessage.Text.MovedToCompleted, s.message?.text)
+        s.tapAction()
+        advanceUntilIdle()
+        assertEquals(before.copy(watchedEpisodes = 23), s.values(anime))
+        assertEquals(before.copy(watchedEpisodes = 23), server.entry(anime.id)?.values)
+        assertNull(s.message)
+    }
+
+    @Test
+    fun `a score saved during a pending step keeps its visible completion Undo current`() =
+        test { s ->
+            val anime = FixtureAnime.exactToWatch
+            val before = pendingCompletion(s)
+            val shown = checkNotNull(s.messages.current.value)
+            assertEquals(ShellMessage.Text.EpisodeWatched(23), shown.message.text)
+            saveScore(s)
+            assertEquals(shown, s.messages.current.value)
+            advanceUntilIdle()
+            assertTrue(anime.id in s.ids(ListStatus.Completed))
+            assertEquals(24, s.values(anime)?.watchedEpisodes)
+            assertEquals(ShellMessage.Text.MovedToCompleted, s.message?.text)
+            val completed = checkNotNull(s.messages.current.value)
+            assertEquals(shown.serial, completed.serial)
+            s.messages.ended(shown, actionPerformed = true)
+            s.messages.post(ShellMessage(ShellMessage.Text.EpisodeWatched(1)))
+            assertEquals(ShellMessage.Text.MovedToCompleted, s.message?.text)
+            s.tapAction()
+            advanceUntilIdle()
+            val expected = before.copy(watchedEpisodes = 23, score = 9)
+            assertEquals(expected, s.values(anime))
+            val server = s.graph.demo.server
+            assertEquals(expected, server.entry(anime.id)?.values)
+            assertNull(s.message)
+        }
+
+    @Test
+    fun `a score saved during a pending step does not revive its stale Undo behind a Retry`() =
+        test { s ->
+            val failure = WriteFailure(DataError.Refused, ListWrite.SetWatched(FixtureAnime.oneShortOfTotal, 8), set.session.signIn)
+            val retry = ShellMessage(ShellMessage.Text.CouldNotSave, ShellMessage.Action.Retry(failure.retry))
+            s.messages.post(retry)
+            pendingCompletion(s)
+            saveScore(s)
+            advanceUntilIdle()
+            assertEquals(retry, s.message)
+            s.messages.ended(checkNotNull(s.messages.current.value), actionPerformed = false)
+            assertNull(s.message)
+        }
+
+    private suspend fun TestScope.saveScore(s: Subject) {
+        val anime = FixtureAnime.exactToWatch
+        val graph = s.graph
+        val editor =
+            EditSheetViewModel(graph.list, graph.anime, graph.airing, graph.clock, graph.titleLanguage, SavedStateHandle(), s.messages)
+        editor.open(anime.id, madeIn = set.session.signIn)
+        runCurrent()
+        assertEquals(23, editor.sheet?.draft?.watchedEpisodes)
+        editor.onEvent(EditSheetEvent.ScoreChanged(9))
+        editor.onEvent(EditSheetEvent.SaveClicked)
+        runCurrent()
+        editor.viewModelScope.cancel()
+        assertEquals(9, s.values(anime)?.score)
+        val stored = graph.demo.server.entry(anime.id)
+        assertEquals(22, stored?.values?.watchedEpisodes)
+    }
+
+    @Test
+    fun `PlusOne consumed before the notification returns does not post another Undo`() =
+        test { s ->
+            val before = pendingCompletion(s)
+            s.tapAction()
+            advanceUntilIdle()
+            assertEquals(before.copy(watchedEpisodes = 23), s.values(FixtureAnime.exactToWatch))
+            assertNull(s.message)
+        }
+
+    @Test
+    fun `PlusOne dismissed before the notification returns does not reappear`() =
+        test { s ->
+            pendingCompletion(s)
+            val shown = checkNotNull(s.messages.current.value)
+            s.messages.ended(shown, actionPerformed = false)
+            advanceUntilIdle()
+            s.messages.ended(shown, actionPerformed = true)
+            advanceUntilIdle()
+            assertEquals(24, s.values(FixtureAnime.exactToWatch)?.watchedEpisodes)
+            assertNull(s.message)
+        }
+
+    @Test
+    fun `clearing the shell retires a PlusOne that could still become a completion`() =
+        test { s ->
+            pendingCompletion(s)
+            s.messages.clear()
+            advanceUntilIdle()
+            assertNull(s.message)
+        }
+
+    private suspend fun TestScope.pendingCompletion(s: Subject): ListValues {
+        val anime = FixtureAnime.exactToWatch
+        val before = checkNotNull(s.values(anime)).copy(watchedEpisodes = 22)
+        val server = s.graph.demo.server
+        server.editOnWebsite(anime, before)
+        assertEquals(Outcome.Success(Unit), s.graph.list.sync())
+        advanceUntilIdle()
+        server.latency = 1.seconds
+        launch { s.graph.list.send(ListWrite.MarkWatched(anime, 23)) }
+        server.writing.first { it == 1 }
+        s.list.onEvent(ListEvent.PlusOne(anime.id))
+        runCurrent()
+        return before
+    }
+
+    private fun completionAfterNotification(queued: Boolean) =
+        test { s ->
+            val anime = FixtureAnime.exactToWatch
+            val failure = WriteFailure(DataError.Refused, ListWrite.SetWatched(FixtureAnime.oneShortOfTotal, 8), set.session.signIn)
+            val retry = ShellMessage(ShellMessage.Text.CouldNotSave, ShellMessage.Action.Retry(failure.retry))
+            if (queued) s.messages.post(retry)
+            val before = pendingCompletion(s)
+            assertEquals(if (queued) retry.text else ShellMessage.Text.EpisodeWatched(23), s.message?.text)
+            advanceUntilIdle()
+            assertTrue(anime.id in s.ids(ListStatus.Completed))
+            if (queued) {
+                assertEquals(retry, s.message)
+                s.messages.ended(checkNotNull(s.messages.current.value), actionPerformed = false)
+            }
+            assertEquals(ShellMessage.Text.MovedToCompleted, s.message?.text)
+            s.tapAction()
+            advanceUntilIdle()
+            assertEquals(before.copy(watchedEpisodes = 23), s.values(anime))
+            assertTrue(anime.id in s.ids())
+            assertNull(s.message)
+        }
+
+    @Test
+    fun `PlusOne on a retained row cannot advance the replacement list`() =
+        test { s ->
+            val anime = FixtureAnime.exactToWatch
+            s.screen.cancel()
+            advanceTimeBy(ROTATION + STOPPED_AFTER)
+            s.graph.session.signOut()
+            assertEquals(Outcome.Success(Unit), s.graph.demo.reset())
+            assertTrue(anime.id in s.ids())
+
+            s.list.onEvent(ListEvent.PlusOne(anime.id))
+            advanceUntilIdle()
+            assertEquals(0, s.graph.demo.server.requests.size)
+            assertEquals(12, s.values(anime)?.watchedEpisodes)
+
+            val sessions = s.graph.session.observeSession()
+            val replacement = sessions.first() as Session.SignedIn
+            s.screen = showing(s.list.state)
+            s.list.state.first { it.listOwner == replacement.signIn && it.content is ListContent.Tabs }
+            s.list.onEvent(ListEvent.PlusOne(anime.id))
+            advanceUntilIdle()
+            assertEquals(13, s.values(anime)?.watchedEpisodes)
         }
 
     @Test
@@ -914,6 +1204,85 @@ class ListViewModelTest {
     }
 
     @Test
+    fun `a second reconnect during failure handling retries once after the pull settles`() {
+        val lane = SyncLast(dispatcher)
+        test(demo = { Demo(set, it).apply { server.offline.value = true } }, background = lane) { s ->
+            val server = s.graph.demo.server
+            lane.release()
+            runCurrent()
+            assertEquals(1, s.graph.syncs)
+            server.offline.value = false
+            runCurrent()
+            lane.release()
+            runCurrent()
+            assertEquals(2, s.graph.syncs)
+            assertEquals(1, server.listDownloads)
+
+            server.offline.value = true
+            server.latency = 100.milliseconds
+            runCurrent()
+            s.list.onEvent(ListEvent.Refresh)
+            runCurrent()
+            lane.release()
+            runCurrent()
+            assertTrue(s.state.refreshing)
+            advanceTimeBy(server.latency)
+            runCurrent()
+            assertTrue(lane.deferred > 0)
+            server.offline.value = false
+            runCurrent()
+            assertTrue(s.state.refreshing)
+            assertEquals(3, s.graph.syncs)
+            lane.release()
+            runCurrent()
+            assertEquals(4, s.graph.syncs)
+            advanceUntilIdle()
+            lane.release()
+            runCurrent()
+            assertFalse(s.state.refreshing)
+            assertEquals(2, server.listDownloads)
+            server.offline.value = true
+            runCurrent()
+            server.offline.value = false
+            runCurrent()
+            assertEquals(4, s.graph.syncs)
+        }
+    }
+
+    @Test
+    fun `a reconnect before failure handling ends waits for a hidden List to be shown again`() {
+        val lane = SyncLast(dispatcher)
+        test(demo = { Demo(set, it).apply { server.offline.value = true } }, background = lane) { s ->
+            assertTrue(lane.deferred > 0)
+            s.graph.connectionSays.value = true
+            runCurrent()
+            s.screen.cancel()
+            runCurrent()
+            lane.release()
+            runCurrent()
+            assertEquals(1, s.graph.syncs)
+            s.screen = showing(s.list.state, s.list.shown)
+            runCurrent()
+            assertEquals(2, s.graph.syncs)
+            lane.release()
+            runCurrent()
+            assertEquals(2, s.graph.syncs)
+        }
+    }
+
+    @Test
+    fun `a signed out List owes no retry for the previous owner`() =
+        test(demo = { Demo(set, it).apply { server.offline.value = true } }) { s ->
+            assertEquals(1, s.graph.syncs)
+            s.graph.session.signOut()
+            runCurrent()
+            assertEquals(ListContent.SignedOut, s.state.content)
+            s.graph.demo.server.offline.value = false
+            runCurrent()
+            assertEquals(1, s.graph.syncs)
+        }
+
+    @Test
     fun `with the session expired the List shown asks for its stale airing`() =
         staleAiringIsAskedAfterAFailedSync { it.server.sessionExpired.value = true }
 
@@ -1097,8 +1466,8 @@ class ListViewModelTest {
             val failing = MutableStateFlow(true)
             val entries =
                 object : ListSource by graph.list {
-                    override fun observeEntries() =
-                        combine(graph.list.observeEntries(), failing) { entries, failing ->
+                    override fun observeOwnedEntries() =
+                        combine(graph.list.observeOwnedEntries(), failing) { entries, failing ->
                             if (failing) throw DataException(DataError.StorageError)
                             entries
                         }

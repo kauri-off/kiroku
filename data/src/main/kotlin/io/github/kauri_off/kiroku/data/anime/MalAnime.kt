@@ -23,6 +23,7 @@ import io.github.kauri_off.kiroku.data.db.seasons
 import io.github.kauri_off.kiroku.data.db.sources
 import io.github.kauri_off.kiroku.data.network.MalFields.PICTURES
 import io.github.kauri_off.kiroku.data.network.MalJson
+import io.github.kauri_off.kiroku.data.network.integerText
 import io.github.kauri_off.kiroku.data.network.searchSafety
 import io.github.kauri_off.kiroku.data.network.titlePictures
 import kotlinx.serialization.KSerializer
@@ -33,8 +34,6 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.longOrNull
 import java.time.DayOfWeek
 import java.time.Duration
 import java.time.LocalTime
@@ -194,16 +193,17 @@ internal fun AnimeNode.toAnime(repairs: Repairs): Anime {
         largePosterUrl = mainPicture?.large?.present()?.takeIf { picture != null },
         mediaType = mediaType?.present()?.takeIf { it != NO_MEDIA_TYPE }?.let(mediaTypes::of),
         airingStatus = repairs.read("status", true, status?.present()?.let(airingStatuses::of)) ?: NO_STATUS,
-        malEpisodes = repairs.read("num_episodes", episodes.given(), episodes.number()?.intOrNull?.takeIf { it >= 0 })?.takeIf { it > 0 },
+        malEpisodes =
+            repairs.read("num_episodes", episodes.given(), episodes.integerText()?.toIntOrNull()?.takeIf { it >= 0 })?.takeIf { it > 0 },
         startDate = repairs.read("start_date", startDate.given(), startDate?.let(::dateOf)),
         broadcast = broadcast?.toBroadcast(repairs),
         meanScore = repairs.read("mean", mean.given(), mean.number()?.doubleOrNull?.takeIf { it in 0.0..10.0 }),
-        rank = repairs.read("rank", rank.given(), rank.number()?.intOrNull?.takeIf { it > 0 }),
+        rank = repairs.read("rank", rank.given(), rank.integerText()?.toIntOrNull()?.takeIf { it > 0 }),
         genres = genresGiven,
         safeForSearch = nsfw.searchSafety(),
         averageEpisodeDuration =
             repairs
-                .read("average_episode_duration", episodeSeconds.given(), episodeSeconds.number()?.longOrNull?.takeIf { it >= 0 })
+                .read("average_episode_duration", episodeSeconds.given(), episodeSeconds.integerText()?.toLongOrNull()?.takeIf { it >= 0 })
                 ?.takeIf { it > 0 }
                 ?.let(Duration::ofSeconds),
     )
@@ -281,7 +281,7 @@ internal fun dateOf(text: String): PartialDate? =
 // A number MAL gives in quotes is read as the number, as every numeric field is.
 private fun JsonElement?.number(): JsonPrimitive? = this as? JsonPrimitive
 
-private fun JsonElement?.positiveLong(): Long? = number()?.longOrNull?.takeIf { it > 0 }
+private fun JsonElement?.positiveLong(): Long? = integerText()?.toLongOrNull()?.takeIf { it > 0 }
 
 // MAL gave a value here: not left out, not null, not empty.
 internal fun JsonElement?.given(): Boolean = this != null && this !is JsonNull && !(this is JsonPrimitive && isString && content.isBlank())

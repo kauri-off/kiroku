@@ -8,6 +8,8 @@ import io.github.kauri_off.kiroku.core.repository.UserRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.map
 
+class UserListRead internal constructor()
+
 class UserListKeeper(
     private val source: RemoteUserLists,
     scope: CoroutineScope,
@@ -26,6 +28,8 @@ class UserListKeeper(
 
     internal val holding get() = keeper.holding
 
+    override fun lastListRead(name: String) = keeper.lastListRead(name)
+
     override fun observeList(name: String) =
         keeper.observeList(name).map {
             when (it) {
@@ -35,7 +39,10 @@ class UserListKeeper(
             }
         }
 
-    override suspend fun refreshList(name: String) = keeper.refreshList(name)
+    override suspend fun refreshList(
+        name: String,
+        onRead: (UserListRead?) -> Unit,
+    ) = keeper.refreshList(name, onRead)
 
     override fun sameUser(
         a: String,

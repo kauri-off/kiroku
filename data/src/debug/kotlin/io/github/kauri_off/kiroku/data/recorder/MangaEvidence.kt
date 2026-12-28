@@ -37,10 +37,18 @@ internal fun JsonObject.projectMangaValues(
 private val ProjectionInteger = Regex("-?(?:0|[1-9][0-9]*)")
 
 internal fun JsonObject.agreeWith(form: Map<String, String>): Boolean =
-    form.all { (key, value) -> key !in this || (get(key) as? JsonPrimitive)?.content == value }
+    all { (key, value) ->
+        when {
+            key == MANGA_VERSION -> true
+            key in form -> (value as? JsonPrimitive)?.content == form[key]
+            else -> key in Numbers && value == JsonPrimitive(0)
+        }
+    }
 
-internal fun JsonObject.matches(form: Map<String, String>): Boolean =
-    "status" in this && form.all { (key, value) -> (get(key) as? JsonPrimitive)?.content == value }
+internal fun JsonObject.includes(form: Map<String, String>): Boolean =
+    form.all { (key, value) -> (get(key) as? JsonPrimitive)?.content == value }
+
+internal fun JsonObject.matches(form: Map<String, String>): Boolean = keys.containsAll(form.keys) && agreeWith(form)
 
 internal fun mangaReply(
     name: String,
@@ -48,7 +56,7 @@ internal fun mangaReply(
     values: JsonElement?,
 ): Kept = Sanitiser(emptyMap()).privateAnswer(name, status, values)
 
-internal fun JsonObject.mangaText(key: String): String? =
+internal fun JsonObject.recorderText(key: String): String? =
     (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
 
 internal const val MANGA_VERSION = "updated_at"
@@ -56,7 +64,7 @@ internal const val MANGA_VERSION = "updated_at"
 internal fun JsonObject.projectMangaCheckpoint(): JsonObject? {
     val values = projectMangaValues() ?: return null
     if (MANGA_VERSION !in this) return values
-    val updated = mangaText(MANGA_VERSION)?.let(::updatedAtOf) ?: return null
+    val updated = recorderText(MANGA_VERSION)?.let(::updatedAtOf) ?: return null
     return JsonObject(values + (MANGA_VERSION to JsonPrimitive(updated.toString())))
 }
 

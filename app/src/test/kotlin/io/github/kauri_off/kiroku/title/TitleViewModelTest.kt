@@ -22,11 +22,23 @@ import io.github.kauri_off.kiroku.core.model.SignInId
 import io.github.kauri_off.kiroku.core.model.TitleLanguage
 import io.github.kauri_off.kiroku.core.repository.AiringRepository
 import io.github.kauri_off.kiroku.core.repository.AnimeRepository
+import io.github.kauri_off.kiroku.core.repository.ListSource
 import io.github.kauri_off.kiroku.core.repository.ListWrite
+import io.github.kauri_off.kiroku.core.repository.OwnedEntries
 import io.github.kauri_off.kiroku.core.repository.SessionRepository
+import io.github.kauri_off.kiroku.list.ListContent
 import io.github.kauri_off.kiroku.list.ListViewModel
+import io.github.kauri_off.kiroku.list.UserListViewModel
 import io.github.kauri_off.kiroku.shell.ShellMessage
 import io.github.kauri_off.kiroku.shell.ShellMessages
+import io.github.kauri_off.kiroku.shell.ShellViewModel
+import io.github.kauri_off.kiroku.titlesub.DetailsState
+import io.github.kauri_off.kiroku.titlesub.DetailsViewModel
+import io.github.kauri_off.kiroku.titlesub.Fact
+import io.github.kauri_off.kiroku.titlesub.RecommendationsContent
+import io.github.kauri_off.kiroku.titlesub.RecommendationsViewModel
+import io.github.kauri_off.kiroku.titlesub.RelatedState
+import io.github.kauri_off.kiroku.titlesub.RelatedViewModel
 import io.github.kauri_off.kiroku.wiring.MainDispatcherRule
 import io.github.kauri_off.kiroku.wiring.MovingClock
 import io.github.kauri_off.kiroku.wiring.TestGraph
@@ -41,6 +53,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -141,6 +155,9 @@ class TitleViewModelTest {
             advanceUntilIdle()
             assertEquals(before.anime.titles.preferred(TitleLanguage.English), s.shown.page.title)
             assertEquals(before.details, s.shown.page.details)
+            assertEquals(TitleLanguage.English, s.title.summaryOf(before.anime.id)?.language)
+            val related = before.related.first().related
+            assertEquals(TitleLanguage.English, s.title.summaryOf(related.anime.id)?.language)
             assertEquals(
                 before.related.map {
                     it.related.anime.titles
@@ -150,6 +167,20 @@ class TitleViewModelTest {
                     .map { it.title },
             )
             assertEquals(asked, s.graph.requested)
+        }
+
+    @Test
+    fun `a related title missing the translation falls back without losing the language for the next screen`() =
+        test { s ->
+            val anime = FixtureAnime.relatedFullStory
+            s.graph.preferences.setTitleLanguage(TitleLanguage.Japanese)
+            advanceUntilIdle()
+            val opened = checkNotNull(s.title.summaryOf(anime.id))
+            s.graph.readsHeld = true
+            val child = title(s.graph, anime.id, SavedStateHandle(), s.messages, opened)
+            assertNull(anime.titles.japanese)
+            assertEquals(anime.titles.romaji, (child.state.value as TitleState.Shown).page.title)
+            assertEquals(TitleLanguage.Japanese, child.summaryOf(anime.id)?.language)
         }
 
     @Test
@@ -392,6 +423,306 @@ class TitleViewModelTest {
         }
 
     @Test
+    fun `a recent title with no entry in its summary cannot replace the entry in the owned list`() =
+        runTest(dispatcher) {
+            val scope = foregroundScope()
+            val graph = TestGraph.over(scope)
+            val anime = FixtureAnime.exactToWatch
+            val entry = checkNotNull(Fixtures.reference.entryFor(anime.id))
+            val opened = TitleSummary(anime, null, null, Fixtures.reference.session, TitleLanguage.Romaji)
+            val messages = ShellMessages(scope, graph.list)
+            val title = title(graph, anime.id, SavedStateHandle(), messages, opened)
+            val first = title.state.value as TitleState.Shown
+            title.onEvent(TitleEvent.AddToList, first)
+            showing(title.state)
+            advanceUntilIdle()
+            title.onEvent(TitleEvent.AddToList, first)
+            advanceUntilIdle()
+            assertEquals(entry.values, (title.state.value as TitleState.Shown).page.entry)
+            assertNull(first.listOwner)
+            assertEquals(0, graph.demo.server.requests.size)
+            assertNull(messages.current.value)
+            scope.cancel()
+        }
+
+    @Test
+    fun `a row from the old list paired with a new session cannot authorize an episode edit`() =
+        runTest(dispatcher) {
+            val scope = foregroundScope()
+            val graph = TestGraph.over(scope)
+            val row = summary(graph)
+            graph.session.signOut()
+            assertEquals(Outcome.Success(Unit), graph.demo.reset())
+            val replacement = graph.session.observeSession().first() as Session.SignedIn
+            val mixed = TitleSummary(row.anime, row.entry, row.airing, replacement, row.language)
+            val title = title(graph, row.anime.id, SavedStateHandle(), ShellMessages(scope, graph.list), mixed)
+            val first = title.state.value as TitleState.Shown
+            title.onEvent(TitleEvent.StepWatched(1), first)
+            showing(title.state)
+            advanceUntilIdle()
+            title.onEvent(TitleEvent.SetWatched(17), first)
+            advanceUntilIdle()
+            assertEquals(0, graph.demo.server.requests.size)
+            assertNull(first.listOwner)
+            assertEquals(replacement.signIn, (title.state.value as TitleState.Shown).listOwner)
+            scope.cancel()
+        }
+
+    @Test
+    fun `a list title switching language never hands old progress to a new session before its list arrives`() = changeViewer(hidden = false)
+
+    @Test
+    fun `a retained title stops handing on progress as soon as its new session arrives before the store`() = changeViewer(hidden = true)
+
+    private fun changeViewer(hidden: Boolean) =
+        runTest(dispatcher) {
+            val scope = foregroundScope()
+            val graph = TestGraph.over(scope)
+            val row = summary(graph)
+            val active = MutableStateFlow(checkNotNull(row.session))
+            val session =
+                object : SessionRepository by graph.session {
+                    override fun observeSession() = active
+                }
+            val title =
+                TitleViewModel(
+                    row.anime.id,
+                    graph.anime,
+                    graph.list,
+                    graph.airing,
+                    session,
+                    graph.connection,
+                    graph.clock,
+                    graph.titleLanguage,
+                    SavedStateHandle(),
+                    ShellMessages(scope, graph.list),
+                    row,
+                )
+            val screen = showing(title.state)
+            advanceUntilIdle()
+            val first = title.state.value as TitleState.Shown
+            assertEquals(row.entry!!.values, first.page.entry)
+            if (hidden) {
+                screen.cancel()
+                advanceTimeBy(STOPPED_AFTER_MILLIS)
+                graph.readsHeld = true
+            }
+            active.value = Session.SignedIn(SignInId("replacement"))
+            if (hidden) showing(title.state)
+            graph.preferences.setTitleLanguage(TitleLanguage.English)
+            runCurrent()
+            val next = title.state.value as TitleState.Shown
+            assertEquals(active.value, next.session)
+            assertEquals(row.anime.titles.english, next.page.title)
+            assertNull(next.listOwner)
+            assertNull(next.page.entry)
+            assertNull(checkNotNull(title.summaryOf(row.anime.id)).entry)
+            title.onEvent(TitleEvent.StepWatched(1), first)
+            advanceUntilIdle()
+            assertEquals(0, graph.demo.server.requests.size)
+            scope.cancel()
+        }
+
+    @Test
+    fun `a confirmed search title follows the replacement list across a hidden route and equal refresh`() =
+        runTest(dispatcher) {
+            val scope = foregroundScope()
+            val graph = TestGraph.over(scope)
+            val original = checkNotNull(Fixtures.reference.entryFor(FixtureAnime.exactToWatch.id))
+            val old = original.anime.copy(malEpisodes = 12, posterUrl = "old", largePosterUrl = "old-large")
+            val first = original.copy(anime = old, values = original.values.copy(watchedEpisodes = 11))
+            val next = original.copy(values = original.values.copy(watchedEpisodes = 13))
+            val active = MutableStateFlow(Fixtures.reference.session)
+            val owned = MutableStateFlow(OwnedEntries(active.value.signIn, listOf(first)))
+            val refreshed = MutableStateFlow<Instant?>(graph.clock.instant())
+            val session =
+                object : SessionRepository by graph.session {
+                    override fun observeSession() = active
+                }
+            val list =
+                object : ListSource by graph.list {
+                    override fun observeOwnedEntriesOf(ids: Set<AnimeId>) = owned
+                }
+            val repository =
+                object : AnimeRepository by graph.anime {
+                    override fun observeAnime(id: AnimeId) = owned.map { it.entries.single().anime }
+
+                    override fun observeRefreshedAt(id: AnimeId) = refreshed
+
+                    override suspend fun refresh(id: AnimeId): Outcome<Unit> {
+                        refreshed.value = graph.clock.instant()
+                        return Outcome.Success(Unit)
+                    }
+                }
+            val opened = TitleSummary(old.copy(posterUrl = "search"), first, null, active.value, TitleLanguage.Romaji)
+            val child =
+                TitleViewModel(
+                    old.id,
+                    repository,
+                    list,
+                    graph.airing,
+                    session,
+                    graph.connection,
+                    graph.clock,
+                    graph.titleLanguage,
+                    SavedStateHandle(),
+                    ShellMessages(scope, graph.list),
+                    opened,
+                )
+
+            fun shown() = child.state.value as TitleState.Shown
+            val screen = showing(child.state, child.shown)
+            advanceUntilIdle()
+            assertEquals(old.posterUrl, shown().page.anime.posterUrl)
+            screen.cancel()
+            advanceTimeBy(STOPPED_AFTER_MILLIS)
+            active.value = Session.SignedIn(SignInId("replacement"))
+            owned.value = OwnedEntries(active.value.signIn, listOf(next))
+            refreshed.value = null
+            assertNull((child.forSession(shown(), active.value) as TitleState.Shown).page.entry)
+            showing(child.state, child.shown)
+            runCurrent()
+            child.onEvent(TitleEvent.Refresh)
+            advanceUntilIdle()
+            assertEquals(graph.clock.instant(), refreshed.value)
+            assertEquals(active.value.signIn, shown().listOwner)
+            val page = shown().page
+            assertEquals(next.values, page.entry)
+            assertEquals(24 to next.anime.posterUrl, page.total to page.anime.posterUrl)
+            assertEquals(next.anime, child.summaryOf(old.id)?.anime)
+            scope.cancel()
+        }
+
+    @Test
+    fun `A1 A3 a stale search total cannot contradict the listed title and its exact airing after failure`() =
+        runTest(dispatcher) {
+            val scope = foregroundScope()
+            val graph = TestGraph.over(scope)
+            val listed = summary(graph)
+            val full = listed.anime
+            val row = full.copy(titles = full.titles.copy(english = null), malEpisodes = 12, posterUrl = "tapped")
+            val entry = checkNotNull(listed.entry)
+            val opened = TitleSummary(row, entry, null, listed.session, TitleLanguage.English)
+            graph.preferences.setTitleLanguage(TitleLanguage.English)
+            graph.demo.server.offline.value = true
+            val stored = MutableStateFlow(full)
+            val repository =
+                object : AnimeRepository by graph.anime {
+                    override fun observeAnime(id: AnimeId) = stored
+                }
+            val child = title(graph, row.id, SavedStateHandle(), ShellMessages(scope, graph.list), opened, repository)
+
+            fun page() = (child.state.value as TitleState.Shown).page
+            assertEquals(12, page().total)
+            assertEquals(row.titles.romaji, page().title)
+            assertEquals(row.posterUrl, page().anime.posterUrl)
+            showing(child.state, child.shown)
+            advanceUntilIdle()
+            assertEquals(DetailsWait.Failed(DataError.NoConnection), (child.state.value as TitleState.Shown).detailsWait)
+            val actual = page()
+            val expected = titleAiring(full, entry.values, listed.airing, graph.clock.instant())
+            assertEquals(row.titles.romaji, actual.title)
+            assertEquals(row.posterUrl, actual.anime.posterUrl)
+            assertEquals(expected.phase, actual.airing)
+            assertEquals(expected.total, actual.total)
+            assertEquals(expected.total, child.summaryOf(row.id)?.anime?.malEpisodes)
+            stored.value = full.copy(titles = full.titles.copy(english = "Synced"))
+            runCurrent()
+            assertEquals("Synced", page().title)
+            assertEquals(expected.phase, page().airing)
+            assertEquals(expected.total, page().total)
+            scope.cancel()
+        }
+
+    @Test
+    fun `a direct link can retry Add after a failed first download without replacing Watching`() =
+        runTest(dispatcher) {
+            val scope = foregroundScope()
+            val graph = TestGraph.over(scope)
+            val anime = FixtureAnime.exactToWatch
+            val demo = graph.demo
+            val server = demo.server
+            demo.store.clear(Fixtures.reference.session.signIn)
+            server.failingLoads.value = true
+            assertEquals(Outcome.Failure(DataError.ServerError), graph.list.sync())
+            server.failingLoads.value = false
+            val shell = ShellViewModel(graph.list)
+            val page = title(graph, anime.id, SavedStateHandle(), shell.messages)
+            val s = Subject(graph, shell.messages, page, this)
+            advanceUntilIdle()
+            assertNull(s.shown.page.entry)
+            server.offline.value = true
+            page.onEvent(TitleEvent.AddToList)
+            advanceUntilIdle()
+            assertEquals(ShellMessage.Text.CouldNotSave, s.message?.text)
+            assertTrue(s.message?.action is ShellMessage.Action.Retry)
+            server.offline.value = false
+            s.tapAction()
+            advanceUntilIdle()
+            assertEquals(server.entry(anime.id)?.values, s.shown.page.entry)
+            assertEquals(12, s.watched())
+            assertTrue(server.requests.isEmpty())
+            assertEquals(0, server.listDownloads)
+            assertNull(s.message)
+            shell.viewModelScope.cancel()
+            scope.cancel()
+        }
+
+    @Test
+    fun `an entry added after the tap but before admission survives Add unchanged`() =
+        test(id = FixtureAnime.notOnListAiring.id, slowWrites = true) { s ->
+            val anime = s.shown.page.anime
+            val demo = s.graph.demo
+            val values = checkNotNull(Fixtures.reference.entryFor(FixtureAnime.exactToWatch.id)).values
+            s.title.onEvent(TitleEvent.AddToList)
+            runCurrent()
+            demo.list.write(ListWrite.Save(anime, values))
+            advanceUntilIdle()
+            assertEquals(values, s.values())
+            assertEquals(values, demo.server.entry(anime.id)?.values)
+            assertEquals(1, demo.server.requests.size)
+            assertNull(s.message)
+        }
+
+    @Test
+    fun `an Add from a retained title cannot add to a replacement list but a fresh Add can`() =
+        test(id = FixtureAnime.notOnListAiring.id) { s ->
+            s.screen.cancel()
+            advanceTimeBy(STOPPED_AFTER_MILLIS)
+            s.graph.session.signOut()
+            assertEquals(Outcome.Success(Unit), s.graph.demo.reset())
+            assertEquals(Fixtures.reference.session, s.shown.session)
+
+            s.title.onEvent(TitleEvent.AddToList)
+            advanceUntilIdle()
+            assertEquals(0, s.graph.demo.server.requests.size)
+            assertNull(s.values())
+
+            val sessions = s.graph.session.observeSession()
+            val replacement = sessions.first() as Session.SignedIn
+            s.screen = showing(s.title.state)
+            s.title.state.first { it is TitleState.Shown && it.listOwner == replacement.signIn }
+            s.title.onEvent(TitleEvent.AddToList)
+            advanceUntilIdle()
+            assertEquals(ListStatus.Planned, s.values()?.status)
+        }
+
+    @Test
+    fun `episode edits from the former sign-in cannot change a replacement list`() =
+        test { s ->
+            s.screen.cancel()
+            advanceTimeBy(STOPPED_AFTER_MILLIS)
+            s.graph.session.signOut()
+            assertEquals(Outcome.Success(Unit), s.graph.demo.reset())
+            assertEquals(12, s.watched())
+            s.title.onEvent(TitleEvent.SetWatched(15))
+            s.title.onEvent(TitleEvent.StepWatched(1))
+            advanceUntilIdle()
+            assertEquals(0, s.graph.demo.server.requests.size)
+            assertEquals(12, s.values()?.watchedEpisodes)
+        }
+
+    @Test
     fun `AddToList adds the title as Planned and says so`() =
         test(id = FixtureAnime.notOnListAiring.id) { s ->
             assertNull(s.shown.page.entry)
@@ -403,12 +734,10 @@ class TitleViewModelTest {
                 s.shown.page.entry
                     ?.status,
             )
-            assertEquals(
-                ShellMessage(ShellMessage.Text.AddedToPlanned, ShellMessage.Action.Change(FixtureAnime.notOnListAiring.id)),
-                s.message,
-            )
+            val change = ShellMessage.Action.Change(FixtureAnime.notOnListAiring.id, madeIn = Fixtures.reference.session.signIn)
+            assertEquals(ShellMessage(ShellMessage.Text.AddedToPlanned, change), s.message)
             s.tapAction()
-            assertEquals(ShellMessage.Action.Change(FixtureAnime.notOnListAiring.id), s.messages.editRequest.value)
+            assertEquals(change, s.messages.editRequest.value)
             assertEquals(ListStatus.Planned, s.values()?.status)
         }
 
@@ -808,7 +1137,7 @@ class TitleViewModelTest {
             val graph = TestGraph(Demo(Fixtures.reference, scope, latency = DETAILS_LATENCY))
             graph.titlesUnstored.value = true
             val anime = FixtureAnime.notOnListAiring
-            val summary = TitleSummary(anime, null, null, graph.session.observeSession().first())
+            val summary = TitleSummary(anime, null, null, graph.session.observeSession().first(), TitleLanguage.Romaji)
             val title = title(graph, anime.id, SavedStateHandle(), ShellMessages(scope, graph.list), summary)
             showing(title.state, title.shown)
             runCurrent()
@@ -1015,7 +1344,7 @@ class TitleViewModelTest {
             val scope = foregroundScope()
             val graph = TestGraph.over(scope).apply { titlesUnstored.value = true }
             val anime = FixtureAnime.notOnListAiring
-            val summary = TitleSummary(anime, null, null, graph.session.observeSession().first())
+            val summary = TitleSummary(anime, null, null, graph.session.observeSession().first(), TitleLanguage.Romaji)
             val title = title(graph, anime.id, SavedStateHandle(), ShellMessages(scope, graph.list), summary)
             showing(title.state, title.shown)
             advanceUntilIdle()
@@ -1190,7 +1519,7 @@ class TitleViewModelTest {
                         graph.titleLanguage,
                         SavedStateHandle(),
                         messages,
-                        TitleSummary(anime, null, null, Session.SignedOut),
+                        TitleSummary(anime, null, null, Session.SignedOut, TitleLanguage.Romaji),
                     )
                 val screen = showing(title.state, title.shown)
                 runCurrent()
@@ -1657,7 +1986,7 @@ class TitleViewModelTest {
             val scope = foregroundScope()
             val graph = TestGraph.over(scope).apply { titlesUnstored.value = true }
             val anime = FixtureAnime.notOnListAiring
-            val summary = TitleSummary(anime, null, null, graph.session.observeSession().first())
+            val summary = TitleSummary(anime, null, null, graph.session.observeSession().first(), TitleLanguage.Romaji)
             val messages = ShellMessages(scope, graph.list)
             val title = title(graph, anime.id, SavedStateHandle(), messages, summary)
             showing(title.state, title.shown)
@@ -1693,14 +2022,15 @@ class TitleViewModelTest {
                 details.copy(related = details.related.map { if (it.anime.id == full.id) it.copy(anime = partial) else it })
             val session = graph.session.observeSession().first()
             val page = pageSummary(fromRow, entries, graph.airing.observeAiring().first())
-            val premiere = TitleSummary(FixtureAnime.premiereYear, entries[FixtureAnime.premiereYear.id], null, session, page)
+            val anime = FixtureAnime.premiereYear
+            val premiere = TitleSummary(anime, entries[anime.id], null, session, TitleLanguage.Romaji, page)
             graph.readsHeld = true
-            val parent = title(graph, FixtureAnime.premiereYear.id, SavedStateHandle(), ShellMessages(scope, graph.list), premiere)
+            val parent = title(graph, anime.id, SavedStateHandle(), ShellMessages(scope, graph.list), premiere)
             assertTrue(fromRow.related.any { it.anime == partial })
             assertEquals(full, parent.summaryOf(full.id)?.anime)
             assertEquals(entries[full.id], parent.summaryOf(full.id)?.entry)
 
-            val opened = TitleSummary(partial, entries[full.id], null, session)
+            val opened = TitleSummary(partial, entries[full.id], null, session, TitleLanguage.Romaji)
             val title = title(graph, full.id, SavedStateHandle(), ShellMessages(scope, graph.list), opened)
             assertEquals(full, (title.state.value as TitleState.Shown).page.anime)
             graph.readsHeld = false
@@ -1711,6 +2041,828 @@ class TitleViewModelTest {
             scope.cancel()
         }
 
+    @Test
+    fun `a missing list translation falls back to the row until a better stored title arrives`() =
+        runTest(dispatcher) {
+            val scope = foregroundScope()
+            val full = FixtureAnime.exactToWatch
+            val older = full.copy(titles = full.titles.copy(english = null))
+            val entry = checkNotNull(Fixtures.reference.entryFor(full.id)).copy(anime = older)
+            val graph = TestGraph(Demo(Fixtures.reference.copy(entries = listOf(entry)), scope))
+            graph.preferences.setTitleLanguage(TitleLanguage.English)
+            val stored = MutableStateFlow(older)
+            val repository =
+                object : AnimeRepository by graph.anime {
+                    override fun observeAnime(id: AnimeId) = stored
+                }
+            val row = full.copy(titles = full.titles.copy(english = "Library II"), rank = null, malEpisodes = null)
+            val summary = TitleSummary(row, entry, null, Fixtures.reference.session, TitleLanguage.English)
+            val child = title(graph, full.id, SavedStateHandle(), ShellMessages(scope, graph.list), summary, repository)
+            graph.demo.server.offline.value = true
+            showing(child.state, child.shown)
+            advanceUntilIdle()
+            val shown = child.state.value as TitleState.Shown
+            assertEquals(DetailsWait.Failed(DataError.NoConnection), shown.detailsWait)
+            assertEquals(row.titles.english, shown.page.title)
+            assertEquals(full.malEpisodes, shown.page.total)
+            assertEquals(entry.values, shown.page.entry)
+            stored.value = full
+            runCurrent()
+            assertEquals(full, (child.state.value as TitleState.Shown).page.anime)
+            assertEquals(full, child.summaryOf(full.id)?.anime)
+            scope.cancel()
+        }
+
+    @Test
+    fun `a failed refresh keeps the tapped Japanese name over the unchanged list translation until the store updates it`() =
+        runTest(dispatcher) {
+            val scope = foregroundScope()
+            val graph = TestGraph.over(scope)
+            val full = FixtureAnime.exactToWatch
+            val stored = MutableStateFlow(full)
+            val refreshedAt = MutableStateFlow<Instant?>(null)
+            val repository =
+                object : AnimeRepository by graph.anime {
+                    override fun observeAnime(id: AnimeId) = stored
+
+                    override fun observeRefreshedAt(id: AnimeId) = refreshedAt
+                }
+            val row = full.copy(titles = full.titles.copy(japanese = "陽炎図書館 II", english = "Library II"), rank = null, malEpisodes = null)
+            graph.preferences.setTitleLanguage(TitleLanguage.Japanese)
+            val entry = graph.list.observeEntry(full.id).first()
+            val opened = TitleSummary(row, entry, null, Fixtures.reference.session, TitleLanguage.Japanese)
+            val child = title(graph, full.id, SavedStateHandle(), ShellMessages(scope, graph.list), opened, repository)
+            graph.refreshFails.value = setOf(full.id)
+            graph.connectionSays.value = false
+            showing(child.state, child.shown)
+            advanceUntilIdle()
+
+            fun page() = (child.state.value as TitleState.Shown).page
+            assertEquals(DetailsWait.Failed(DataError.NoConnection), (child.state.value as TitleState.Shown).detailsWait)
+            assertEquals(row.titles.japanese, page().title)
+            assertEquals(full.malEpisodes, page().total)
+            assertEquals(full.rank, page().anime.rank)
+            graph.list.write(ListWrite.StepWatched(full, 1))
+            advanceUntilIdle()
+            assertEquals(13, page().entry?.watchedEpisodes)
+            assertEquals(row.titles.japanese, page().title)
+            graph.preferences.setTitleLanguage(TitleLanguage.English)
+            runCurrent()
+            assertEquals(full.titles.english, page().title)
+            graph.preferences.setTitleLanguage(TitleLanguage.Japanese)
+            runCurrent()
+            assertEquals(row.titles.japanese, page().title)
+            stored.value = full.copy(titles = full.titles.copy(japanese = "陽炎図書館 第二期"))
+            runCurrent()
+            assertEquals(stored.value, page().anime)
+            assertEquals(stored.value.titles.japanese, page().title)
+            assertEquals(stored.value, child.summaryOf(full.id)?.anime)
+            assertEquals(0, refreshedAt.subscriptionCount.value)
+            stored.value = full
+            runCurrent()
+            assertEquals(full, page().anime)
+            assertEquals(full.titles.japanese, page().title)
+            scope.cancel()
+        }
+
+    @Test
+    fun `a successful refresh can confirm the list translation even when the opening row disagrees`() = confirmedTranslation(fresh = false)
+
+    @Test
+    fun `a fresh page can confirm the list translation without a request`() = confirmedTranslation(fresh = true)
+
+    private fun confirmedTranslation(fresh: Boolean) =
+        runTest(dispatcher) {
+            val scope = foregroundScope()
+            val graph = TestGraph.over(scope)
+            val full = FixtureAnime.exactToWatch
+            val row = full.copy(titles = full.titles.copy(english = "Library II"), meanScore = 7.0, malEpisodes = 12, posterUrl = "row")
+            graph.preferences.setTitleLanguage(TitleLanguage.English)
+            if (fresh) assertEquals(Outcome.Success(Unit), graph.anime.refresh(full.id))
+            val entry = graph.list.observeEntry(full.id).first()
+            val opened = TitleSummary(row, entry, null, Fixtures.reference.session, TitleLanguage.English)
+            val child = title(graph, full.id, SavedStateHandle(), ShellMessages(scope, graph.list), opened)
+            assertEquals(row.titles.english, (child.state.value as TitleState.Shown).page.title)
+            showing(child.state, child.shown)
+            advanceUntilIdle()
+            val page = (child.state.value as TitleState.Shown).page
+            assertEquals(full, page.anime)
+            assertEquals(full.titles.english, page.title)
+            assertEquals(1, graph.requested.count { it == full.id })
+            scope.cancel()
+        }
+
+    @Test
+    fun `a short return from Details shows the name confirmed by refreshing an unchanged stale page`() =
+        runTest(dispatcher) {
+            val scope = foregroundScope()
+            val clock = MovingClock(Fixtures.reference.now, FixtureTime.zone)
+            val graph = TestGraph(Demo(Fixtures.reference, scope, clock = clock))
+            val full = FixtureAnime.exactToWatch
+            assertEquals(Outcome.Success(Unit), graph.anime.refresh(full.id))
+            clock.instant += Duration.ofHours(7)
+            graph.preferences.setTitleLanguage(TitleLanguage.English)
+            val entry = graph.list.observeEntry(full.id).first()
+            val row = full.copy(titles = full.titles.copy(english = "Library II"))
+            val opened = TitleSummary(row, entry, null, Fixtures.reference.session, TitleLanguage.English)
+            val parent = title(graph, full.id, SavedStateHandle(), ShellMessages(scope, graph.list), opened)
+            graph.refreshFails.value = setOf(full.id)
+            graph.connectionSays.value = false
+            val screen = showing(parent.state, parent.shown)
+            advanceUntilIdle()
+
+            fun page() = (parent.state.value as TitleState.Shown).page
+            assertEquals(row.titles.english, page().title)
+            assertEquals(page().title, page().chain.single { it.current }.title)
+            assertEquals(full, page().anime)
+            assertEquals(FixtureDetails.full, page().details)
+            screen.cancel()
+            runCurrent()
+            graph.refreshFails.value = emptySet()
+            val summary = checkNotNull(parent.summaryOf(full.id))
+            assertEquals(page().title, summary.title)
+            val details = DetailsViewModel(full.id, graph.anime, graph.session, graph.connection, graph.titleLanguage, clock, summary)
+            val subScreen = showing(details.state, details.shown)
+            advanceTimeBy(ROTATION_MILLIS)
+            runCurrent()
+            assertEquals(clock.instant, graph.anime.observeRefreshedAt(full.id).first())
+            subScreen.cancel()
+            showing(parent.state, parent.shown)
+            runCurrent()
+            assertEquals(listOf(full.id, full.id, full.id), graph.requested)
+            assertEquals(full.titles.english, page().title)
+            assertEquals(page().title, page().chain.single { it.current }.title)
+            assertEquals(page().title, parent.summaryOf(full.id)?.title)
+            scope.cancel()
+        }
+
+    @Test
+    fun `Details keeps Romaji among the alternatives when only the opening row knows the English title`() =
+        runTest(dispatcher) {
+            val scope = foregroundScope()
+            val graph = TestGraph.over(scope)
+            val full = FixtureAnime.exactToWatch
+            val stored = MutableStateFlow(full.copy(titles = full.titles.copy(english = null)))
+            val repository =
+                object : AnimeRepository by graph.anime {
+                    override fun observeAnime(id: AnimeId) = stored
+                }
+            graph.preferences.setTitleLanguage(TitleLanguage.English)
+            assertEquals(Outcome.Success(Unit), repository.refresh(full.id))
+            val opened = TitleSummary(full, null, null, Fixtures.reference.session, TitleLanguage.English)
+            val parent = title(graph, full.id, SavedStateHandle(), ShellMessages(scope, graph.list), opened, repository)
+            showing(parent.state, parent.shown)
+            advanceUntilIdle()
+            val summary = checkNotNull(parent.summaryOf(full.id))
+            assertEquals(full.titles.english, summary.anime.titles.english)
+            graph.readsHeld = true
+            val details = DetailsViewModel(full.id, repository, graph.session, graph.connection, graph.titleLanguage, graph.clock, summary)
+            showing(details.state, details.shown)
+            runCurrent()
+
+            fun facts() = (details.state.value as DetailsState.Shown).facts
+            assertTrue(Fact.RomajiTitle(full.titles.romaji) in facts())
+            graph.readsHeld = false
+            advanceUntilIdle()
+            assertTrue(Fact.RomajiTitle(full.titles.romaji) in facts())
+            assertTrue(facts().none { it is Fact.EnglishTitle })
+            stored.value = full.copy(titles = full.titles.copy(english = "Library II"))
+            graph.preferences.setTitleLanguage(TitleLanguage.Romaji)
+            advanceUntilIdle()
+            assertTrue(Fact.EnglishTitle("Library II") in facts())
+            assertTrue(facts().none { it is Fact.RomajiTitle })
+            scope.cancel()
+        }
+
+    @Test
+    fun `a delayed stale translation cannot replace an unlisted search result after a failed refresh`() =
+        runTest(dispatcher) {
+            val scope = foregroundScope()
+            val graph = TestGraph.over(scope)
+            val row = FixtureAnime.notOnListAiring.copy(titles = FixtureAnime.notOnListAiring.titles.copy(english = "Search"))
+            val cached = MutableStateFlow(row.copy(titles = row.titles.copy(english = "Cached")))
+            val release = CompletableDeferred<Unit>()
+            val repository =
+                object : AnimeRepository by graph.anime {
+                    override fun observeAnime(id: AnimeId) = cached.onStart { release.await() }
+                }
+            graph.preferences.setTitleLanguage(TitleLanguage.English)
+            graph.demo.server.offline.value = true
+            val opened = TitleSummary(row, null, null, Fixtures.reference.session, TitleLanguage.English)
+            val child = title(graph, row.id, SavedStateHandle(), ShellMessages(scope, graph.list), opened, repository)
+            showing(child.state, child.shown)
+            runCurrent()
+            assertEquals("Search", (child.state.value as TitleState.Shown).page.title)
+            release.complete(Unit)
+            advanceUntilIdle()
+            val shown = child.state.value as TitleState.Shown
+            assertEquals(DetailsWait.Failed(DataError.NoConnection), shown.detailsWait)
+            assertEquals("Search", shown.page.title)
+            assertEquals("Search", child.summaryOf(row.id)?.title)
+            cached.value = row.copy(titles = row.titles.copy(english = "Updated"))
+            runCurrent()
+            assertEquals("Updated", (child.state.value as TitleState.Shown).page.title)
+            scope.cancel()
+        }
+
+    @Test
+    fun `A1 a sync inserts a previously absent search title with the list arriving first`() = insertWhileOpen(storeFirst = false)
+
+    @Test
+    fun `A1 a sync inserts a previously absent search title with the store arriving first`() = insertWhileOpen(storeFirst = true)
+
+    private fun insertWhileOpen(storeFirst: Boolean) =
+        runTest(dispatcher) {
+            val scope = foregroundScope()
+            val fixtures = Fixtures.reference.copy(entries = emptyList())
+            val graph = TestGraph(Demo(fixtures, scope), lateObservers = storeFirst)
+            val synced = FixtureAnime.exactToWatch
+            val row = synced.copy(titles = synced.titles.copy(english = null), malEpisodes = 12, meanScore = 7.0, posterUrl = "old")
+            val opened = TitleSummary(row, null, null, fixtures.session, TitleLanguage.English)
+            val release = CompletableDeferred<Unit>()
+            val store = graph.demo.store
+            val repository =
+                object : AnimeRepository by graph.anime {
+                    override fun observeAnime(id: AnimeId) =
+                        store
+                            .observeEntry(id)
+                            .map { it?.anime }
+                            .onEach { if (!storeFirst && it != null) release.await() }
+                }
+            graph.preferences.setTitleLanguage(TitleLanguage.English)
+            graph.refreshFails.value = setOf(row.id)
+            graph.connectionSays.value = false
+            val child = title(graph, row.id, SavedStateHandle(), ShellMessages(scope, graph.list), opened, repository)
+            showing(child.state, child.shown)
+            advanceUntilIdle()
+
+            fun shown() = child.state.value as TitleState.Shown
+            assertEquals(DetailsWait.Failed(DataError.NoConnection), shown().detailsWait)
+            assertEquals(fixtures.session.signIn, shown().listOwner)
+            assertNull(shown().page.entry)
+            assertEquals(12, shown().page.total)
+            assertEquals(TitleLanguage.Romaji, shown().page.headingLanguage)
+            val values = checkNotNull(Fixtures.reference.entryFor(row.id)).values.copy(watchedEpisodes = 13)
+            graph.demo.server.editOnWebsite(synced, values)
+            assertEquals(Outcome.Success(Unit), graph.list.sync())
+            runCurrent()
+            val first = shown().page
+            assertEquals(if (storeFirst) null else values, first.entry)
+            release.complete(Unit)
+            advanceUntilIdle()
+            assertNull(repository.observeRefreshedAt(row.id).first())
+            assertEquals(values, shown().page.entry)
+            assertEquals(24 to synced.titles.english, shown().page.total to shown().page.title)
+            assertEquals(synced, shown().page.anime)
+            assertEquals(TitleLanguage.English, shown().page.headingLanguage)
+            assertEquals(shown().page.title, child.summaryOf(row.id)?.title)
+            assertEquals(synced, child.summaryOf(row.id)?.anime)
+            assertEquals(24, first.total)
+            assertEquals(synced.titles.english, first.title)
+            scope.cancel()
+        }
+
+    @Test
+    fun `a failed first store read does not make the stale title returned by Retry new`() =
+        runTest(dispatcher) {
+            val scope = foregroundScope()
+            val graph = TestGraph(Demo(Fixtures.reference.copy(entries = emptyList()), scope))
+            val full = FixtureAnime.exactToWatch
+            val row = full.copy(titles = full.titles.copy(english = null), malEpisodes = 12)
+            val opened = TitleSummary(row, null, null, Fixtures.reference.session, TitleLanguage.English)
+            graph.preferences.setTitleLanguage(TitleLanguage.English)
+            graph.titlesUnreadable.value = true
+            graph.demo.server.offline.value = true
+            val child = title(graph, row.id, SavedStateHandle(), ShellMessages(scope, graph.list), opened)
+            showing(child.state, child.shown)
+            advanceUntilIdle()
+            assertEquals(DataError.StorageError, (child.state.value as TitleState.Failed).error)
+            graph.titlesUnreadable.value = false
+            child.onEvent(TitleEvent.Retry)
+            advanceUntilIdle()
+            val page = (child.state.value as TitleState.Shown).page
+            assertEquals(12, page.total)
+            assertEquals(titleAiring(row, null, Fixtures.reference.schedules[row.id], graph.clock.instant()).phase, page.airing)
+            assertEquals(row.titles.romaji, page.title)
+            assertEquals(TitleLanguage.Romaji, page.headingLanguage)
+            scope.cancel()
+        }
+
+    @Test
+    fun `A1 a sync finishing after a failed title refresh updates the open list row without a Details timestamp`() =
+        syncWhileOpen(sharedStore = true)
+
+    @Test
+    fun `A1 the synced list row also updates the page while the title observer still has the old values`() =
+        syncWhileOpen(sharedStore = false)
+
+    @Test
+    fun `A1 a filtered search row follows a sync that finished before the first title read`() =
+        syncWhileOpen(sharedStore = true, beforeCollection = true)
+
+    @Test
+    fun `an English name synced before collection replaces the list row's Romaji fallback`() =
+        syncWhileOpen(sharedStore = true, beforeCollection = true, rename = true)
+
+    private fun syncWhileOpen(
+        sharedStore: Boolean,
+        beforeCollection: Boolean = false,
+        rename: Boolean = false,
+    ) = runTest(dispatcher) {
+        val scope = foregroundScope()
+        val full = FixtureAnime.exactToWatch
+        val old =
+            full.copy(
+                titles = if (rename) full.titles.copy(english = null) else full.titles,
+                malEpisodes = 12,
+                meanScore = 7.0,
+                posterUrl = "old",
+                largePosterUrl = "old-large",
+                safeForSearch = null,
+            )
+        val original = checkNotNull(Fixtures.reference.entryFor(full.id))
+        val entry = original.copy(anime = old, values = original.values.copy(watchedEpisodes = 11))
+        val fixtures = Fixtures.reference.copy(anime = listOf(old), entries = listOf(entry))
+        val graph = TestGraph(Demo(fixtures, scope, latency = 1.seconds))
+        val updated = full.copy(meanScore = 8.5, posterUrl = "new", largePosterUrl = null)
+        graph.demo.server.retitle(updated)
+        graph.demo.server.editOnWebsite(updated, entry.values.copy(watchedEpisodes = 13))
+        graph.refreshFails.value = setOf(full.id)
+        graph.connectionSays.value = false
+        val sync = launch { assertEquals(Outcome.Success(Unit), graph.list.sync()) }
+        runCurrent()
+        val store = graph.demo.store
+        val repository =
+            object : AnimeRepository by graph.anime {
+                override fun observeAnime(id: AnimeId) =
+                    if (sharedStore) store.observeEntry(id).map { it?.anime } else graph.anime.observeAnime(id)
+            }
+        graph.preferences.setTitleLanguage(TitleLanguage.English)
+        val summary = summary(graph)
+        val opened =
+            if (beforeCollection && !rename) {
+                TitleSummary(old.copy(safeForSearch = true), summary.entry, summary.airing, summary.session, summary.language)
+            } else {
+                summary
+            }
+        val child = title(graph, full.id, SavedStateHandle(), ShellMessages(scope, graph.list), opened, repository)
+
+        fun shown() = child.state.value as TitleState.Shown
+        assertTrue(sync.isActive)
+        assertEquals(11, shown().page.entry?.watchedEpisodes)
+        assertEquals(12, shown().page.total)
+        if (rename) assertEquals(TitleLanguage.Romaji, shown().page.headingLanguage)
+        if (beforeCollection) sync.join()
+        showing(child.state, child.shown)
+        runCurrent()
+        assertEquals(DetailsWait.Failed(DataError.NoConnection), shown().detailsWait)
+        if (!beforeCollection) assertTrue(sync.isActive)
+        advanceUntilIdle()
+        val synced = checkNotNull(graph.list.observeEntry(full.id).first())
+        assertEquals(updated, synced.anime)
+        assertEquals(13, synced.values.watchedEpisodes)
+        assertNull(repository.observeRefreshedAt(full.id).first())
+        assertEquals(synced.values, shown().page.entry)
+        assertEquals(synced.anime.malEpisodes, shown().page.total)
+        assertEquals(MalScore.Given(8.5), shown().page.score)
+        val forwarded = checkNotNull(child.summaryOf(full.id))
+        assertEquals(updated.titles.english, shown().page.title)
+        assertEquals(TitleLanguage.English, shown().page.headingLanguage)
+        assertEquals(shown().page.title, forwarded.title)
+        assertEquals(TitleLanguage.English, forwarded.headingLanguage)
+        assertEquals(updated.copy(safeForSearch = opened.row.safeForSearch), shown().page.anime)
+        assertEquals(shown().page.anime, forwarded.anime)
+        scope.cancel()
+    }
+
+    @Test
+    fun `offline store changes replace only the corresponding row fields across a hidden route`() =
+        runTest(dispatcher) {
+            val scope = foregroundScope()
+            val graph = TestGraph.over(scope)
+            val full = FixtureAnime.notOnListAiring
+            val row =
+                full.copy(
+                    titles = full.titles.copy(romaji = "Tapped", english = null),
+                    meanScore = 8.5,
+                    malEpisodes = 24,
+                    posterUrl = "row",
+                    largePosterUrl = "row-large",
+                )
+            val cached = full.copy(titles = full.titles.copy(english = "Old"), meanScore = 7.0, malEpisodes = 12, posterUrl = "old")
+            val stored = MutableStateFlow(cached)
+            val repository =
+                object : AnimeRepository by graph.anime {
+                    override fun observeAnime(id: AnimeId) = stored
+                }
+            graph.preferences.setTitleLanguage(TitleLanguage.English)
+            graph.demo.server.offline.value = true
+            val opened = TitleSummary(row, null, null, Fixtures.reference.session, TitleLanguage.English)
+            val child = title(graph, row.id, SavedStateHandle(), ShellMessages(scope, graph.list), opened, repository)
+            val screen = showing(child.state, child.shown)
+            advanceUntilIdle()
+
+            fun page() = (child.state.value as TitleState.Shown).page
+            assertEquals(DetailsWait.Failed(DataError.NoConnection), (child.state.value as TitleState.Shown).detailsWait)
+            stored.value = cached.copy(malEpisodes = 26)
+            runCurrent()
+            assertEquals(26, page().total)
+            assertEquals("Tapped", page().title)
+            assertEquals(TitleLanguage.Romaji, page().headingLanguage)
+            assertEquals(MalScore.Given(8.5), page().score)
+            assertEquals("row-large", page().anime.largePosterUrl)
+            screen.cancel()
+            advanceTimeBy(STOPPED_AFTER_MILLIS)
+            runCurrent()
+            assertEquals(0, stored.subscriptionCount.value)
+            showing(child.state, child.shown)
+            advanceUntilIdle()
+            assertEquals(26, page().total)
+            assertEquals("Tapped", page().title)
+            assertEquals(TitleLanguage.Romaji, page().headingLanguage)
+            assertEquals(MalScore.Given(8.5), page().score)
+            stored.value = stored.value.copy(titles = cached.titles.copy(english = "New"))
+            runCurrent()
+            assertEquals("New", page().title)
+            assertEquals(TitleLanguage.English, page().headingLanguage)
+            assertEquals(MalScore.Given(8.5), page().score)
+            assertEquals("row", page().anime.posterUrl)
+            stored.value = stored.value.copy(meanScore = 9.0, posterUrl = "new", largePosterUrl = null)
+            runCurrent()
+            assertEquals(MalScore.Given(9.0), page().score)
+            assertEquals("new", page().anime.posterUrl)
+            assertNull(page().anime.largePosterUrl)
+            assertEquals(stored.value, child.summaryOf(row.id)?.anime)
+            scope.cancel()
+        }
+
+    @Test
+    fun `a tapped result keeps displayed metadata over an older entry and cache until a fresh page replaces it`() =
+        runTest(dispatcher) {
+            val scope = foregroundScope()
+            val graph = TestGraph.over(scope)
+            val full = FixtureAnime.exactToWatch
+            val row = full.copy(meanScore = 8.5, rank = null, largePosterUrl = null)
+            val older = full.copy(meanScore = 7.5, malEpisodes = 12, posterUrl = "old", largePosterUrl = "old-large")
+            val entry = checkNotNull(Fixtures.reference.entryFor(full.id)).copy(anime = older)
+            val stored = MutableStateFlow(older)
+            val repository =
+                object : AnimeRepository by graph.anime {
+                    override fun observeAnime(id: AnimeId) = stored
+                }
+            val opened = TitleSummary(row, entry, null, Fixtures.reference.session, TitleLanguage.Romaji)
+            val child = title(graph, full.id, SavedStateHandle(), ShellMessages(scope, graph.list), opened, repository)
+
+            fun page() = (child.state.value as TitleState.Shown).page
+
+            fun checkRow() {
+                assertEquals(MalScore.Given(8.5), page().score)
+                assertEquals(24, page().total)
+                assertEquals(row.posterUrl, page().anime.posterUrl)
+                assertNull(page().anime.largePosterUrl)
+                assertEquals(older.rank, page().anime.rank)
+                assertEquals(entry.values, page().entry)
+            }
+            checkRow()
+            graph.demo.server.offline.value = true
+            showing(child.state, child.shown)
+            advanceUntilIdle()
+            assertEquals(DetailsWait.Failed(DataError.NoConnection), (child.state.value as TitleState.Shown).detailsWait)
+            checkRow()
+            stored.value = full.copy(meanScore = 9.0, malEpisodes = 26, posterUrl = "new", largePosterUrl = "new-large")
+            graph.demo.server.offline.value = false
+            advanceUntilIdle()
+            assertEquals(stored.value, page().anime)
+            assertEquals(26, page().total)
+            assertEquals(MalScore.Given(9.0), page().score)
+            scope.cancel()
+        }
+
+    @Test
+    fun `a poster keeps its larger version only for the same medium image`() {
+        val full = FixtureAnime.exactToWatch
+        val entry = checkNotNull(Fixtures.reference.entryFor(full.id)).copy(anime = full.copy(largePosterUrl = "large"))
+
+        fun opened(row: Anime) = TitleSummary(row, entry, null, Fixtures.reference.session, TitleLanguage.Romaji).anime
+        assertEquals("large", opened(full).largePosterUrl)
+        assertEquals("large", opened(full.copy(posterUrl = null)).largePosterUrl)
+        assertNull(opened(full.copy(posterUrl = "different")).largePosterUrl)
+        assertEquals("paired", opened(full.copy(posterUrl = "different", largePosterUrl = "paired")).largePosterUrl)
+    }
+
+    @Test
+    fun `a fresh timestamp cannot reveal the old heading before the corresponding title arrives`() = delayedTitle(ownRefresh = false)
+
+    @Test
+    fun `refresh completion cannot reveal the old heading before the corresponding title arrives`() = delayedTitle(ownRefresh = true)
+
+    private fun delayedTitle(ownRefresh: Boolean) =
+        runTest(dispatcher) {
+            val scope = foregroundScope()
+            val graph = TestGraph.over(scope)
+            val full = FixtureAnime.exactToWatch
+            val row = full.copy(titles = full.titles.copy(english = "Tapped"))
+            val fresh = full.copy(titles = full.titles.copy(english = "Updated"), meanScore = 9.0, malEpisodes = 26)
+            val stored = MutableStateFlow(full)
+            val at = MutableStateFlow<Instant?>(null)
+            val release = CompletableDeferred<Unit>()
+            val finish = CompletableDeferred<Unit>()
+            val repository =
+                object : AnimeRepository by graph.anime {
+                    override fun observeAnime(id: AnimeId) = stored.onEach { if (it == fresh) release.await() }
+
+                    override fun observeRefreshedAt(id: AnimeId) = at
+
+                    override suspend fun refresh(id: AnimeId): Outcome<Unit> {
+                        finish.await()
+                        return Outcome.Success(Unit)
+                    }
+                }
+            graph.preferences.setTitleLanguage(TitleLanguage.English)
+            val opened = TitleSummary(row, null, null, Fixtures.reference.session, TitleLanguage.English)
+            val child = title(graph, row.id, SavedStateHandle(), ShellMessages(scope, graph.list), opened, repository)
+            val pages = mutableListOf<TitlePage>()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+                child.state.collect { if (it is TitleState.Shown) pages += it.page }
+            }
+            if (ownRefresh) showing(child.shown)
+            runCurrent()
+            stored.value = fresh
+            if (ownRefresh) finish.complete(Unit) else at.value = graph.clock.instant()
+            runCurrent()
+            assertEquals("Tapped", pages.last().title)
+            assertEquals("Tapped", child.summaryOf(row.id)?.title)
+            release.complete(Unit)
+            runCurrent()
+            assertEquals("Updated", pages.last().title)
+            assertEquals(fresh, pages.last().anime)
+            assertTrue(pages.all { it.title == "Tapped" || it.title == "Updated" && it.anime == fresh })
+            scope.cancel()
+        }
+
+    @Test
+    fun `Details excludes the displayed Romaji fallback until fresh English becomes the heading`() =
+        runTest(dispatcher) {
+            val scope = foregroundScope()
+            val clock = MovingClock(Fixtures.reference.now, FixtureTime.zone)
+            val graph = TestGraph(Demo(Fixtures.reference, scope, clock = clock))
+            val full = FixtureAnime.exactToWatch
+            graph.anime.refresh(full.id)
+            clock.instant += Duration.ofHours(7)
+            graph.demo.server.offline.value = true
+            graph.preferences.setTitleLanguage(TitleLanguage.English)
+            val row = full.copy(titles = full.titles.copy(english = null))
+            val opened = TitleSummary(row, null, null, Fixtures.reference.session, TitleLanguage.English)
+            val parent = title(graph, row.id, SavedStateHandle(), ShellMessages(scope, graph.list), opened)
+            val screen = showing(parent.state, parent.shown)
+            advanceUntilIdle()
+            val summary = checkNotNull(parent.summaryOf(row.id))
+            assertEquals(full.titles.romaji, summary.title)
+            screen.cancel()
+            val details = DetailsViewModel(full.id, graph.anime, graph.session, graph.connection, graph.titleLanguage, clock, summary)
+
+            fun facts() = (details.state.value as DetailsState.Shown).facts
+            val english = Fact.EnglishTitle(checkNotNull(full.titles.english))
+            val romaji = Fact.RomajiTitle(full.titles.romaji)
+            assertTrue(english in facts())
+            assertTrue(romaji !in facts())
+            showing(details.state, details.shown)
+            advanceUntilIdle()
+            assertTrue(english in facts())
+            assertTrue(romaji !in facts())
+            graph.demo.server.offline.value = false
+            advanceUntilIdle()
+            assertTrue(romaji in facts())
+            assertTrue(english !in facts())
+            scope.cancel()
+        }
+
+    @Test
+    fun `a richer search row keeps its score and total over an incomplete entry and a stale cache`() =
+        runTest(dispatcher) {
+            val scope = foregroundScope()
+            val row = FixtureAnime.exactToWatch
+            val older = row.copy(meanScore = null, malEpisodes = null, posterUrl = null, mediaType = null)
+            val entry = checkNotNull(Fixtures.reference.entryFor(row.id)).copy(anime = older)
+            val graph = TestGraph(Demo(Fixtures.reference.copy(entries = listOf(entry)), scope))
+            val opened = TitleSummary(row, entry, null, Fixtures.reference.session, TitleLanguage.English)
+            val child = title(graph, row.id, SavedStateHandle(), ShellMessages(scope, graph.list), opened)
+            graph.preferences.setTitleLanguage(TitleLanguage.English)
+            graph.demo.server.offline.value = true
+
+            fun checkPage() {
+                val page = (child.state.value as TitleState.Shown).page
+                assertEquals(MalScore.Given(checkNotNull(row.meanScore)), page.score)
+                assertEquals(row.malEpisodes, page.total)
+                assertEquals(row.posterUrl, page.anime.posterUrl)
+                assertEquals(row.mediaType, page.anime.mediaType)
+                assertEquals(entry.values, page.entry)
+            }
+            checkPage()
+            showing(child.state, child.shown)
+            advanceUntilIdle()
+            checkPage()
+            scope.cancel()
+        }
+
+    private fun replacementViewer(row: TestScope.(TestGraph, SessionRepository) -> () -> TitleSummary?) =
+        runTest(dispatcher) {
+            val scope = foregroundScope()
+            val graph = TestGraph.over(scope)
+            val active = MutableStateFlow<Session>(Fixtures.reference.session)
+            val session =
+                object : SessionRepository by graph.session {
+                    override fun observeSession() = active
+                }
+            graph.preferences.setTitleLanguage(TitleLanguage.English)
+            val summary = row(graph, session)
+            advanceUntilIdle()
+            val first = checkNotNull(summary())
+            assertEquals(Fixtures.reference.session, first.session)
+            checkNotNull(first.entry)
+            active.value = Session.SignedIn(SignInId("replacement"))
+            advanceUntilIdle()
+            val next = checkNotNull(summary())
+            assertEquals(active.value, next.session)
+            val child = title(graph, next.row.id, SavedStateHandle(), ShellMessages(scope, graph.list), next)
+            val page = (child.state.value as TitleState.Shown).page
+            assertEquals(first.title, page.title)
+            assertNull(page.entry)
+            scope.cancel()
+        }
+
+    @Test
+    fun `Related opens without retired progress for a replacement viewer`() =
+        replacementViewer { graph, session ->
+            val related =
+                RelatedViewModel(
+                    FixtureAnime.premiereYear.id,
+                    graph.anime,
+                    graph.list,
+                    graph.airing,
+                    session,
+                    graph.connection,
+                    graph.clock,
+                    graph.titleLanguage,
+                )
+            showing(related.state, related.shown)
+            return@replacementViewer { related.summaryOf(FixtureAnime.exactToWatch.id) }
+        }
+
+    @Test
+    fun `Recommendations opens without retired progress for a replacement viewer`() =
+        replacementViewer { graph, session ->
+            val recommendations =
+                RecommendationsViewModel(
+                    FixtureAnime.exactToWatch.id,
+                    graph.anime,
+                    graph.list,
+                    session,
+                    graph.connection,
+                    graph.clock,
+                    graph.titleLanguage,
+                    opened = null,
+                ) {}
+            showing(recommendations.state, recommendations.shown)
+            return@replacementViewer { recommendations.summaryOf(FixtureAnime.exactCaughtUp.id) }
+        }
+
+    @Test
+    fun `a public list opens without retired progress for a replacement viewer`() =
+        replacementViewer { graph, session ->
+            val list =
+                UserListViewModel(
+                    Fixtures.reference.otherUserName,
+                    graph.user,
+                    graph.list.observeOwnedEntries(),
+                    session,
+                    graph.connection,
+                    graph.clock,
+                    graph.titleLanguage,
+                    SavedStateHandle(),
+                    {},
+                    graph.background,
+                )
+            showing(list.state, list.shown)
+            return@replacementViewer { list.summaryOf(FixtureAnime.exactToWatch.id) }
+        }
+
+    private fun opening(
+        anime: Anime = FixtureAnime.exactToWatch,
+        language: TitleLanguage = TitleLanguage.English,
+        row: suspend TestScope.(TestGraph, ShellMessages) -> Pair<String, TitleSummary?>,
+    ) = runTest(dispatcher) {
+        val scope = foregroundScope()
+        val older = anime.copy(titles = anime.titles.copy(romaji = "Toshokan", english = "Library", japanese = "図書館"), rank = 123)
+        val entry = checkNotNull(Fixtures.reference.entryFor(anime.id)).copy(anime = older)
+        val graph = TestGraph(Demo(Fixtures.reference.copy(entries = listOf(entry)), scope))
+        val messages = ShellMessages(scope, graph.list)
+        graph.preferences.setTitleLanguage(language)
+        val (name, summary) = row(graph, messages)
+        assertEquals(anime.titles.preferred(language), name)
+        assertEquals(name, summary?.title)
+        assertEquals(entry, summary?.entry)
+        graph.readsHeld = true
+        val child = title(graph, anime.id, SavedStateHandle(), messages, summary)
+
+        fun page() = (child.state.value as TitleState.Shown).page
+        assertEquals(name, page().title)
+        assertEquals(anime.id, page().anime.id)
+        assertEquals(older.rank, page().anime.rank)
+        assertEquals(entry.values, page().entry)
+        showing(child.state, child.shown)
+        runCurrent()
+        assertEquals(name, page().title)
+        graph.readsHeld = false
+        advanceUntilIdle()
+        assertEquals(anime, page().anime)
+        assertEquals(entry.values, page().entry)
+        scope.cancel()
+    }
+
+    @Test
+    fun `a title opens from a public list with its English name and the viewer's progress`() =
+        opening { graph, _ ->
+            val list =
+                UserListViewModel(
+                    Fixtures.reference.otherUserName,
+                    graph.user,
+                    graph.list.observeOwnedEntries(),
+                    graph.session,
+                    graph.connection,
+                    graph.clock,
+                    graph.titleLanguage,
+                    SavedStateHandle(),
+                    {},
+                    graph.background,
+                )
+            showing(list.state, list.shown)
+            advanceUntilIdle()
+            val tabs = list.state.value.content as ListContent.Tabs
+            val row =
+                tabs.pages.values
+                    .flatMap { it.rows }
+                    .single { it.id == FixtureAnime.exactToWatch.id }
+            row.title to list.summaryOf(row.id)
+        }
+
+    @Test
+    fun `a title opens from the watch order with the name shown on its card`() =
+        opening { graph, messages ->
+            val parent = title(graph, FixtureAnime.premiereYear.id, SavedStateHandle(), messages)
+            showing(parent.state, parent.shown)
+            advanceUntilIdle()
+            val page = (parent.state.value as TitleState.Shown).page
+            val card = page.chain.single { it.anime.id == FixtureAnime.exactToWatch.id }
+            card.title to parent.summaryOf(card.anime.id)
+        }
+
+    @Test
+    fun `a title opens from Related with the name shown on its row`() =
+        opening { graph, _ ->
+            val related =
+                RelatedViewModel(
+                    FixtureAnime.premiereYear.id,
+                    graph.anime,
+                    graph.list,
+                    graph.airing,
+                    graph.session,
+                    graph.connection,
+                    graph.clock,
+                    graph.titleLanguage,
+                )
+            showing(related.state, related.shown)
+            advanceUntilIdle()
+            val row =
+                (related.state.value as RelatedState.Shown)
+                    .groups
+                    .single()
+                    .rows
+                    .single()
+            row.title to related.summaryOf(row.id)
+        }
+
+    @Test
+    fun `a recommendation opens with its translated name and the viewer's progress`() =
+        opening(FixtureAnime.exactCaughtUp, TitleLanguage.Japanese) { graph, _ ->
+            val recommendations =
+                RecommendationsViewModel(
+                    FixtureAnime.exactToWatch.id,
+                    graph.anime,
+                    graph.list,
+                    graph.session,
+                    graph.connection,
+                    graph.clock,
+                    graph.titleLanguage,
+                    opened = null,
+                ) {}
+            showing(recommendations.state, recommendations.shown)
+            advanceUntilIdle()
+            val rows = (recommendations.state.value.content as RecommendationsContent.Shown).rows
+            val row = rows.single { it.id == FixtureAnime.exactCaughtUp.id }
+            row.title to recommendations.summaryOf(row.id)
+        }
+
     // What the List shows of the title.
     private suspend fun summary(graph: TestGraph): TitleSummary {
         val entry = graph.list.observeEntry(FixtureAnime.exactToWatch.id).first()!!
@@ -1719,6 +2871,7 @@ class TitleViewModelTest {
             entry,
             graph.airing.observeAiring().first()[entry.anime.id],
             graph.session.observeSession().first(),
+            graph.titleLanguage.first(),
         )
     }
 
