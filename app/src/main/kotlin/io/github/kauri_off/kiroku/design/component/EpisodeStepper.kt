@@ -155,18 +155,20 @@ internal fun ProgressStepperLayout(
             Icon(painterResource(R.drawable.ic_remove), contentDescription = minus)
         }
     }
-    val field: @Composable RowScope.(Boolean) -> Unit = { singleLine ->
+    val field: @Composable RowScope.(Boolean) -> Unit = { inlineTotal ->
+        val caption = if (inlineTotal || total == null) null else stringResource(R.string.design_episode_total_separate, total)
         OutlinedTextField(
             value = text,
             onValueChange = { edit -> acceptText(edit)?.let(onTextChange) },
             enabled = enabled,
             isError = invalid,
-            singleLine = singleLine,
+            singleLine = true,
+            supportingText = caption?.let { { Text(it, Modifier.fillMaxWidth(), textAlign = TextAlign.Center) } },
             placeholder = unknown?.let { { Text(it, Modifier.fillMaxWidth(), textAlign = TextAlign.Center) } },
             textStyle = LocalTextStyle.current.copy(textAlign = TextAlign.Center),
             visualTransformation =
                 totalSuffix(
-                    total.takeIf { unknown == null || text.isNotEmpty() },
+                    total.takeIf { inlineTotal && (unknown == null || text.isNotEmpty()) },
                     if (enabled) MaterialTheme.colorScheme.onSurfaceVariant else OutlinedTextFieldDefaults.colors().disabledTextColor,
                 ),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
@@ -203,12 +205,12 @@ internal fun ProgressStepperLayout(
         return
     }
     BoxWithConstraints(modifier) {
-        val singleLine = width <= maxWidth
+        val inlineTotal = width <= maxWidth
         val stacked = width + (LocalMinimumInteractiveComponentSize.current + Spacing.xs) * 2 > maxWidth
         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = gap) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = gap) {
                 if (!stacked) minusButton()
-                field(singleLine)
+                field(inlineTotal)
                 if (!stacked) plusButton()
             }
             if (stacked) {

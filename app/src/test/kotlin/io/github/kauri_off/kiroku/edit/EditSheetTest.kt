@@ -28,6 +28,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInputSelection
 import androidx.compose.ui.test.performTextReplacement
@@ -218,7 +219,13 @@ class EditSheetTest {
             val layouts = mutableListOf<TextLayoutResult>()
             node.config[SemanticsActions.GetTextLayoutResult].action!!.invoke(layouts)
             val layout = layouts.single()
-            assertEquals(if (total == Int.MAX_VALUE) 2 else 1, layout.lineCount)
+            assertEquals(1, layout.lineCount)
+            if (total == Int.MAX_VALUE) {
+                assertTotalFits("Total\u00A0$total")
+            } else if (total != null) {
+                val shown = layout.layoutInput.text
+                assertTrue(shown.endsWith(total.toString()))
+            }
             val available = node.size.width - with(compose.density) { Spacing.l.toPx() * 2 }
             for (line in 0 until layout.lineCount) {
                 val width = layout.getLineRight(line) - layout.getLineLeft(line)
@@ -227,6 +234,22 @@ class EditSheetTest {
         }
         field.performImeAction()
         assertEquals(Int.MAX_VALUE, state.draft.watchedEpisodes)
+    }
+
+    @Test
+    @Config(qualifiers = "ru-w320dp-h640dp", fontScale = 2f)
+    fun longEpisodeTotalFitsInRussian() {
+        sheet(opened.copy(total = Int.MAX_VALUE, malEpisodes = Int.MAX_VALUE))
+        compose.onNodeWithContentDescription("Просмотрено серий").performTextReplacement(Int.MAX_VALUE.toString())
+        assertTotalFits("Всего\u00A0${Int.MAX_VALUE}")
+    }
+
+    private fun assertTotalFits(text: String) {
+        val caption = compose.onNodeWithText(text, useUnmergedTree = true).fetchSemanticsNode()
+        val layouts = mutableListOf<TextLayoutResult>()
+        caption.config[SemanticsActions.GetTextLayoutResult].action!!.invoke(layouts)
+        assertEquals(1, layouts.single().lineCount)
+        assertFalse(layouts.single().hasVisualOverflow)
     }
 
     @Test
@@ -463,6 +486,22 @@ class EditSheetTest {
         sheet(EditSheetState.of(TITLE, null, total = 12, malEpisodes = 12, today))
         sheetIsOpen()
         compose.onNodeWithText("Remove from list").assertDoesNotExist()
+    }
+
+    @Test
+    @Config(qualifiers = "ru-w320dp-h640dp", fontScale = 2f)
+    fun longDatesFitBetweenTheIconsAtLargeText() {
+        sheet()
+        val node = dateField("Дата начала").performScrollTo().fetchSemanticsNode()
+        val layouts = mutableListOf<TextLayoutResult>()
+        node.config[SemanticsActions.GetTextLayoutResult].action!!.invoke(layouts)
+        val layout = layouts.single()
+        val clear = compose.onNodeWithContentDescription("Очистить дату начала").fetchSemanticsNode()
+        val available = node.size.width - 2 * clear.touchBoundsInRoot.width
+        for (line in 0 until layout.lineCount) {
+            val width = layout.getLineRight(line) - layout.getLineLeft(line)
+            assertTrue("Date width $width, available $available", width <= available)
+        }
     }
 
     @Test
