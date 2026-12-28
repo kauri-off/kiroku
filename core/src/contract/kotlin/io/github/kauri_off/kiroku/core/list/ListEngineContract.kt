@@ -2457,6 +2457,110 @@ abstract class ListEngineContract {
         }
 
     @Test
+    fun `W2 verifying Retry restores the score taken back by a queued save`() = runTest { retryScoreAndCount() }
+
+    @Test
+    fun `W2 verifying Retry after a failed check still restores the score taken back by a queued save`() =
+        runTest { retryScoreAndCount(failCheck = true) }
+
+    @Test
+    fun `W2 verifying Retry preserves a score changed independently after a queued save`() =
+        runTest { retryScoreAndCount(independentScore = 7) }
+
+    private suspend fun TestScope.retryScoreAndCount(
+        failCheck: Boolean = false,
+        independentScore: Int? = null,
+    ) {
+        val s = subject()
+        val anime = FixtureAnime.exactToWatch
+        val failures = failures(s)
+        val before = fixtureValues(anime)
+        val fields = setOf(ListField.WatchedEpisodes, ListField.Score)
+        val first = before.copy(watchedEpisodes = 13, score = 9)
+        val last = before.copy(watchedEpisodes = 14)
+        s.mal.unreadAnswers = 1
+        s.server.failingLoads.value = true
+        checkNotNull(s.list.write(ListWrite.Save(anime, first, fields)))
+        checkNotNull(s.list.write(ListWrite.Save(anime, last, fields)))
+        settle()
+        assertEquals(first, s.server.entry(anime.id)?.values)
+        assertEquals(before, s.shown(anime.id)?.values)
+        if (failCheck) {
+            checkNotNull(s.list.write(failures.single().retry))
+            settle()
+            assertEquals(2, failures.size)
+            assertEquals(1, s.mal.putsUnder.size)
+        }
+        if (independentScore != null) s.server.editOnWebsite(anime, first.copy(score = independentScore))
+        s.server.failingLoads.value = false
+        checkNotNull(s.list.write(failures.last().retry))
+        settle()
+        val expected = last.copy(score = independentScore ?: before.score)
+        val sent = if (independentScore == null) fields else setOf(ListField.WatchedEpisodes)
+        assertEquals(listOf(SentValues(first, fields), SentValues(expected, sent)), s.server.requests.map { it.values })
+        assertEquals(expected, s.server.entry(anime.id)?.values)
+        assertEquals(expected, s.shown(anime.id)?.values)
+    }
+
+    @Test
+    fun `W2 verifying Retry restores a count taken back when putting a title on hold`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            val failures = failures(s)
+            val before = fixtureValues(anime)
+            val held = before.copy(status = ListStatus.OnHold)
+            val fields = setOf(ListField.Status, ListField.WatchedEpisodes)
+            s.mal.unreadAnswers = 1
+            s.server.failingLoads.value = true
+            checkNotNull(s.list.write(ListWrite.MarkNextWatched(anime)))
+            checkNotNull(s.list.write(ListWrite.Save(anime, held, fields)))
+            settle()
+            assertEquals(13, s.serverWatched(anime))
+            assertEquals(before, s.shown(anime.id)?.values)
+            s.server.failingLoads.value = false
+            checkNotNull(s.list.write(failures.single().retry))
+            settle()
+            val retried = s.server.requests.last()
+            assertEquals(SentValues(held, fields), retried.values)
+            assertEquals(held, s.server.entry(anime.id)?.values)
+            assertEquals(held, s.shown(anime.id)?.values)
+        }
+
+    @Test
+    fun `W2 an offline Retry keeps an unanswered status even when it matches the rollback locally`() =
+        runTest {
+            val s = subject()
+            val anime = FixtureAnime.exactToWatch
+            val failures = failures(s)
+            val before = fixtureValues(anime)
+            val held = before.copy(status = ListStatus.OnHold)
+            val scored = before.copy(score = 9)
+            val fields = setOf(ListField.Status, ListField.Score)
+            s.mal.unreadAnswers = 1
+            s.mal.afterPut = { s.server.offline.value = true }
+            checkNotNull(s.list.write(ListWrite.Save(anime, held, setOf(ListField.Status))))
+            checkNotNull(s.list.write(ListWrite.Save(anime, scored, fields)))
+            settle()
+            assertEquals(held, s.server.entry(anime.id)?.values)
+            assertEquals(before, s.shown(anime.id)?.values)
+            checkNotNull(s.list.write(failures.single().retry))
+            settle()
+            assertEquals(2, failures.size)
+            assertEquals(DataError.NoConnection, failures.last().error)
+            s.mal.afterPut = {}
+            s.server.offline.value = false
+            assertEquals(Outcome.Success(Unit), s.list.sync())
+            assertEquals(held, s.shown(anime.id)?.values)
+            checkNotNull(s.list.write(failures.last().retry))
+            settle()
+            val retried = s.server.requests.last()
+            assertEquals(SentValues(scored, fields), retried.values)
+            assertEquals(scored, s.server.entry(anime.id)?.values)
+            assertEquals(scored, s.shown(anime.id)?.values)
+        }
+
+    @Test
     fun `W2 Retry after failed verification still recognises the first of two steps MAL stored`() =
         runTest {
             val s = subject()

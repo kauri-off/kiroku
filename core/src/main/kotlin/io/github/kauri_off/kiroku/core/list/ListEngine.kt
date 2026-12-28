@@ -96,6 +96,7 @@ class ListEngine(
         var values = change.after?.values
         val edited = change.before?.values?.let { change.after?.values?.changedFrom(it) } ?: named
 
+        var made = false
         var progressSent = false
 
         val discarded: Boolean get() = !change.undoPending.value
@@ -939,13 +940,15 @@ class ListEngine(
             val before = current?.values
             val intent = write.left(before) ?: return null
             if (current == null && intent !is ListWrite.Save && intent !is ListWrite.Remove) return null
+            if (intent is ListWrite.Save && before != null) {
+                val eligible = (if (write is ListWrite.Retry) named else edited) ?: ListField.entries.toSet()
+                val fields = intent.only?.intersect(eligible) ?: eligible
+                if (fields.isEmpty()) return null
+                return Edit(ListChange.Application(before, intent.values.over(before, fields)), fields)
+            }
             val entry = current?.let { ListEntry(anime, it.values, it.updatedAt) }
             val next =
                 when {
-                    intent is ListWrite.Save && before != null -> {
-                        val changed = edited ?: ListField.entries.toSet()
-                        intent.values.over(before, intent.only?.intersect(changed) ?: changed)
-                    }
                     intent is ListWrite.Undo -> {
                         if (intent.obsolete) return null
                         val original = intent.change
@@ -1040,6 +1043,7 @@ class ListEngine(
                 put.values != null && sent == null -> Outcome.Success(confirmed)
                 else -> {
                     put.progressSent = sent.canChangeProgress()
+                    put.made = true
                     mal.put(put.anime, sent, put.change.list).recorded()
                 }
             }
@@ -1102,13 +1106,13 @@ class ListEngine(
 
     private fun Put.untouched(
         confirmed: ListValues?,
-        unsure: Boolean,
+        ambiguous: Boolean,
     ): Untouched {
+        val possible = mutableSetOf(confirmed)
         val previous = (write as? ListWrite.Retry)?.failure
-        if (previous?.write is ListWrite.Save && needsProgress && !progressSent && id in unsureProgress) {
-            return Untouched(previous.untouched?.values.orEmpty() + confirmed)
-        }
-        return Untouched(if (unsure) setOf(confirmed, values) else setOf(confirmed))
+        if (previous?.write is ListWrite.Save && id in unsure) possible += previous.untouched?.values.orEmpty()
+        if (ambiguous && made) possible += values
+        return Untouched(possible)
     }
 
     private fun discard(failed: Put): ListWrite? {
@@ -1157,7 +1161,7 @@ class ListEngine(
                 }
                 syncedAt.value = null
                 owedSince = ++changes.value
-                val untouched = put.untouched(baseline, unsure = true)
+                val untouched = put.untouched(baseline, ambiguous = true)
                 markUnseen(id, put.progressSent)
                 if (retry != null) publish(WriteFailure(error, retry, settled?.owner, untouched))
                 settled?.owner
