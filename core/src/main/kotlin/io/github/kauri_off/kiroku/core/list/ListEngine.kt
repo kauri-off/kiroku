@@ -94,7 +94,6 @@ class ListEngine(
         override val id: AnimeId get() = anime.id
 
         var values = change.after?.values
-        val edited = change.before?.values?.let { change.after?.values?.changedFrom(it) } ?: named
 
         var made = false
         var progressSent = false
@@ -862,20 +861,25 @@ class ListEngine(
         return answered
     }
 
+    private suspend fun fetchEntry(
+        id: AnimeId,
+        owner: SignInId,
+    ): Outcome<ListEntry?> =
+        try {
+            mal.fetchEntry(id, owner)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IllegalStateException) {
+            unexpected(e)
+            Outcome.Failure(DataError.ServerError)
+        }
+
     private suspend fun checkedEntry(
         id: AnimeId,
         owner: SignInId,
         since: Long? = null,
     ): Outcome<ListEntry?> {
-        val answer =
-            try {
-                mal.fetchEntry(id, owner)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: IllegalStateException) {
-                unexpected(e)
-                Outcome.Failure(DataError.ServerError)
-            }
+        val answer = fetchEntry(id, owner)
         mutex.withLock {
             if (settled?.owner != owner || since != null && !canSync(id, since)) return@withLock
             when (answer) {
@@ -892,15 +896,18 @@ class ListEngine(
     private val Put.needsProgress: Boolean
         get() = change.stepped || (from != null && values != null && changesProgress)
 
+    private val Put.needsVerification: Boolean
+        get() = if (condition == Condition.Unchanged) id in unsure else needsProgress && id in unsureProgress
+
     private suspend fun verifyBeforeSend(put: Put): Outcome<ListEntry?>? {
         if (put.condition != Condition.Unchanged && !put.needsProgress) return null
         val needed =
             locked {
                 if (list != put.list || (epochs[put.id] ?: 0) != put.epoch || settled !is Session.SignedIn) return null
-                if (put.needsProgress) put.id in unsureProgress else put.id in unsure
+                put.needsVerification
             }
         if (!needed) return null
-        val answer = checkedEntry(put.id, put.change.list)
+        val answer = fetchEntry(put.id, put.change.list)
         return if (answer == Outcome.Failure(DataError.NotFound)) Outcome.Success(null) else answer
     }
 
@@ -941,7 +948,7 @@ class ListEngine(
             val intent = write.left(before) ?: return null
             if (current == null && intent !is ListWrite.Save && intent !is ListWrite.Remove) return null
             if (intent is ListWrite.Save && before != null) {
-                val eligible = (if (write is ListWrite.Retry) named else edited) ?: ListField.entries.toSet()
+                val eligible = named ?: ListField.entries.toSet()
                 val fields = intent.only?.intersect(eligible) ?: eligible
                 if (fields.isEmpty()) return null
                 return Edit(ListChange.Application(before, intent.values.over(before, fields)), fields)
@@ -1015,10 +1022,11 @@ class ListEngine(
     // W1 and W2: one request at a time; a failure returns the title to the confirmed values and drops its waiting edits.
     private suspend fun send(put: Put) {
         val id = put.id
-        val verified = verifyBeforeSend(put)
-        val (signedIn, confirmed, unseen) =
+        val check = verifyBeforeSend(put)
+        val (failure, confirmed, unseen) =
             locked {
                 if ((epochs[id] ?: 0) != put.epoch || list != put.list) return
+                val verified = check?.takeIf { put.needsVerification }
                 if (verified is Outcome.Success) {
                     confirm(verified.value?.anime ?: put.anime, verified.value?.record)
                     verified(id)
@@ -1031,14 +1039,14 @@ class ListEngine(
                     return
                 }
                 dispatching = put
-                Triple(settled is Session.SignedIn, confirmed, id in unsure)
+                val failure = if (settled is Session.SignedIn) verified as? Outcome.Failure else expired
+                Triple(failure, confirmed, id in unsure)
             }
         val sent = put.sentTo(confirmed?.values, unseen)
-        val asked = signedIn && (put.values != null || confirmed != null) && (put.values == null || sent != null)
+        val asked = failure == null && (put.values != null || confirmed != null) && (put.values == null || sent != null)
         val outcome =
             when {
-                !signedIn -> expired
-                verified is Outcome.Failure -> verified
+                failure != null -> failure
                 put.values == null && confirmed == null -> Outcome.Success(null)
                 put.values != null && sent == null -> Outcome.Success(confirmed)
                 else -> {

@@ -17,6 +17,7 @@ import io.github.kauri_off.kiroku.core.model.ListValues
 import io.github.kauri_off.kiroku.core.model.PartialDate
 import io.github.kauri_off.kiroku.core.model.Session
 import io.github.kauri_off.kiroku.core.model.SignInId
+import io.github.kauri_off.kiroku.core.model.changedFrom
 import io.github.kauri_off.kiroku.core.repository.ListChange
 import io.github.kauri_off.kiroku.core.repository.ListRepository
 import io.github.kauri_off.kiroku.core.repository.ListWrite
@@ -177,6 +178,7 @@ abstract class ListEngineContract {
         var unreadAs: DataError = DataError.ServerError
 
         var beforeRefusalCheck: suspend () -> Unit = {}
+        var afterEntryRead: suspend (Outcome<ListEntry?>) -> Unit = {}
 
         override suspend fun refusedFor(): Duration {
             beforeRefusalCheck()
@@ -197,8 +199,10 @@ abstract class ListEngineContract {
             expectedOwners += expectedOwner
             readsUnder += session()
             fault()
-            failingEntries[id]?.let { return Outcome.Failure(it) }
-            return inner.fetchEntry(id, expectedOwner).answered().also { fault() }
+            val answer =
+                failingEntries[id]?.let { Outcome.Failure(it) } ?: inner.fetchEntry(id, expectedOwner).answered().also { fault() }
+            afterEntryRead(answer)
+            return answer
         }
 
         override suspend fun put(
@@ -1594,6 +1598,61 @@ abstract class ListEngineContract {
         }
 
     @Test
+    fun `W4 a delayed verification cannot overwrite newer progress committed by recovery`() = runTest { verificationDuringRecovery() }
+
+    @Test
+    fun `W4 a delayed verification failure cannot discard the step over recovered progress`() =
+        runTest { verificationDuringRecovery(failCheck = true) }
+
+    @Test
+    fun `W1 another optimistic step alone cannot supersede verification of a lost mark`() =
+        runTest { verificationDuringRecovery(anotherStep = true) }
+
+    private suspend fun TestScope.verificationDuringRecovery(
+        failCheck: Boolean = false,
+        anotherStep: Boolean = false,
+    ) {
+        val s = subject()
+        val anime = FixtureAnime.exactToWatch
+        val failures = failures(s)
+        val checked = CompletableDeferred<Outcome<ListEntry?>>()
+        val release = CompletableDeferred<Unit>()
+        s.mal.unreadAnswers = 1
+        val mark = async { s.list.send(ListWrite.MarkWatched(anime, 13)) }
+        s.server.writing.first { it == 1 }
+        s.mal.afterEntryRead = {
+            checked.complete(it)
+            release.await()
+        }
+        if (failCheck) s.mal.failingEntries = mapOf(anime.id to DataError.NoConnection)
+        s.mal.beforeRefusalCheck = {
+            checked.await()
+            if (anotherStep) s.server.failingLoads.value = true else s.editOnWebsite(anime, 15)
+        }
+        checkNotNull(s.list.write(ListWrite.MarkNextWatched(anime)))
+        assertEquals(Outcome.Failure(DataError.ServerError), mark.await())
+        val result = checked.await()
+        if (failCheck) {
+            assertEquals(Outcome.Failure(DataError.NoConnection), result)
+        } else {
+            val entry = (result as Outcome.Success).value
+            assertEquals(13, entry?.values?.watchedEpisodes)
+        }
+        if (anotherStep) checkNotNull(s.list.write(ListWrite.MarkNextWatched(anime)))
+        advanceTimeBy(3.seconds)
+        val stored = checkNotNull(s.local.read(anime.id)?.entry)
+        assertEquals(if (anotherStep) 12 else 15, stored.confirmed?.values?.watchedEpisodes)
+        assertEquals(if (anotherStep) 14 else 16, s.shownWatched(anime))
+        release.complete(Unit)
+        settle()
+        val expected = if (anotherStep) listOf(13, 14, 15) else listOf(13, 16)
+        assertEquals(expected, s.server.requests.map { it.values?.watchedEpisodes })
+        assertEquals(expected.last(), s.serverWatched(anime))
+        assertEquals(expected.last(), s.shownWatched(anime))
+        assertTrue(failures.isEmpty())
+    }
+
+    @Test
     fun `W2 no step is sent against uncertain progress if neither check nor recovery succeeds`() =
         runTest {
             val s = subject()
@@ -2455,6 +2514,88 @@ abstract class ListEngineContract {
             assertEquals(website.copy(watchedEpisodes = 13), s.shown(anime.id)?.values)
             assertFalse(checkNotNull(s.local.read(anime.id)?.entry).unconfirmed)
         }
+
+    private suspend fun TestScope.draftAcrossRollback(
+        s: Subject,
+        first: ListValues,
+        draft: ListValues,
+    ): ListWrite.Save {
+        val anime = FixtureAnime.exactToWatch
+        val before = fixtureValues(anime)
+        s.mal.unreadAnswers = 1
+        s.server.failingLoads.value = true
+        checkNotNull(s.list.write(ListWrite.Save(anime, first, first.changedFrom(before))))
+        val opened = checkNotNull(s.shown(anime.id)).values
+        assertEquals(first, opened)
+        val save = ListWrite.Save(anime, draft, draft.changedFrom(opened))
+        settle()
+        assertEquals(first, s.server.entry(anime.id)?.values)
+        assertEquals(before, s.shown(anime.id)?.values)
+        s.server.failingLoads.value = false
+        return save
+    }
+
+    @Test
+    fun `W1 verification keeps both fields of a draft opened before rollback`() =
+        runTest {
+            val anime = FixtureAnime.exactToWatch
+            val before = fixtureValues(anime)
+            val cases =
+                listOf(
+                    before.copy(watchedEpisodes = 13, score = 9) to before.copy(watchedEpisodes = 14),
+                    before.copy(status = ListStatus.OnHold) to before.copy(watchedEpisodes = 13),
+                )
+            for ((first, draft) in cases) {
+                val s = subject()
+                val save = draftAcrossRollback(s, first, draft)
+                checkNotNull(s.list.write(save))
+                settle()
+                assertEquals(1, s.mal.entryReads)
+                assertEquals(2, s.server.requests.size)
+                val sent = s.server.requests.last()
+                assertEquals(SentValues(draft, draft.changedFrom(first)), sent.values)
+                assertEquals(draft, s.server.entry(anime.id)?.values)
+                assertEquals(draft, s.shown(anime.id)?.values)
+            }
+        }
+
+    @Test
+    fun `W1 sync keeps a draft score matching the rollback and preserves newer progress and status`() =
+        runTest { saveAcrossSync(changeCount = false) }
+
+    @Test
+    fun `W1 a draft held through sync restores the chosen count and score but leaves a newer status`() =
+        runTest { saveAcrossSync(changeCount = true) }
+
+    private suspend fun TestScope.saveAcrossSync(changeCount: Boolean) {
+        val anime = FixtureAnime.exactToWatch
+        val first = fixtureValues(anime).copy(watchedEpisodes = 13, score = 9)
+        val draft = first.copy(watchedEpisodes = if (changeCount) 14 else 13, score = 8)
+        val website = first.copy(status = ListStatus.OnHold, watchedEpisodes = 15)
+        val expected = website.copy(score = 8, watchedEpisodes = if (changeCount) 14 else 15)
+        val fields = if (changeCount) setOf(ListField.Score, ListField.WatchedEpisodes) else setOf(ListField.Score)
+        for (queued in listOf(true, false)) {
+            val s = subject()
+            val save = draftAcrossRollback(s, first, draft)
+            s.server.editOnWebsite(anime, website)
+            if (queued) {
+                val other = FixtureAnime.oneShortOfTotal
+                s.server.writeLatency = { if (it.id == other.id) 10.seconds else 1.seconds }
+                checkNotNull(s.list.write(ListWrite.MarkNextWatched(other)))
+                s.server.writing.first { it == 1 }
+                checkNotNull(s.list.write(save))
+            }
+            assertEquals(Outcome.Success(Unit), s.list.sync())
+            if (!queued) checkNotNull(s.list.write(save))
+            assertEquals(expected, s.shown(anime.id)?.values)
+            settle()
+            val requests = s.server.requests.filter { it.id == anime.id }
+            assertEquals(2, requests.size)
+            assertEquals(SentValues(expected, fields), requests.last().values)
+            assertEquals(expected, s.server.entry(anime.id)?.values)
+            assertEquals(expected, s.shown(anime.id)?.values)
+        }
+    }
 
     @Test
     fun `W2 verifying Retry restores the score taken back by a queued save`() = runTest { retryScoreAndCount() }
